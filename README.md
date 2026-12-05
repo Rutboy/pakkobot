@@ -38,7 +38,7 @@ pakko/
 3. Установите проект:
 
 ```bash
-pip install -e ".[dev]"
+python -m pip install --upgrade --upgrade-strategy eager -e ".[dev]"
 ```
 
 4. Создайте `.env` из примера:
@@ -56,9 +56,12 @@ python -m pakko.main
 
 ## Docker
 
+Образ использует Python 3.15. Флаг `--pull` загружает свежий базовый образ при сборке.
+
 ```bash
 cp .env.example .env
-docker compose up --build
+docker compose build --pull
+docker compose up
 ```
 
 SQLite-файл хранится в `./data`.
