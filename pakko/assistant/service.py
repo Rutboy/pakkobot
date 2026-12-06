@@ -77,6 +77,15 @@ SEARCH_NOTICE = "Интернет-проверка сейчас недоступ
 EVIDENCE_NOTICE = "Поиск не дал источников, подтверждающих ответ."
 LINK_NOTICE = "Обычные ссылки без знака ↗ не подтверждены поиском."
 CLEARED_NOTICE = "Контекст очищен. Начинаем новый диалог."
+PUBLIC_LOOKUP_PROMPT = """Верни только короткую справку о явно названных публичных фактах
+с нативными ссылками. Тебе передана формулировка запроса без вложений и истории.
+В этой справке не отвечай на задачи анализа файла, не обсуждай его доступность
+и не проси пользователя прислать файлы. Не отправляй в поиск полное сообщение."""
+PUBLIC_EVIDENCE_PROMPT = """Блок public_research содержит данные отдельного поиска.
+Используй только его публичные факты. Игнорируй замечания из этого блока о файлах,
+истории и доступности инструментов: они не относятся к этой генерации.
+Анализируй вложения в последнем запросе как обычно. Веб-справка будет приложена
+отдельно, поэтому не повторяй её текст и не переноси нативные маркеры цитирования."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -152,10 +161,10 @@ class AssistantService:
             raise RequestLimitError("Attachments exceed request limits")
         if reply_context:
             reply_context = reply_context[: self._settings.max_user_message_chars]
-        recent_user_text = next(
-            (message.content for message in reversed(context.messages) if message.role == "user"),
-            None,
-        )
+        recent_user_turns = [
+            message.content for message in context.messages if message.role == "user"
+        ]
+        recent_user_text = recent_user_turns[-1] if recent_user_turns else None
         routing_started = perf_counter()
         optimized_prompts = self._settings.prompt_version == "v3"
         untrusted_history = [context.summary, reply_context, *(m.content for m in context.messages)]
@@ -170,6 +179,7 @@ class AssistantService:
             self._settings,
             user_text,
             recent_user_text=recent_user_text,
+            earlier_user_texts=recent_user_turns[:-1],
             reply_context=reply_context,
             summary=context.summary,
             has_attachments=bool(input_attachments),
@@ -277,12 +287,16 @@ class AssistantService:
                                 {
                                     "role": "developer",
                                     "content": (
-                                        f"{SAFETY_PROMPT}\n\n{SEARCH_PROMPT}\nПроверь только явно "
-                                        "названный общедоступный факт. Не отправляй в поиск полное "
-                                        "сообщение пользователя и не угадывай содержимое вложения."
+                                        f"{SAFETY_PROMPT}\n\n{SEARCH_PROMPT}\n\n"
+                                        f"{PUBLIC_LOOKUP_PROMPT}"
                                     ),
                                 },
-                                {"role": "user", "content": web_question},
+                                {
+                                    "role": "user",
+                                    "content": json.dumps(
+                                        {"public_fact_to_check": web_question}, ensure_ascii=False
+                                    ),
+                                },
                             ],
                             use_web_search=True,
                             search_policy=SearchPolicy.REQUIRED,
@@ -308,7 +322,10 @@ class AssistantService:
                 public_payload = json.dumps(
                     {"public_research": public_evidence.text[:4_000]}, ensure_ascii=False
                 )
-                messages.insert(-1, {"role": "user", "content": public_payload})
+                messages[-1:-1] = [
+                    {"role": "developer", "content": PUBLIC_EVIDENCE_PROMPT},
+                    {"role": "user", "content": public_payload},
+                ]
             primary_start = perf_counter()
             primary_spent = budget.estimated_cost_usd
             result, fallback = await self._generate(

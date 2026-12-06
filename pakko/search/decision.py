@@ -128,7 +128,9 @@ def supported_effort(model: str, effort: ReasoningEffort) -> ReasoningEffort | N
 QUOTED = re.compile(r'```[\s\S]*?(?:```|$)|`[^`]*`|«[^»]*»|“[^”]*”|"[^"]*"|^\s*>.*$', re.M)
 VERIFY_FACTS = re.compile(
     r"\b(?:провер\w+ (?:изложенн\w+ )?(?:факт\w*|актуальност\w*)|"
-    r"официальн\w+ статистик\w*|fact[- ]check|verify (?:the )?facts|official statistics)\b",
+    r"официальн\w+ статистик\w*|fact[- ]check|verify (?:the )?facts|official statistics|"
+    r"verify [^.!?\n]{3,90} (?:against|from|using) (?:the )?"
+    r"(?:official sources?|primary sources?|(?-i:[A-Z]{2,8})))\b",
     re.I,
 )
 MORE_CURRENT = re.compile(r"\b(?:новост\w*|дешевле|текущ\w+|current|latest|cheaper)\b", re.I)
@@ -148,6 +150,7 @@ DIRECT_WEB = re.compile(
     re.I,
 )
 LOCAL_ONLY = re.compile(r"\b(?:без поиска|no search|work offline|offline[, .])", re.I)
+TOPIC_TERMS = re.compile(r"[^\W\d_]{5,}")
 RIGOR = re.compile(
     r"\b(?:пошагов\w*|step[- ]by[- ]step|противореч\w*|conflict\w*|"
     r"ограничени\w*|constraints?|инвариант\w*|invariant\w*)\b",
@@ -229,6 +232,7 @@ def plan_request(
     text: str,
     *,
     recent_user_text: str | None = None,
+    earlier_user_texts: list[str] | None = None,
     reply_context: str | None = None,
     summary: str | None = None,
     has_attachments: bool = False,
@@ -274,7 +278,17 @@ def plan_request(
         search, reason = SearchPolicy.REQUIRED, "search_first"
     prior_command = unquoted_request(recent_user_text or "") if optimized else prior
     requested_command = unquoted_request(text)
-    if inherits and (NO_WEB.search(prior_command) or LOCAL_ONLY.search(prior_command)):
+    previous_constraints = bool(NO_WEB.search(prior_command) or LOCAL_ONLY.search(prior_command))
+    if optimized and inherits and earlier_user_texts and not previous_constraints:
+        topic_terms = set(TOPIC_TERMS.findall(prior.casefold()))
+        for earlier in earlier_user_texts[-3:]:
+            earlier = unquoted_request(earlier)
+            if len(topic_terms.intersection(TOPIC_TERMS.findall(earlier.casefold()))) and (
+                NO_WEB.search(earlier) or LOCAL_ONLY.search(earlier)
+            ):
+                previous_constraints = True
+                break
+    if inherits and previous_constraints:
         search, reason = SearchPolicy.DISABLED, "inherited_no_web"
     if (
         NO_WEB.search(requested_command)

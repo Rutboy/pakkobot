@@ -39,6 +39,13 @@ def settings(**overrides):
         ("И как это проверить?", False, None, "ВСЕГДА используй интернет", "auto"),
         ("Use the internet to check the release date.", False, None, None, "required"),
         ("Проверь: ответ дай без интернета.", False, None, None, "disabled"),
+        (
+            "Extract the figures and independently verify the rate against IRS.",
+            True,
+            None,
+            None,
+            "required",
+        ),
     ],
 )
 def test_stage21_routing(query, attachment, history, reply, policy):
@@ -60,6 +67,16 @@ def test_stage21_details_prioritize_reading_over_ordinary_photos():
     )
     assert screenshot.detail_for("Опиши фотографию") == "low"
     assert screenshot.detail_for("Прочитай мелкий текст", tight_budget=True) == "low"
+
+
+def test_followup_inherits_search_restriction_from_relevant_earlier_turn():
+    plan = plan_request(
+        settings(search_strategy="adaptive_v3"),
+        "А теперь только для России.",
+        recent_user_text="Northstar: уточни цену для двух человек.",
+        earlier_user_texts=["Без интернета сравни тарифы Northstar."],
+    )
+    assert plan.search_policy == "disabled"
 
 
 def test_unqualified_technical_links_and_code_can_be_rendered_unchanged():
