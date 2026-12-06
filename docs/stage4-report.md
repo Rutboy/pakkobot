@@ -53,7 +53,7 @@ uv run --no-sync python -m evals.run --dataset stage4 --profile stage4-ordinary 
 
 Для live-прогона укажите новый каталог `--output`, `--live` и положительный `--max-cost-usd`. Для сравнения исследовательских режимов выберите категорию `deep_research` и при необходимости добавьте `--judge`. Для графика укажите `--profile stage4-code --case stage4-data-01`. Стандартные тесты и офлайн-evals не обращаются к платным API.
 
-Итоговый pytest прошёл 295 тестов. Ruff lint, Ruff format, mypy и проверка lock-файла прошли. Сборка Docker прошла. В офлайн-контейнере проверено чтение валидного PDF из итогового образа с исходным кодом приложения. Ручная доставка нового файла через живой Telegram, нагрузочное тестирование и live-сравнение внешних поисковиков не проводились.
+Итоговый pytest прошёл 298 тестов. Ruff lint, Ruff format, mypy и проверка lock-файла прошли. Сборка Docker прошла. В офлайн-контейнере проверено чтение валидного PDF из итогового образа с исходным кодом приложения. Интеграционные тесты запускают `/research`, наблюдают фактический прогресс, останавливают оба направления через `/stop` и проверяют удаление статуса. Для файлов проверяется тело запроса `sendDocument` и сохранение основного ответа при отказе загрузки. Тесты подменяют транспорт Telegram. Ручная доставка нового файла через живой Telegram, нагрузочное тестирование и live-сравнение внешних поисковиков не проводились.
 
 ## Миграция и рабочий профиль
 
@@ -74,5 +74,5 @@ SQLite переходит со схемы 3 на 4. Добавляются ча�
 - Инструменты и исследование · `pakko/tools/__init__.py`, `pakko/tools/calculator.py`, `pakko/tools/exact.py`, `pakko/tools/registry.py`, `pakko/research.py`, `pakko/assistant/service.py`.
 - Документы и Responses · `pakko/documents.py`, `pakko/files.py`, `pakko/pdf_text.py`, `pakko/llm/client.py`, `pakko/llm/container_files.py`, `pakko/llm/context.py`, `pakko/llm/evidence.py`, `pakko/llm/prompts.py`.
 - Память и Telegram · `pakko/memory/repository.py`, `pakko/memory/service.py`, `pakko/telegram/actions.py`, `pakko/telegram/attachments.py`, `pakko/telegram/commands.py`, `pakko/telegram/delivery.py`, `pakko/telegram/handlers.py`, `pakko/telegram/localization.py`, `pakko/telegram/status.py`.
-- Проверки · `evals/run.py`, `evals/stage4.txt`, `tests/test_stage4_code.py`, `tests/test_stage4_documents.py`, `tests/test_stage4_research.py`, `tests/test_stage4_tools.py`, `tests/test_storage.py`.
+- Проверки · `evals/run.py`, `evals/stage4.txt`, `tests/test_stage4_code.py`, `tests/test_stage4_documents.py`, `tests/test_stage4_research.py`, `tests/test_stage4_tools.py`, `tests/test_storage.py`, `tests/test_telegram_integration.py`.
 - Документация · `README.md`, `docs/answer-quality.md`, `docs/deep-research.md`, `docs/stabilization.md`, `docs/stage4-report.md`, `docs/telegram-ux.md`, `docs/tools.md`.
