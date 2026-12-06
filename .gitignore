@@ -168,6 +168,7 @@ venv.bak/
 /site
 /docs/*
 !/docs/stabilization.md
+!/docs/answer-quality.md
 
 # mypy
 .mypy_cache/
@@ -226,4 +227,5 @@ pytest-cache-files-*/
 # Local Pakko runtime data
 data/*.sqlite3
 data/*.sqlite3-*
+/data/evals/
 
