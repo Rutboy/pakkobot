@@ -48,10 +48,11 @@ uv run --no-sync ruff format --check
 uv run --no-sync mypy pakko
 docker compose build pakko
 uv run --no-sync python -m evals.run --output data/evals/original-offline
-uv run --no-sync python -m evals.run --dataset tools --profile tools-ordinary --profile tools-research --output data/evals/tools-offline
+uv run --no-sync python -m evals.run --dataset tools --output data/evals/tools-offline
+uv run --no-sync python -m evals.run --dataset tools --deep-research --output data/evals/tools-research-offline
 ```
 
-Для live-прогона укажите новый каталог `--output`, `--live` и положительный `--max-cost-usd`. Для сравнения исследовательских режимов выберите категорию `deep_research` и при необходимости добавьте `--judge`. Для графика укажите `--profile tools-code --case tools-data-01`. Стандартные тесты и офлайн-evals не обращаются к платным API.
+Для live-прогона укажите новый каталог `--output`, `--live` и положительный `--max-cost-usd`. Для сравнения выберите категорию `deep_research` и прогоните её с `--deep-research` и без него. Для графика укажите `--code-interpreter --case tools-data-01`. Стандартные тесты и офлайн-evals используют фиктивные ответы. Сравнение результатов выполняется по отчётам отдельных прогонов. [Методика слепой оценки](answer-quality.md#слепая-оценка)
 
 Итоговый pytest прошёл 298 тестов. Ruff lint, Ruff format, mypy и проверка lock-файла прошли. Сборка Docker прошла. В офлайн-контейнере проверено чтение валидного PDF из итогового образа с исходным кодом приложения. Интеграционные тесты запускают `/research`, наблюдают фактический прогресс, останавливают оба направления через `/stop` и проверяют удаление статуса. Для файлов проверяется тело запроса `sendDocument` и сохранение основного ответа при отказе загрузки. Тесты подменяют транспорт Telegram. Ручная доставка нового файла через живой Telegram, нагрузочное тестирование и live-сравнение внешних поисковиков не проводились.
 

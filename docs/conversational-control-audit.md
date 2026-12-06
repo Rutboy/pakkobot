@@ -114,7 +114,7 @@ Telegram-router с тестовым транспортом и изолирова
 на этом варианте. Пилот мерил выбор и аргументы. Он не мерил успешность
 генерации с веб-поиском, завершение диалога или запись SQLite. Исходные
 результаты сохранены в `data/evals/control-architecture-pilot.json`.
-[Код сравнения](../evals/control_architecture.py)
+[Код исторического сравнения](https://github.com/Rutboy/pakkobot/blob/9dc76aea8e2e822d1ae94641197c62ed9032f330/evals/control_architecture.py)
 
 **До.** Telegram сначала фильтровал текст по словарю кандидатов.
 Structured Outputs могли пройти повторный набор позитивных эвристик.
