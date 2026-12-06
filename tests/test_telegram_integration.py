@@ -26,6 +26,9 @@ async def runtime(tmp_path: Path):
         openai_api_key="placeholder",
         database_path=tmp_path / "test.sqlite3",
         telegram_delivery_retries=1,
+        search_strategy="always",
+        citation_strategy="legacy",
+        answer_verification="off",
     )
     repository = SQLiteMemoryRepository(settings.database_path)
     await repository.init()

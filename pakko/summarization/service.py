@@ -8,8 +8,9 @@ from openai import APIError
 
 from pakko.config import Settings
 from pakko.llm.client import ModelResponseError, OpenAIResponsesClient
-from pakko.llm.prompts import SUMMARY_PROMPT
-from pakko.memory.repository import SQLiteMemoryRepository
+from pakko.llm.context import estimate_text_tokens, exchange_pairs
+from pakko.llm.prompts import SAFETY_PROMPT, SUMMARY_PROMPT, SUMMARY_PROMPT_V2
+from pakko.memory.repository import MessageRecord, SQLiteMemoryRepository
 from pakko.request import RequestBudget, RequestLimitError
 
 logger = logging.getLogger(__name__)
@@ -58,38 +59,56 @@ class SummarizationService:
 
     async def summarize_if_needed(self, chat_id: int) -> None:
         budget = RequestBudget.start(self._settings, maintenance=True)
+        budgeted = self._settings.context_strategy == "budgeted"
+        prompt = (
+            SUMMARY_PROMPT
+            if self._settings.prompt_version == "v1"
+            else f"{SAFETY_PROMPT}\n\n{SUMMARY_PROMPT_V2}"
+        )
         async with budget.timeout():
             snapshot = await self._repository.summary_snapshot(
                 chat_id,
                 self._settings.summarize_after_messages,
                 self._settings.max_recent_messages,
                 max_message_bytes=self._settings.max_input_tokens,
+                token_threshold=self._settings.summary_token_threshold if budgeted else None,
+                keep_pairs=budgeted,
             )
             if not snapshot or not snapshot.messages:
                 return
             entries: list[dict[str, str]] = []
             payload = {"previous_summary": snapshot.summary, "messages": entries}
             used = (
-                len(SUMMARY_PROMPT.encode("utf-8"))
-                + len(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
+                estimate_text_tokens(prompt)
+                + estimate_text_tokens(json.dumps(payload, ensure_ascii=False))
                 + 64
             )
-            selected = []
-            for message in snapshot.messages:
-                entry = {"role": message.role, "content": message.content}
-                size = len(json.dumps(entry, ensure_ascii=False).encode("utf-8")) + 2
+            selected: list[MessageRecord] = []
+            turns = (
+                exchange_pairs(snapshot.messages)
+                if budgeted
+                else ((message,) for message in snapshot.messages)
+            )
+            for turn in turns:
+                new_entries = [
+                    {"role": message.role, "content": message.content} for message in turn
+                ]
+                size = sum(
+                    estimate_text_tokens(json.dumps(entry, ensure_ascii=False)) + 2
+                    for entry in new_entries
+                )
                 if used + size > self._settings.max_input_tokens:
                     continue
                 used += size
-                entries.append(entry)
-                selected.append(message)
+                entries.extend(new_entries)
+                selected.extend(turn)
             if not entries:
                 logger.warning("summary_input_limit")
                 return
             snapshot.messages = selected
             result = await self._llm.summarize(
                 [
-                    {"role": "developer", "content": SUMMARY_PROMPT},
+                    {"role": "developer", "content": prompt},
                     {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
                 ],
                 budget=budget,

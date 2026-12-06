@@ -4,17 +4,21 @@ import math
 import random
 import re
 from base64 import b64encode
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from sqlite3 import Error as SQLiteError
-from typing import Any, Protocol
+from typing import Any, Protocol, TypeVar
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from openai import APIConnectionError, APIStatusError, AsyncOpenAI
+from pydantic import BaseModel
 
-from pakko.config import Settings
+from pakko.config import ReasoningEffort, Settings
+from pakko.llm.context import estimate_messages
+from pakko.llm.evidence import EvidenceBundle, extract_evidence
 from pakko.request import RequestBudget, RequestLimitError
+from pakko.search.decision import SearchPolicy, supported_effort
 
 logger = logging.getLogger(__name__)
 
@@ -26,6 +30,7 @@ RETRYABLE_STATUS_CODES = {408, 409, 429}
 QUOTA_ERROR_CODES = {"insufficient_quota", "billing_hard_limit_reached", "billing_not_active"}
 SEARCH_ERROR_CODES = {"web_search_error", "web_search_failed", "web_search_unavailable"}
 RETRY_MINIMUM_SECONDS = 1.0
+StructuredResult = TypeVar("StructuredResult", bound=BaseModel)
 
 
 class WebSearchUnavailable(Exception):
@@ -67,6 +72,8 @@ class LLMResult:
     web_search_used: bool = False
     status: str = "completed"
     incomplete_reason: str | None = None
+    evidence: EvidenceBundle = field(default_factory=EvidenceBundle)
+    search_failed: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -110,17 +117,75 @@ class OpenAIResponsesClient:
         *,
         use_web_search: bool,
         budget: RequestBudget | None = None,
+        search_policy: SearchPolicy | None = None,
+        reasoning_effort: ReasoningEffort | None = None,
+        user_text: str = "",
     ) -> LLMResult:
+        policy = search_policy or (
+            SearchPolicy.REQUIRED if use_web_search else SearchPolicy.DISABLED
+        )
         params: dict[str, Any] = {
             "model": self._settings.openai_model,
             "input": messages,
             "store": False,
             "truncation": "disabled",
         }
-        effort = self._settings.openai_reasoning_effort
-        if effort != "none" or self._settings.openai_model == "gpt-6-luna":
+        effort = supported_effort(
+            self._settings.openai_model, reasoning_effort or self._settings.openai_reasoning_effort
+        )
+        if effort is not None:
             params["reasoning"] = {"effort": effort}
-        if use_web_search:
+        if self._settings.enable_web_search and policy != SearchPolicy.DISABLED:
+            params["tools"] = [
+                {
+                    "type": "web_search",
+                    "search_context_size": self._settings.web_search_context_size,
+                }
+            ]
+            params["tool_choice"] = policy.value
+            if self._settings.citation_strategy == "structured":
+                params["include"] = ["web_search_call.action.sources"]
+
+        return await self._request(
+            params,
+            budget or RequestBudget.start(self._settings),
+            self._settings.max_output_tokens,
+            user_text=user_text,
+            input_limit=self._settings.context_token_budget
+            if self._settings.context_strategy == "budgeted"
+            else None,
+        )
+
+    async def structured_response(
+        self,
+        messages: list[dict[str, Any]],
+        response_model: type[StructuredResult],
+        *,
+        budget: RequestBudget,
+        output_limit: int = 1024,
+        require_web_search: bool = False,
+    ) -> StructuredResult:
+        params: dict[str, Any] = {
+            "model": self._settings.openai_model,
+            "input": messages,
+            "store": False,
+            "truncation": "disabled",
+            "text": {
+                "format": {
+                    "type": "json_schema",
+                    "name": response_model.__name__,
+                    "strict": True,
+                    "schema": response_model.model_json_schema(),
+                }
+            },
+        }
+        effort = supported_effort(
+            self._settings.openai_model,
+            "none" if self._settings.max_reasoning_effort == "none" else "low",
+        )
+        if effort is not None:
+            params["reasoning"] = {"effort": effort}
+        if require_web_search and self._settings.enable_web_search:
             params["tools"] = [
                 {
                     "type": "web_search",
@@ -128,10 +193,12 @@ class OpenAIResponsesClient:
                 }
             ]
             params["tool_choice"] = "required"
-
-        return await self._request(
-            params, budget or RequestBudget.start(self._settings), self._settings.max_output_tokens
+        result = await self._request(
+            params, budget, min(output_limit, self._settings.max_output_tokens)
         )
+        if result.status != "completed" or not result.text:
+            raise ModelResponseError("Structured response did not complete")
+        return response_model.model_validate_json(result.text, strict=True)
 
     async def summarize(
         self, messages: list[dict[str, str]], *, budget: RequestBudget | None = None
@@ -142,10 +209,12 @@ class OpenAIResponsesClient:
             "store": False,
             "truncation": "disabled",
         }
-        if self._settings.openai_reasoning_effort != "none":
-            params["reasoning"] = {"effort": "low"}
-        elif self._settings.openai_model == "gpt-6-luna":
-            params["reasoning"] = {"effort": "none"}
+        effort = supported_effort(
+            self._settings.openai_model,
+            "none" if self._settings.openai_reasoning_effort == "none" else "low",
+        )
+        if effort is not None:
+            params["reasoning"] = {"effort": effort}
 
         return await self._request(
             params,
@@ -154,12 +223,19 @@ class OpenAIResponsesClient:
         )
 
     async def _request(
-        self, params: dict[str, Any], budget: RequestBudget, output_limit: int
+        self,
+        params: dict[str, Any],
+        budget: RequestBudget,
+        output_limit: int,
+        *,
+        user_text: str = "",
+        input_limit: int | None = None,
     ) -> LLMResult:
         budget.begin_call()
-        input_size = self._check_text_size(params["input"])
+        limit = min(input_limit or self._settings.max_input_tokens, budget.input_left)
+        input_size = self._check_text_size(params["input"], limit=limit)
         if any(isinstance(message["content"], list) for message in params["input"]):
-            input_size = max(input_size, await self._check_attachment_tokens(params, budget))
+            input_size = max(input_size, await self._check_attachment_tokens(params, budget, limit))
         response, usage = await self._create_with_retries(params, budget, output_limit, input_size)
         search_requested = "tools" in params
         search_completed = self._has_web_search_call(response)
@@ -179,8 +255,19 @@ class OpenAIResponsesClient:
             raise ModelResponseError(f"Unexpected response status: {status}")
         if self._has_refusal(response):
             status = "refused"
-        text = self._extract_text(response)
-        if search_requested and not search_completed and status == "completed":
+        structured_citations = (
+            self._settings.citation_strategy == "structured" and "text" not in params
+        )
+        text, evidence = (
+            extract_evidence(response, user_text, search_available=search_requested)
+            if structured_citations
+            else (
+                self._extract_text(response, render_citations="text" not in params),
+                EvidenceBundle(),
+            )
+        )
+        search_missing = params.get("tool_choice") == "required" and not search_completed
+        if search_requested and (search_failed or search_missing) and status == "completed":
             if not text:
                 raise WebSearchUnavailable()
             status = "search_unavailable"
@@ -188,25 +275,30 @@ class OpenAIResponsesClient:
             text=text,
             usage=usage,
             model=str(getattr(response, "model", self._settings.openai_model)),
-            sources=self._extract_sources(response),
+            sources=(
+                [f"{source.title or source.url}: {source.url}" for source in evidence.sources]
+                if structured_citations
+                else self._extract_sources(response)
+            ),
             web_search_used=search_completed,
             status=status,
             incomplete_reason=reason,
+            evidence=evidence,
+            search_failed=search_failed or code in SEARCH_ERROR_CODES,
         )
 
-    def _check_text_size(self, messages: list[dict[str, Any]]) -> int:
-        # UTF-8 bytes conservatively bound ordinary text tokens. Leave space for message metadata.
-        size = 0
-        for message in messages:
-            content = message["content"]
-            if isinstance(content, list):
-                content = "".join(item.get("text", "") for item in content)
-            size += 32 + len(content.encode("utf-8"))
-        if size > self._settings.max_input_tokens:
+    def _check_text_size(self, messages: list[dict[str, Any]], *, limit: int) -> int:
+        size = estimate_messages(messages)
+        if size > limit:
             raise RequestLimitError("Input context exceeds the configured token budget")
         return size
 
-    async def _check_attachment_tokens(self, params: dict[str, Any], budget: RequestBudget) -> int:
+    async def _check_attachment_tokens(
+        self,
+        params: dict[str, Any],
+        budget: RequestBudget,
+        limit: int,
+    ) -> int:
         count_params = {
             key: value
             for key, value in params.items()
@@ -217,7 +309,7 @@ class OpenAIResponsesClient:
             counted = await self._client.responses.input_tokens.count(
                 **count_params, timeout=duration
             )
-        if counted.input_tokens > self._settings.max_input_tokens:
+        if counted.input_tokens > limit:
             raise RequestLimitError("Attachment exceeds the input token budget")
         return int(counted.input_tokens)
 
@@ -237,10 +329,17 @@ class OpenAIResponsesClient:
                 options["max_tool_calls"] = max_tools
             else:
                 max_tools = 0
-            reservation = await self._reserve_attempt(budget, max_output, max_tools)
+            estimate = self._estimate_attempt_cost(max_output, max_tools)
+            reservation = (
+                await self._ledger.reserve_cost(budget.user_id, estimate, self._settings)
+                if self._ledger is not None
+                else None
+            )
             try:
                 duration = min(budget.require_time(), self._settings.openai_timeout_seconds)
                 budget.input_left -= input_size
+                budget.provider_attempts += 1
+                budget.reserved_unknown_cost_usd += estimate
                 async with asyncio.timeout(duration):
                     response = await self._client.responses.create(**options, timeout=duration)
             except asyncio.CancelledError:
@@ -288,6 +387,12 @@ class OpenAIResponsesClient:
                 await asyncio.sleep(delay)
                 continue
             usage = self._extract_usage(response)
+            if usage.reported:
+                budget.input_left -= max(0, usage.input_tokens - input_size)
+                budget.estimated_cost_usd += usage.estimated_cost_usd
+                budget.reserved_unknown_cost_usd = max(
+                    0, budget.reserved_unknown_cost_usd - estimate
+                )
             budget.output_left -= usage.output_tokens if usage.reported else max_output
             budget.tools_left -= usage.web_search_calls if usage.reported else max_tools
             if usage.reported and self._ledger is not None and reservation is not None:
@@ -297,21 +402,26 @@ class OpenAIResponsesClient:
                 except (SQLiteError, TimeoutError) as exc:
                     logger.warning("openai_spend_settlement_failed error=%s", type(exc).__name__)
             logger.info(
-                "openai_attempt attempt=%s status=received usage=%s", attempt + 1, usage.reported
+                "openai_attempt attempt=%s status=received usage=%s input_estimate=%s "
+                "input=%s output=%s reasoning=%s tool_calls=%s cost_usd=%.6f",
+                attempt + 1,
+                usage.reported,
+                input_size,
+                usage.input_tokens,
+                usage.output_tokens,
+                usage.reasoning_tokens,
+                usage.web_search_calls,
+                usage.estimated_cost_usd,
             )
             return response, usage
         raise RuntimeError("OpenAI response retry loop exhausted")
 
-    async def _reserve_attempt(
-        self, budget: RequestBudget, max_output: int, max_tools: int
-    ) -> int | None:
-        if self._ledger is None:
-            return None
+    def _estimate_attempt_cost(self, max_output: int, max_tools: int) -> float:
         settings = self._settings
         estimated_input = (
             settings.max_input_tokens + max_tools * settings.search_tokens_per_call_reserve
         )
-        estimate = (
+        return (
             estimated_input
             * max(
                 settings.openai_input_price_usd_per_million,
@@ -319,7 +429,6 @@ class OpenAIResponsesClient:
             )
             + max_output * settings.openai_output_price_usd_per_million
         ) / 1_000_000 + max_tools * settings.openai_web_search_price_usd_per_call
-        return await self._ledger.reserve_cost(budget.user_id, estimate, settings)
 
     @staticmethod
     def _is_retryable_error(exc: Exception) -> bool:
@@ -398,7 +507,7 @@ class OpenAIResponsesClient:
         )
 
     @staticmethod
-    def _extract_text(response: Any) -> str:
+    def _extract_text(response: Any, *, render_citations: bool = True) -> str:
         chunks: list[str] = []
         for item in getattr(response, "output", []) or []:
             for content in getattr(item, "content", []) or []:
@@ -410,6 +519,8 @@ class OpenAIResponsesClient:
                         str(text),
                         list(getattr(content, "annotations", []) or []),
                     )
+                    if render_citations
+                    else str(text)
                 )
         if chunks:
             return "\n".join(chunks).strip()

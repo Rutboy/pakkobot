@@ -42,7 +42,6 @@ from pakko.request import (
     SpendLimitError,
     request_id,
 )
-from pakko.search import needs_web_search
 from pakko.telegram.formatting import TelegramChunk, plain_text_fallback, telegram_chunks
 from pakko.telegram.triggers import (
     is_addressed_to_bot,
@@ -313,17 +312,6 @@ def _plural_ru(value: int, one: str, few: str, many: str) -> str:
     return many
 
 
-def _should_show_search_status(
-    settings: Settings,
-    user_text: str,
-    reply_context: str | None,
-) -> bool:
-    if not settings.enable_web_search:
-        return False
-    probe_text = AssistantService._build_current_user_prompt(user_text, reply_context)
-    return needs_web_search(probe_text)
-
-
 async def _delete_message_safely(message: Message | None, budget: RequestBudget) -> None:
     if message is None or budget.remaining() <= 0:
         return
@@ -528,8 +516,10 @@ async def _process_message(
             return
     user_text = user_text or DEFAULT_ATTACHMENT_PROMPT
     reply_context = _reply_context_text(message)
-    status_message = None
-    if _should_show_search_status(settings, user_text, reply_context):
+    status_message: Message | None = None
+
+    async def show_search_status() -> None:
+        nonlocal status_message
         try:
             async with budget.timeout(cap=1):
                 status_message = await message.answer(SEARCH_STATUS_TEXT, reply_parameters=reply)
@@ -543,6 +533,7 @@ async def _process_message(
             reply_context=reply_context,
             attachments=attachments,
             budget=budget,
+            on_search_required=show_search_status,
         )
         await _deliver(message, reply, settings, assistant, prepared, budget, notice_reserve)
     finally:

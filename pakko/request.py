@@ -36,6 +36,9 @@ class RequestBudget:
     output_left: int
     tools_left: int
     user_id: int | None = None
+    estimated_cost_usd: float = 0.0
+    reserved_unknown_cost_usd: float = 0.0
+    provider_attempts: int = 0
 
     @classmethod
     def start(
