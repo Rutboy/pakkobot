@@ -1,15 +1,24 @@
-import asyncio
+import json
 import logging
-import time
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
+from openai import APIError
+
 from pakko.assistant.confidence import ConfidenceAssessment, assess_confidence
 from pakko.config import Settings
-from pakko.llm.client import LLMInputAttachment, LLMResult, OpenAIResponsesClient
+from pakko.llm.client import (
+    LLMInputAttachment,
+    LLMResult,
+    ModelResponseError,
+    OpenAIResponsesClient,
+    WebSearchUnavailable,
+)
 from pakko.llm.prompts import SYSTEM_PROMPT
 from pakko.memory.repository import MessageRecord
 from pakko.memory.service import MemoryService
+from pakko.request import RequestBudget, RequestLimitError
 from pakko.search import needs_web_search
 from pakko.summarization.service import SummarizationService
 
@@ -34,6 +43,15 @@ EMPTY_RESPONSE_FALLBACK = (
     "Я не получил содержательный ответ от модели. Попробуйте переформулировать запрос "
     "или добавить деталей, и я разберу его по существу."
 )
+SEARCH_NOTICE = "Интернет-проверка сейчас недоступна."
+CLEARED_NOTICE = "Контекст очищен. Начинаем новый диалог."
+
+
+@dataclass(frozen=True, slots=True)
+class PreparedAnswer:
+    text: str
+    generation: str | None = None
+    user_text: str | None = None
 
 
 class AssistantService:
@@ -58,11 +76,45 @@ class AssistantService:
     ) -> str:
         if self._memory.is_clear_intent(user_text):
             await self._memory.clear_chat(chat_id)
-            return "Контекст очищен. Начинаем новый диалог."
+            return CLEARED_NOTICE
 
+        budget = RequestBudget.start(self._settings)
+        async with budget.timeout():
+            prepared = await self.prepare_answer(
+                chat_id,
+                user_text,
+                reply_context=reply_context,
+                attachments=attachments,
+                budget=budget,
+            )
+            await self.record_delivery(chat_id, prepared, prepared.text)
+        return prepared.text
+
+    async def prepare_answer(
+        self,
+        chat_id: int,
+        user_text: str,
+        *,
+        reply_context: str | None = None,
+        attachments: list[LLMInputAttachment] | None = None,
+        budget: RequestBudget,
+    ) -> PreparedAnswer:
+        if len(user_text) > self._settings.max_user_message_chars:
+            raise RequestLimitError("User message exceeds configured length")
         loaded_context = await self._memory.load_context_with_status(chat_id)
         context = loaded_context.context
         input_attachments = attachments or []
+        if (
+            len(input_attachments) > self._settings.max_attachments
+            or sum(len(item.data) for item in input_attachments)
+            > self._settings.max_attachment_bytes
+            or any(
+                len(item.data) > self._settings.max_input_file_bytes for item in input_attachments
+            )
+        ):
+            raise RequestLimitError("Attachments exceed request limits")
+        if reply_context:
+            reply_context = reply_context[: self._settings.max_user_message_chars]
         current_user_prompt = self._build_current_user_prompt(user_text, reply_context)
         use_web_search = self._settings.enable_web_search and needs_web_search(current_user_prompt)
         messages = self._build_messages(
@@ -72,126 +124,110 @@ class AssistantService:
             attachments=input_attachments,
         )
 
-        started_at = time.perf_counter()
-        web_search_retry = False
-        web_search_fallback = False
-        timed_out = False
-        result, web_search_fallback = await self._create_initial_response(
-            messages,
-            use_web_search=use_web_search,
-            chat_id=chat_id,
+        deadline = budget.deadline
+        budget.deadline -= min(
+            self._settings.telegram_delivery_reserve_seconds, budget.remaining() / 3
         )
-        assessment = self._apply_confidence_assessment(result)
-
-        if self._should_retry_with_web_search(assessment, use_web_search, started_at):
-            try:
-                result = await self._create_response_with_improvement_budget(
-                    self._build_retry_messages(messages),
-                    use_web_search=True,
-                    started_at=started_at,
-                )
-                assessment = self._apply_confidence_assessment(result)
-                web_search_retry = True
-            except TimeoutError:
-                timed_out = True
-                logger.warning("web_search_retry_timeout chat_id=%s", chat_id)
-            except Exception:
-                logger.warning("web_search_retry_failed chat_id=%s", chat_id, exc_info=True)
-
-        if not result.text.strip():
-            logger.warning("empty_assistant_response chat_id=%s", chat_id)
-            result.text = EMPTY_RESPONSE_FALLBACK
-            assessment = self._apply_confidence_assessment(result)
-        elapsed_ms = int((time.perf_counter() - started_at) * 1000)
-
-        response_text = result.text
-        await self._memory.append_exchange(
-            chat_id,
-            self._memory_user_text(user_text, input_attachments),
-            response_text,
-        )
-        await self._summarization.summarize_if_needed(chat_id)
+        try:
+            result, fallback = await self._generate(messages, use_web_search, budget)
+        finally:
+            budget.deadline = deadline
 
         logger.info(
-            (
-                "assistant_response chat_id=%s web_search_requested=%s "
-                "web_search_retry=%s web_search_fallback=%s "
-                "web_search_used=%s confidence_level=%s source_reliability=%s "
-                "web_needed=%s confidence_marker_found=%s timed_out=%s sources=%s model=%s "
-                "tokens_in=%s tokens_out=%s tokens_total=%s cost_usd=%.6f elapsed_ms=%s "
-                "context_reset_due_to_inactivity=%s attachments=%s"
-            ),
-            chat_id,
-            use_web_search,
-            web_search_retry,
-            web_search_fallback,
+            "assistant_response status=%s web_search_used=%s input=%s output=%s "
+            "search_calls=%s cost_usd=%.6f context_reset=%s",
+            result.status,
             result.web_search_used,
-            assessment.level,
-            assessment.source,
-            assessment.web_needed,
-            assessment.marker_found,
-            timed_out,
-            len(result.sources),
-            result.model,
             result.usage.input_tokens,
             result.usage.output_tokens,
-            result.usage.total_tokens,
+            result.usage.web_search_calls,
             result.usage.estimated_cost_usd,
-            elapsed_ms,
             loaded_context.reset_due_to_inactivity,
-            len(input_attachments),
         )
-        return response_text[: self._settings.max_response_chars].strip()
+        if result.status == "refused" or result.incomplete_reason == "content_filter":
+            return PreparedAnswer("Модель не смогла ответить на этот запрос.", context.generation)
+        if not result.text:
+            notice = (
+                "Ответ не завершён в пределах лимита генерации."
+                if (result.status == "incomplete")
+                else EMPTY_RESPONSE_FALLBACK
+            )
+            return PreparedAnswer(notice, context.generation)
+        text = result.text
+        if result.status == "incomplete":
+            text = f"Ответ получился неполным.\n\n{text}"
+        if (
+            fallback
+            or result.status == "search_unavailable"
+            or (use_web_search and result.status == "incomplete" and not result.web_search_used)
+        ):
+            text = f"{SEARCH_NOTICE}\n\n{text}"
+        return PreparedAnswer(
+            text, context.generation, self._memory_user_text(user_text, input_attachments)
+        )
 
-    async def _create_initial_response(
+    async def is_current(self, chat_id: int, answer: PreparedAnswer) -> bool:
+        return not answer.generation or await self._memory.is_current(chat_id, answer.generation)
+
+    async def record_delivery(
+        self, chat_id: int, answer: PreparedAnswer, delivered_text: str, *, partial: bool = False
+    ) -> None:
+        if answer.user_text is None or not delivered_text:
+            return
+        if partial:
+            delivered_text += "\n\n[Ответ доставлен частично.]"
+        if await self._memory.append_exchange(
+            chat_id, answer.user_text, delivered_text, answer.generation
+        ):
+            self._summarization.schedule(chat_id)
+
+    async def _generate(
         self,
         messages: list[dict[str, Any]],
-        *,
         use_web_search: bool,
-        chat_id: int,
+        budget: RequestBudget,
     ) -> tuple[LLMResult, bool]:
+        fallback = False
         try:
-            result = await self._llm.create_response(messages, use_web_search=use_web_search)
-            return result, False
-        except Exception:
+            async with budget.timeout():
+                result = await self._llm.create_response(
+                    messages, use_web_search=use_web_search, budget=budget
+                )
+        except WebSearchUnavailable:
             if not use_web_search:
                 raise
-            logger.warning("web_search_initial_failed chat_id=%s", chat_id, exc_info=True)
-            result = await self._llm.create_response(
-                self._build_web_search_unavailable_messages(messages),
-                use_web_search=False,
-            )
-            return result, True
-
-    async def _create_response_with_improvement_budget(
-        self,
-        messages: list[dict[str, Any]],
-        *,
-        use_web_search: bool,
-        started_at: float,
-    ) -> LLMResult:
-        timeout = self._remaining_answer_seconds(started_at)
-        if timeout <= 0:
-            raise TimeoutError("Answer improvement budget exceeded")
-        return await asyncio.wait_for(
-            self._llm.create_response(messages, use_web_search=use_web_search),
-            timeout=timeout,
-        )
-
-    def _should_retry_with_web_search(
-        self,
-        assessment: ConfidenceAssessment,
-        use_web_search: bool,
-        started_at: float,
-    ) -> bool:
-        if not self._settings.enable_web_search or use_web_search:
-            return False
-        if not assessment.should_improve_with_web_search:
-            return False
-        return self._remaining_answer_seconds(started_at) > 1
-
-    def _remaining_answer_seconds(self, started_at: float) -> float:
-        return self._settings.max_answer_seconds - (time.perf_counter() - started_at)
+            fallback = True
+            async with budget.timeout():
+                result = await self._llm.create_response(
+                    self._build_web_search_unavailable_messages(messages),
+                    use_web_search=False,
+                    budget=budget,
+                )
+        assessment = self._apply_confidence_assessment(result)
+        if (
+            self._settings.enable_web_search
+            and not use_web_search
+            and result.status == "completed"
+            and assessment.should_improve_with_web_search
+            and budget.remaining() > 1
+        ):
+            try:
+                async with budget.timeout():
+                    improved = await self._llm.create_response(
+                        self._build_retry_messages(messages), use_web_search=True, budget=budget
+                    )
+                self._apply_confidence_assessment(improved)
+                if improved.status == "completed" and improved.text:
+                    result = improved
+            except (
+                TimeoutError,
+                APIError,
+                RequestLimitError,
+                ModelResponseError,
+                WebSearchUnavailable,
+            ) as exc:
+                logger.warning("web_search_improvement_failed error=%s", type(exc).__name__)
+        return result, fallback
 
     @staticmethod
     def _apply_confidence_assessment(result: LLMResult) -> ConfidenceAssessment:
@@ -203,11 +239,9 @@ class AssistantService:
     def _build_current_user_prompt(user_text: str, reply_context: str | None) -> str:
         if not reply_context:
             return user_text
-        return (
-            "Context from the Telegram message this request replies to:\n"
-            f"{reply_context.strip()}\n\n"
-            "Current user request:\n"
-            f"{user_text}"
+        return json.dumps(
+            {"quoted_telegram_reply": reply_context.strip(), "current_request": user_text},
+            ensure_ascii=False,
         )
 
     @staticmethod
@@ -241,25 +275,30 @@ class AssistantService:
         attachments: list[LLMInputAttachment] | None = None,
     ) -> list[dict[str, Any]]:
         today = datetime.now(UTC).date().isoformat()
-        messages: list[dict[str, Any]] = [
-            {
-                "role": "developer",
-                "content": f"{SYSTEM_PROMPT}\nТекущая дата UTC: {today}.",
-            }
-        ]
+        instructions = f"{SYSTEM_PROMPT}\nТекущая дата UTC: {today}."
+        messages: list[dict[str, Any]] = [{"role": "developer", "content": instructions}]
+        # Leave room for trusted search instructions and per-message framing.
+        used = len(instructions.encode()) + len(user_text.encode()) + 1024
+        recent = []
+        for message in reversed(recent_messages):
+            if message.role not in {"user", "assistant"}:
+                continue
+            message_size = len(message.content.encode()) + 32
+            if used + message_size > self._settings.max_input_tokens:
+                break
+            used += message_size
+            recent.append({"role": message.role, "content": message.content})
         if summary:
-            messages.append(
-                {
-                    "role": "developer",
-                    "content": f"Краткий контекст предыдущего диалога:\n{summary}",
-                }
-            )
-        for message in recent_messages:
-            messages.append({"role": message.role, "content": message.content})
-        messages.append({
-            "role": "user",
-            "content": self._build_user_content(user_text, attachments or []),
-        })
+            summary_context = json.dumps({"conversation_summary": summary}, ensure_ascii=False)
+            if used + len(summary_context.encode()) + 32 <= self._settings.max_input_tokens:
+                messages.append({"role": "user", "content": summary_context})
+        messages.extend(reversed(recent))
+        messages.append(
+            {
+                "role": "user",
+                "content": self._build_user_content(user_text, attachments or []),
+            }
+        )
         return messages
 
     @staticmethod

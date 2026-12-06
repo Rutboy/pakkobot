@@ -1,12 +1,45 @@
 import html
 import re
 from collections.abc import Iterable
+from dataclasses import dataclass
+from html.parser import HTMLParser
 
 TELEGRAM_LIMIT = 4096
 TELEGRAM_HTML_LIMIT = 3900
 
 HEADING_RE = re.compile(r"^\s{0,3}#{1,6}\s+(.+?)\s*$")
 BOLD_RE = re.compile(r"\*\*(.+?)\*\*")
+FENCE_RE = re.compile(r"^\s*`{3,}(?:[\w+.#-]+)?\s*$")
+
+
+@dataclass(frozen=True, slots=True)
+class TelegramChunk:
+    html: str
+    plain: str
+
+
+class _RenderedMarkdown(HTMLParser):
+    """Keep generated tags separate from visible text while choosing chunk boundaries."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.tags: list[tuple[str, str]] = []
+        self.parts: list[tuple[str, tuple[tuple[str, str], ...]]] = []
+        self.urls: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        self.tags.append((tag, self.get_starttag_text() or f"<{tag}>"))
+        if tag == "a":
+            href = dict(attrs).get("href")
+            if href and href not in self.urls:
+                self.urls.append(href)
+
+    def handle_endtag(self, tag: str) -> None:
+        if self.tags and self.tags[-1][0] == tag:
+            self.tags.pop()
+
+    def handle_data(self, data: str) -> None:
+        self.parts.append((data, tuple(self.tags)))
 
 
 def split_for_telegram(text: str, limit: int = TELEGRAM_LIMIT) -> Iterable[str]:
@@ -26,19 +59,126 @@ def split_for_telegram(text: str, limit: int = TELEGRAM_LIMIT) -> Iterable[str]:
 
 def markdown_to_telegram_html(text: str) -> str:
     lines: list[str] = []
-    for raw_line in text.splitlines():
+    code: list[str] | None = None
+    for raw_line in text.split("\n"):
+        if FENCE_RE.fullmatch(raw_line):
+            if code is None:
+                code = []
+            else:
+                lines.append(f"<pre><code>{html.escape(chr(10).join(code))}</code></pre>")
+                code = None
+            continue
+        if code is not None:
+            code.append(raw_line)
+            continue
         heading = HEADING_RE.match(raw_line)
         if heading:
             title = BOLD_RE.sub(r"\1", heading.group(1))
-            lines.append(f"<b>{html.escape(title, quote=False)}</b>")
+            lines.append(f"<b>{_format_inline(title)}</b>")
             continue
         lines.append(_format_inline(raw_line))
+    if code is not None:
+        lines.append(f"<pre><code>{html.escape(chr(10).join(code))}</code></pre>")
     return "\n".join(lines).strip()
 
 
 def split_markdown_as_telegram_html(text: str) -> Iterable[str]:
-    for chunk in split_for_telegram(text, TELEGRAM_HTML_LIMIT):
-        yield markdown_to_telegram_html(chunk)
+    for chunk in telegram_chunks(text):
+        yield chunk.html
+
+
+def plain_text_fallback(chunk: TelegramChunk) -> str:
+    parser = _RenderedMarkdown()
+    parser.feed(chunk.html)
+    parser.close()
+    if not parser.urls:
+        return chunk.plain
+    with_urls = chunk.plain + "\n\n" + "\n".join(parser.urls)
+    if len(with_urls.encode("utf-16-le")) // 2 <= TELEGRAM_LIMIT:
+        return with_urls
+    return chunk.plain
+
+
+def telegram_chunks(text: str) -> Iterable[TelegramChunk]:
+    rendered = markdown_to_telegram_html(text)
+    parser = _RenderedMarkdown()
+    parser.feed(rendered)
+    parser.close()
+    plain = "".join(part for part, _ in parser.parts)
+    if not plain.strip():
+        return
+    if len(plain.encode("utf-16-le")) // 2 <= TELEGRAM_HTML_LIMIT:
+        yield TelegramChunk(rendered, plain)
+        return
+
+    locations = []
+    links: list[tuple[int, int]] = []
+    offset = 0
+    previous_anchor = None
+    for part, tags in parser.parts:
+        end = offset + len(part)
+        locations.append((offset, end, part, tags))
+        anchor = next((value for name, value in tags if name == "a"), None)
+        if anchor:
+            if anchor == previous_anchor:
+                links[-1] = (links[-1][0], end)
+            else:
+                links.append((offset, end))
+        previous_anchor = anchor
+        offset = end
+
+    start = part_index = link_index = 0
+    while start < len(plain):
+        latest = _utf16_end(plain, start, TELEGRAM_HTML_LIMIT)
+        end = latest
+        if latest < len(plain):
+            for boundary in ("\n\n", "\n", ". ", "! ", "? ", " "):
+                position = plain.rfind(boundary, start + (latest - start) // 2, latest)
+                if position != -1:
+                    end = position + len(boundary)
+                    break
+        while link_index < len(links) and links[link_index][1] <= end:
+            link_index += 1
+        if link_index < len(links):
+            left, right = links[link_index]
+            if left < end < right:
+                if right <= latest:
+                    end = right
+                elif left > start:
+                    end = left
+        output: list[str] = []
+        active: tuple[tuple[str, str], ...] = ()
+        while part_index < len(locations):
+            left, right, part, tags = locations[part_index]
+            if left >= end:
+                break
+            shared = 0
+            for active_tag, tag in zip(active, tags, strict=False):
+                if active_tag != tag:
+                    break
+                shared += 1
+            output.extend(f"</{tag}>" for tag, _ in reversed(active[shared:]))
+            output.extend(opening for _, opening in tags[shared:])
+            output.append(html.escape(part[max(start - left, 0) : end - left], quote=False))
+            active = tags
+            if right > end:
+                break
+            part_index += 1
+        output.extend(f"</{tag}>" for tag, _ in reversed(active))
+        segment = plain[start:end]
+        if segment.strip():
+            yield TelegramChunk("".join(output), segment)
+        start = end
+
+
+def _utf16_end(value: str, start: int, limit: int) -> int:
+    end = start
+    for char in value[start : start + limit]:
+        limit -= 2 if ord(char) > 0xFFFF else 1
+        if limit < 0:
+            break
+        end += 1
+    return end
 
 
 def _format_inline(text: str) -> str:
@@ -46,6 +186,14 @@ def _format_inline(text: str) -> str:
     cursor = 0
     while cursor < len(text):
         link = _find_next_markdown_link(text, cursor)
+        bold = BOLD_RE.search(text, cursor)
+        if bold is not None and (
+            link is None or (bold.start() < link[0] and bold.end() >= link[1])
+        ):
+            parts.append(html.escape(text[cursor : bold.start()], quote=False))
+            parts.append(f"<b>{_format_inline(bold.group(1))}</b>")
+            cursor = bold.end()
+            continue
         if link is None:
             parts.append(_format_bold(text[cursor:]))
             break
