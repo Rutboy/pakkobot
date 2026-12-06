@@ -1,12 +1,24 @@
+import os
 from functools import lru_cache
 from pathlib import Path
 from typing import Literal
 
 from pydantic import Field, SecretStr, field_validator, model_validator
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic_settings import BaseSettings, DotEnvSettingsSource, SettingsConfigDict
 
 ReasoningEffort = Literal["none", "low", "medium", "high", "xhigh"]
 SearchContextSize = Literal["low", "medium", "high"]
+
+REMOVED_ENV_KEYS = {
+    "ANSWER_VERIFICATION",
+    "CITATION_STRATEGY",
+    "CONTEXT_STRATEGY",
+    "IMAGE_DETAIL",
+    "OPENAI_REASONING_EFFORT",
+    "PROMPT_VERSION",
+    "REASONING_STRATEGY",
+    "SEARCH_STRATEGY",
+}
 
 
 class Settings(BaseSettings):
@@ -15,10 +27,6 @@ class Settings(BaseSettings):
     openai_api_key: SecretStr = Field(alias="OPENAI_API_KEY")
 
     openai_model: str = "gpt-6-luna"
-    openai_reasoning_effort: ReasoningEffort = Field(
-        default="medium",
-        alias="OPENAI_REASONING_EFFORT",
-    )
     openai_timeout_seconds: float = Field(default=30.0, gt=0)
     openai_request_retries: int = Field(default=2, ge=0, le=10)
     max_answer_seconds: float = Field(default=60.0, gt=0)
@@ -107,16 +115,10 @@ class Settings(BaseSettings):
     log_level: str = Field(default="INFO", alias="LOG_LEVEL")
 
     enable_web_search: bool = Field(default=True, alias="ENABLE_WEB_SEARCH")
-    search_strategy: Literal["adaptive", "adaptive_v3", "always"] = "adaptive"
-    reasoning_strategy: Literal["adaptive", "adaptive_v3", "fixed"] = "adaptive"
     max_reasoning_effort: ReasoningEffort = "high"
-    prompt_version: Literal["v1", "v2", "v3"] = "v2"
-    citation_strategy: Literal["legacy", "structured"] = "structured"
-    answer_verification: Literal["off", "selective", "selective_v3", "always"] = "selective"
+    enable_answer_verification: bool = True
     max_answer_revisions: int = Field(default=1, ge=0, le=2)
     verification_min_seconds: float = Field(default=8, gt=0)
-    context_strategy: Literal["legacy", "budgeted", "relevant"] = "budgeted"
-    image_detail: Literal["low", "adaptive"] = "low"
     context_token_budget: int | None = Field(default=None, ge=6_000, le=272_000)
     summary_token_threshold: int | None = Field(default=12_000, ge=256)
     web_search_context_size: SearchContextSize = Field(
@@ -250,3 +252,9 @@ class Settings(BaseSettings):
 @lru_cache
 def load_settings() -> Settings:
     return Settings()  # type: ignore[call-arg]  # Required values come from the environment.
+
+
+def removed_env_keys() -> list[str]:
+    names = {name.upper() for name in os.environ}
+    names.update(name.upper() for name in DotEnvSettingsSource(Settings).env_vars)
+    return sorted(names & REMOVED_ENV_KEYS)

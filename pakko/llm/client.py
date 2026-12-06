@@ -10,7 +10,6 @@ from email.utils import parsedate_to_datetime
 from pathlib import PurePosixPath
 from sqlite3 import Error as SQLiteError
 from typing import Any, Protocol, TypeVar
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from openai import APIConnectionError, APIError, APIStatusError, AsyncOpenAI
 from pydantic import BaseModel
@@ -28,16 +27,13 @@ from pakko.llm.container_files import (
 from pakko.llm.context import estimate_messages
 from pakko.llm.evidence import EvidenceBundle, extract_evidence
 from pakko.llm.prompts import DATA_ANALYSIS_PROMPT, SAFETY_PROMPT
+from pakko.model_profiles import EFFORTS
 from pakko.request import RequestBudget, RequestLimitError, Stage
 from pakko.search.decision import SearchPolicy, supported_effort
 from pakko.tools.registry import ToolDefinition, ToolResult, ToolSession
 
 logger = logging.getLogger(__name__)
 
-TRACKING_QUERY_PREFIXES = ("utm_",)
-TRACKING_QUERY_KEYS = {"fbclid", "gclid", "yclid", "mc_cid", "mc_eid", "igshid", "ref"}
-MAX_INLINE_CITATIONS = 5
-MARKDOWN_LINK_RE = re.compile(r"\[([^\]]+)]\((https?://[^\s)]+)\)")
 FILE_OUTPUT_REQUEST = re.compile(
     r"график|диаграмм|экспорт|\b(?:plot|chart|export)\b|"
     r"\b(?:save|return|attach|send|сохрани|верни|прикрепи|пришли)\b"
@@ -95,7 +91,6 @@ class LLMResult:
     text: str
     usage: LLMUsage
     model: str
-    sources: list[str]
     web_search_used: bool = False
     status: str = "completed"
     incomplete_reason: str | None = None
@@ -228,7 +223,10 @@ class OpenAIResponsesClient:
             "truncation": "disabled",
         }
         effort = supported_effort(
-            self._settings.openai_model, reasoning_effort or self._settings.openai_reasoning_effort
+            self._settings.openai_model,
+            reasoning_effort
+            if reasoning_effort is not None
+            else min(self._settings.max_reasoning_effort, "low", key=EFFORTS.index),
         )
         if effort is not None:
             params["reasoning"] = {"effort": effort}
@@ -240,18 +238,13 @@ class OpenAIResponsesClient:
                 }
             ]
             params["tool_choice"] = policy.value
-            if self._settings.citation_strategy == "structured":
-                params["include"] = ["web_search_call.action.sources"]
+            params["include"] = ["web_search_call.action.sources"]
 
         budget = budget or RequestBudget.start(self._settings)
         limit = min(
             output_limit or self._settings.max_output_tokens, self._settings.max_output_tokens
         )
-        input_limit = (
-            self._settings.context_token_budget
-            if self._settings.context_strategy != "legacy"
-            else None
-        )
+        input_limit = self._settings.context_token_budget
         if (
             local_tools
             and self._settings.enable_exact_tools
@@ -540,39 +533,6 @@ class OpenAIResponsesClient:
         fallback.tool_results = tuple(session.successes)
         return fallback
 
-    async def function_candidates(
-        self,
-        messages: list[dict[str, Any]],
-        functions: list[dict[str, Any]],
-        *,
-        budget: RequestBudget,
-        output_limit: int = 1200,
-    ) -> tuple[LLMResult, list[tuple[str, str]]]:
-        """Return one completed batch of proposals; this client never executes them."""
-        effort = supported_effort(
-            self._settings.openai_model,
-            "none" if self._settings.max_reasoning_effort == "none" else "low",
-        )
-        params = {
-            "model": self._settings.openai_model,
-            "input": messages,
-            "store": False,
-            "truncation": "disabled",
-            "tools": functions,
-            "tool_choice": "auto",
-            "parallel_tool_calls": True,
-            **({"reasoning": {"effort": effort}} if effort is not None else {}),
-        }
-        items: list[Any] = []
-        result = await self._request(
-            params, budget, min(output_limit, self._settings.max_output_tokens), output_items=items
-        )
-        if result.status != "completed":
-            raise ModelResponseError("Function proposals did not complete")
-        return result, [
-            (item.name, item.arguments) for item in items if item.type == "function_call"
-        ]
-
     async def structured_response(
         self,
         messages: list[dict[str, Any]],
@@ -628,7 +588,7 @@ class OpenAIResponsesClient:
         }
         effort = supported_effort(
             self._settings.openai_model,
-            "none" if self._settings.openai_reasoning_effort == "none" else "low",
+            "none" if self._settings.max_reasoning_effort == "none" else "low",
         )
         if effort is not None:
             params["reasoning"] = {"effort": effort}
@@ -656,7 +616,7 @@ class OpenAIResponsesClient:
         if output_items is not None:
             input_size += estimate_messages(params.get("tools", []))
         attachments = self._has_binary_inputs(params)
-        count_large = self._settings.context_strategy == "relevant" and input_size >= limit * 0.8
+        count_large = input_size >= limit * 0.8
         if attachments or count_large:
             try:
                 counted = await self._check_attachment_tokens(params, budget, limit)
@@ -694,25 +654,12 @@ class OpenAIResponsesClient:
             raise ModelResponseError(f"Unexpected response status: {status}")
         if self._has_refusal(response):
             status = "refused"
-        structured_citations = (
-            self._settings.citation_strategy == "structured"
-            or budget.research
-            or budget.operation == "scheduled"
-        ) and "text" not in params
-        text, evidence = (
-            extract_evidence(
-                response,
-                user_text,
-                search_available=search_requested,
-                label_unverified=self._settings.prompt_version != "v3",
-                retain_citation_context=budget.research,
+        if "text" in params:
+            text, evidence = self._extract_text(response), EvidenceBundle()
+        else:
+            text, evidence = extract_evidence(
+                response, user_text, retain_citation_context=budget.research
             )
-            if structured_citations
-            else (
-                self._extract_text(response, render_citations="text" not in params),
-                EvidenceBundle(),
-            )
-        )
         search_missing = params.get("tool_choice") == "required" and not search_completed
         if search_requested and (search_failed or search_missing) and status == "completed":
             if not text:
@@ -724,11 +671,6 @@ class OpenAIResponsesClient:
             text=text,
             usage=usage,
             model=str(getattr(response, "model", self._settings.openai_model)),
-            sources=(
-                [f"{source.title or source.url}: {source.url}" for source in evidence.sources]
-                if structured_citations
-                else self._extract_sources(response)
-            ),
             web_search_used=search_completed,
             status=status,
             incomplete_reason=reason,
@@ -1044,21 +986,14 @@ class OpenAIResponsesClient:
         )
 
     @staticmethod
-    def _extract_text(response: Any, *, render_citations: bool = True) -> str:
+    def _extract_text(response: Any) -> str:
         chunks: list[str] = []
         for item in getattr(response, "output", []) or []:
             for content in getattr(item, "content", []) or []:
                 text = getattr(content, "text", None)
                 if not text:
                     continue
-                chunks.append(
-                    OpenAIResponsesClient._apply_inline_citations(
-                        str(text),
-                        list(getattr(content, "annotations", []) or []),
-                    )
-                    if render_citations
-                    else str(text)
-                )
+                chunks.append(str(text))
         if chunks:
             return "\n".join(chunks).strip()
 
@@ -1066,51 +1001,6 @@ class OpenAIResponsesClient:
         if output_text:
             return str(output_text).strip()
         return ""
-
-    @staticmethod
-    def _apply_inline_citations(text: str, annotations: list[Any]) -> str:
-        citations = [annotation for annotation in annotations if getattr(annotation, "url", None)]
-        if not citations:
-            return text
-
-        selected = citations[:MAX_INLINE_CITATIONS]
-        selected_ids = {id(annotation) for annotation in selected}
-        parts: list[str] = []
-        cursor = 0
-        for annotation in citations:
-            start = int(getattr(annotation, "start_index", -1))
-            end = int(getattr(annotation, "end_index", -1))
-            url = normalize_source_url(str(getattr(annotation, "url", "")))
-            if not url or start < cursor or end <= start or end > len(text):
-                continue
-            parts.append(text[cursor:start])
-            label = text[start:end]
-            if id(annotation) in selected_ids:
-                parts.append(f"[{citation_label(label)}]({url})")
-            else:
-                parts.append(label)
-            cursor = end
-        parts.append(text[cursor:])
-        return "".join(parts)
-
-    @staticmethod
-    def _extract_sources(response: Any) -> list[str]:
-        sources: list[str] = []
-        seen: set[str] = set()
-        for item in getattr(response, "output", []) or []:
-            for content in getattr(item, "content", []) or []:
-                for annotation in getattr(content, "annotations", []) or []:
-                    OpenAIResponsesClient._append_source(sources, seen, annotation)
-        return sources[:MAX_INLINE_CITATIONS]
-
-    @staticmethod
-    def _append_source(sources: list[str], seen: set[str], source: Any) -> None:
-        url = normalize_source_url(str(getattr(source, "url", "") or ""))
-        title = str(getattr(source, "title", "") or url)
-        if not url or url in seen:
-            return
-        seen.add(url)
-        sources.append(f"{title}: {url}")
 
     @staticmethod
     def _has_web_search_call(response: Any) -> bool:
@@ -1127,31 +1017,3 @@ class OpenAIResponsesClient:
             for item in getattr(response, "output", []) or []
             for part in getattr(item, "content", []) or []
         )
-
-
-def normalize_source_url(url: str) -> str:
-    if not url:
-        return ""
-    try:
-        split = urlsplit(url)
-    except ValueError:
-        return ""
-    if split.scheme not in {"http", "https"} or not split.hostname or split.username:
-        return ""
-    query = urlencode(
-        [
-            (key, value)
-            for key, value in parse_qsl(split.query, keep_blank_values=True)
-            if key not in TRACKING_QUERY_KEYS
-            and not any(key.startswith(prefix) for prefix in TRACKING_QUERY_PREFIXES)
-        ],
-        doseq=True,
-    )
-    return urlunsplit((split.scheme, split.netloc, split.path, query, ""))
-
-
-def citation_label(label: str) -> str:
-    markdown_link = MARKDOWN_LINK_RE.search(label)
-    if markdown_link:
-        return markdown_link.group(1).strip()
-    return label.strip(" ()[]") or "Источник"

@@ -155,6 +155,7 @@ async def test_expired_backlog_does_not_block_fresh_reminder(scheduler):
 async def test_daily_news_searches_and_delivers_digest_then_advances(scheduler):
     from pakko.assistant.service import AssistantService
     from pakko.llm.client import LLMResult, LLMUsage, OpenAIResponsesClient
+    from pakko.llm.evidence import Citation, EvidenceBundle, Source
     from pakko.memory.service import MemoryService
     from pakko.scheduling import ReminderService, ReminderSpec
     from pakko.search.decision import SearchPolicy
@@ -197,8 +198,11 @@ async def test_daily_news_searches_and_delivers_digest_then_advances(scheduler):
             f"Вышла новая версия модели. [Источник]({source})",
             LLMUsage(web_search_calls=1),
             settings.openai_model,
-            [source],
             web_search_used=True,
+            evidence=EvidenceBundle(
+                (Source("s1", source, None, "example.org", datetime.now(UTC)),),
+                (Citation("s1", 0, 0, 7, "Release"),),
+            ),
         )
 
     llm.create_response.side_effect = search
@@ -222,6 +226,7 @@ async def test_daily_news_searches_and_delivers_digest_then_advances(scheduler):
 async def test_monitor_silent_until_cited_release_meets_condition(scheduler):
     from pakko.assistant.service import AssistantService
     from pakko.llm.client import LLMResult, LLMUsage, OpenAIResponsesClient
+    from pakko.llm.evidence import Citation, EvidenceBundle, Source
     from pakko.memory.service import MemoryService
     from pakko.scheduling import ReminderService, ReminderSpec
     from pakko.summarization.service import SummarizationService
@@ -260,8 +265,11 @@ async def test_monitor_silent_until_cited_release_meets_condition(scheduler):
             f"Version 2.0, published 2026-12-08. [Release]({source})",
             LLMUsage(),
             settings.openai_model,
-            [source],
             web_search_used=True,
+            evidence=EvidenceBundle(
+                (Source("s1", source, None, "example.org", datetime.now(UTC)),),
+                (Citation("s1", 0, 0, 7, "Release"),),
+            ),
         )
         for _ in range(3)
     ]

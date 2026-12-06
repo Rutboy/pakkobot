@@ -1006,7 +1006,6 @@ class SQLiteMemoryRepository:
         *,
         max_message_bytes: int = 272_000,
         token_threshold: int | None = None,
-        keep_pairs: bool = False,
     ) -> SummarySnapshot | None:
         async with self._transaction(write=False) as db:
             chats = await db.execute_fetchall(
@@ -1030,39 +1029,30 @@ class SQLiteMemoryRepository:
                 if next(iter(size))[0] < token_threshold:
                     return None
                 keep = 2
-            if keep_pairs:
-                # Rank all eligible rows before discarding oversized pairs, so a dropped row
-                # cannot pair a user message with the answer to another turn.
-                messages = await db.execute_fetchall(
-                    """WITH earlier AS (
-                         SELECT id, role, content, created_at,
-                           LEAD(id) OVER turns AS next_id, LEAD(role) OVER turns AS next_role,
-                           LEAD(LENGTH(CAST(content AS BLOB))) OVER turns AS next_bytes
-                         FROM messages
-                         WHERE chat_id = ? AND id < (
-                           SELECT id FROM messages WHERE chat_id = ? ORDER BY id DESC
-                           LIMIT 1 OFFSET ?
-                         )
-                         WINDOW turns AS (ORDER BY id)
-                       ), pairs AS (
-                         SELECT id, next_id FROM earlier
-                         WHERE role = 'user' AND next_role = 'assistant'
-                           AND LENGTH(CAST(content AS BLOB)) + next_bytes <= ?
-                         ORDER BY id LIMIT ?
-                       )
-                       SELECT id, role, content, created_at FROM earlier
-                       WHERE id IN (SELECT id FROM pairs UNION ALL SELECT next_id FROM pairs)
-                       ORDER BY id""",
-                    (chat_id, chat_id, keep + keep % 2 - 1, max_message_bytes, minimum // 2),
-                )
-            else:
-                messages = await db.execute_fetchall(
-                    """SELECT id, role, content, created_at FROM messages
-                       WHERE chat_id = ? AND id < (
-                         SELECT id FROM messages WHERE chat_id = ? ORDER BY id DESC LIMIT 1 OFFSET ?
-                       ) AND LENGTH(CAST(content AS BLOB)) <= ? ORDER BY id LIMIT ?""",
-                    (chat_id, chat_id, keep - 1, max_message_bytes, minimum),
-                )
+            # Rank all eligible rows before discarding oversized pairs, so a dropped row
+            # cannot pair a user message with the answer to another turn.
+            messages = await db.execute_fetchall(
+                """WITH earlier AS (
+                     SELECT id, role, content, created_at,
+                       LEAD(id) OVER turns AS next_id, LEAD(role) OVER turns AS next_role,
+                       LEAD(LENGTH(CAST(content AS BLOB))) OVER turns AS next_bytes
+                     FROM messages
+                     WHERE chat_id = ? AND id < (
+                       SELECT id FROM messages WHERE chat_id = ? ORDER BY id DESC
+                       LIMIT 1 OFFSET ?
+                     )
+                     WINDOW turns AS (ORDER BY id)
+                   ), pairs AS (
+                     SELECT id, next_id FROM earlier
+                     WHERE role = 'user' AND next_role = 'assistant'
+                       AND LENGTH(CAST(content AS BLOB)) + next_bytes <= ?
+                     ORDER BY id LIMIT ?
+                   )
+                   SELECT id, role, content, created_at FROM earlier
+                   WHERE id IN (SELECT id FROM pairs UNION ALL SELECT next_id FROM pairs)
+                   ORDER BY id""",
+                (chat_id, chat_id, keep + keep % 2 - 1, max_message_bytes, minimum // 2),
+            )
         return SummarySnapshot(
             chat_id,
             chat["generation"],

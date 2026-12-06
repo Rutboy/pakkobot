@@ -91,11 +91,10 @@ def build_context(
     *,
     limit: int,
     attachment_reserve: int = 0,
-    relevant: bool = False,
     personal_memory: str | None = None,
 ) -> BudgetedContext:
-    estimate = estimate_context_tokens if relevant else estimate_text_tokens
-    if relevant and estimate_text_tokens(instructions) + estimate_text_tokens(current) <= (
+    estimate = estimate_context_tokens
+    if estimate_text_tokens(instructions) + estimate_text_tokens(current) <= (
         limit - attachment_reserve
     ):
         base_estimate = estimate_text_tokens
@@ -150,17 +149,14 @@ def build_context(
     pairs = list(enumerate(exchange_pairs(history)))
     selected = []
     topic = set(TOPIC_WORDS.findall(f"{current} {reply or ''}".casefold()))
-    if relevant:
-        pairs.sort(
-            key=lambda item: (
-                item[0] == len(pairs) - 1,
-                len(topic.intersection(TOPIC_WORDS.findall(item[1][0].content.casefold()))),
-                item[0],
-            ),
-            reverse=True,
-        )
-    else:
-        pairs.reverse()
+    pairs.sort(
+        key=lambda item: (
+            item[0] == len(pairs) - 1,
+            len(topic.intersection(TOPIC_WORDS.findall(item[1][0].content.casefold()))),
+            item[0],
+        ),
+        reverse=True,
+    )
     for index, pair in pairs:
         size = sum(MESSAGE_OVERHEAD + estimate(message.content) for message in pair)
         if size > remaining:

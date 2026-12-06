@@ -5,12 +5,12 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from pakko.assistant.assessment import EvidenceStatus, VerificationResult, assess_result
-from pakko.assistant.verification import REVIEW_NOTICE, UNSAFE_ANSWER, verify_answer
+from pakko.assistant.assessment import DraftIssue, DraftReview, EvidenceStatus, assess_result
+from pakko.assistant.verification import REVIEW_NOTICE, verify_answer
 from pakko.config import Settings
 from pakko.llm.client import LLMResult, LLMUsage, OpenAIResponsesClient
 from pakko.llm.context import build_context, estimate_messages
-from pakko.llm.evidence import extract_evidence, source_url
+from pakko.llm.evidence import Citation, EvidenceBundle, Source, extract_evidence, source_url
 from pakko.memory.repository import MessageRecord
 from pakko.request import RequestBudget, RequestLimitError
 from pakko.search.decision import SearchPolicy, plan_request
@@ -60,13 +60,12 @@ def test_reasoning_profiles_and_budget():
     cfg = settings(max_reasoning_effort="medium")
     assert plan_request(cfg, "Привет").reasoning_effort == "low"
     assert (
-        plan_request(cfg, "Проведи исследование климатических данных").reasoning_effort == "medium"
+        plan_request(cfg, "Проверь изложенные факты", has_attachments=True).reasoning_effort
+        == "medium"
     )
     budget = RequestBudget.start(cfg)
     budget.output_left = 200
     assert plan_request(cfg, "Проведи исследование данных", budget=budget).reasoning_effort == "low"
-    fixed = settings(reasoning_strategy="fixed", openai_reasoning_effort="none")
-    assert plan_request(fixed, "Проведи исследование данных").reasoning_effort == "none"
     assert plan_request(settings(openai_model="gpt-4.1"), "Привет").reasoning_effort is None
 
 
@@ -214,7 +213,7 @@ def test_source_url_rejects_non_web_or_unsafe_syntax(value):
 
 def test_model_markdown_links_distinguish_annotated_from_generated_urls():
     draft = (
-        "Факт [источник](https://example.test/real) и [↗1](https://example.test/fake), "
+        "Факт [источник](https://example.test/real) и [справка](https://example.test/fake), "
         "[ваш сайт](https://example.test/user)"
     )
     response = SimpleNamespace(
@@ -234,8 +233,9 @@ def test_model_markdown_links_distinguish_annotated_from_generated_urls():
     text, evidence = extract_evidence(response, "https://example.test/user")
     assert "Факт [(example.test)](https://example.test/real)" in text
     assert text.count("https://example.test/real") == 1
-    assert "[↗1 — ссылка без проверки](https://example.test/fake)" in text
-    assert "[ваш сайт — ссылка из запроса](https://example.test/user)" in text
+    assert "[справка](https://example.test/fake)" in text
+    assert "[ваш сайт](https://example.test/user)" in text
+    assert evidence.user_urls == ("https://example.test/user",)
     assert evidence.generated_urls == ("https://example.test/fake",)
 
 
@@ -266,7 +266,7 @@ def test_adjacent_sources_are_deduplicated_by_page_and_repeated_in_another_parag
             )
         ]
     )
-    text, evidence = extract_evidence(response, label_unverified=False)
+    text, evidence = extract_evidence(response)
     first, second = text.split("\n\n")
     assert first == f"**🧪 Результат.** [(example.test)]({page}) [(example.test)]({other})"
     assert second == f"Другое утверждение. [(example.test)]({page})"
@@ -295,7 +295,7 @@ def test_parenthesized_source_has_one_clickable_pair_of_parentheses(marker):
             )
         ]
     )
-    text, evidence = extract_evidence(response, label_unverified=False)
+    text, evidence = extract_evidence(response)
     assert text == f"Тезис. [(apnews.com)]({page})\n\nОбычная ссылка {ordinary}"
     anchor = f'<a href="{page}">(apnews.com)</a>'
     assert f"<p>Тезис. {anchor}</p>" in rich_html(text)
@@ -390,7 +390,7 @@ def test_citation_shaped_unverified_link_remains_distinct_in_current_profile():
             )
         ]
     )
-    text, evidence = extract_evidence(response, label_unverified=False)
+    text, evidence = extract_evidence(response)
     assert text.count(f"[(example.test)]({page})") == 1
     assert f"[(example.test) — ссылка без проверки]({fake})" in text
     assert evidence.generated_urls == (fake,)
@@ -459,69 +459,20 @@ def test_budgeted_context_preserves_request_summary_and_complete_pairs():
     )
 
 
-@pytest.mark.parametrize(
-    "review_outcome", ["minor", "major", "critical", "invalid", "timeout", "fallback"]
-)
-async def test_verification_decides_if_draft_can_be_replaced(review_outcome):
-    cfg = settings()
-    query = "Докажи это утверждение"
-    if review_outcome == "fallback":
-        query = "Проведи исследование влияния дорожного шума"
-    plan = plan_request(cfg, query, budget=RequestBudget.start(cfg))
-    draft = LLMResult("Исходный вывод", LLMUsage(), "gpt-6-luna", [])
-    updated = LLMResult(
-        "Исправленный вывод\n[[pakko_confidence level=high source=reliable web_needed=no]]",
+def test_technical_assessment_distinguishes_evidence_from_citations():
+    source = Source("s1", "https://example.test", None, "example.test", datetime.now(UTC))
+    result = LLMResult(
+        "Утверждение",
         LLMUsage(),
         "gpt-6-luna",
-        [],
+        web_search_used=True,
+        evidence=EvidenceBundle(consulted_sources=(source,)),
     )
-    assessment = assess_result(draft, plan, search_failed=review_outcome == "fallback")
-    llm = AsyncMock(spec=OpenAIResponsesClient)
-    llm.create_response.return_value = updated
-    if review_outcome == "invalid":
-        llm.structured_response.side_effect = ValueError()
-    elif review_outcome == "timeout":
-        llm.structured_response.side_effect = TimeoutError()
-    else:
-        llm.structured_response.return_value = VerificationResult.model_validate(
-            {
-                "verdict": "revise",
-                "evidence_status": "unverified",
-                "semantic_complete": False,
-                "issues": [
-                    {
-                        "severity": "major" if review_outcome == "fallback" else review_outcome,
-                        "category": "logic",
-                        "description": "There is a logical mistake.",
-                        "suggested_fix": "Fix the proof.",
-                    }
-                ],
-                "needs_more_research": False,
-            }
-        )
-    result, final = await verify_answer(
-        cfg,
-        llm,
-        [{"role": "user", "content": query}],
-        query,
-        plan,
-        draft,
-        assessment,
-        RequestBudget.start(cfg),
-    )
-    if review_outcome in {"major", "fallback"}:
-        assert result is updated
-        assert result.text == "Исправленный вывод"
-        assert final.search_failed == (review_outcome == "fallback")
-        assert llm.create_response.await_args.kwargs["search_policy"] is SearchPolicy.DISABLED
-    else:
-        llm.create_response.assert_not_awaited()
-        assert result.text == (UNSAFE_ANSWER if review_outcome == "critical" else draft.text)
-
-
-def test_technical_assessment_distinguishes_evidence_from_citations():
-    result = LLMResult("Утверждение", LLMUsage(), "gpt-6-luna", ["https://example.test"], True)
     plan = plan_request(settings(), "Какая актуальная версия Python?")
+    assessment = assess_result(result, plan)
+    assert assessment.citation_count == 0
+    assert assessment.needs_more_research
+    result.evidence = EvidenceBundle((source,), (Citation("s1", 0, 0, 11, result.text),))
     assessment = assess_result(result, plan)
     assert assessment.citation_count == 1
     assert assessment.evidence_status is EvidenceStatus.UNVERIFIED
@@ -531,7 +482,6 @@ def test_technical_assessment_distinguishes_evidence_from_citations():
             "",
             LLMUsage(),
             "gpt-6-luna",
-            [],
             status="incomplete",
             incomplete_reason="max_output_tokens",
         ),
@@ -543,8 +493,9 @@ def test_technical_assessment_distinguishes_evidence_from_citations():
 
 async def test_optional_review_respects_call_budget_and_keeps_draft_with_notice():
     cfg = settings()
-    plan = plan_request(cfg, "Докажи это утверждение")
-    draft = LLMResult("Исходный вывод", LLMUsage(), "gpt-6-luna", [])
+    query = "Перепроверь это утверждение"
+    plan = plan_request(cfg, query)
+    draft = LLMResult("Исходный вывод", LLMUsage(), "gpt-6-luna")
     assessment = assess_result(draft, plan)
     llm = AsyncMock(spec=OpenAIResponsesClient)
     budget = RequestBudget.start(cfg)
@@ -552,29 +503,20 @@ async def test_optional_review_respects_call_budget_and_keeps_draft_with_notice(
 
     async def verify(*args, budget, **kwargs):
         budget.begin_call()
-        return VerificationResult.model_validate(
-            {
-                "verdict": "revise",
-                "evidence_status": "unverified",
-                "semantic_complete": False,
-                "issues": [
-                    {
-                        "severity": "major",
-                        "category": "logic",
-                        "description": "Gap",
-                        "suggested_fix": "Fill it",
-                    }
-                ],
-                "needs_more_research": False,
-            }
+        return DraftReview(
+            issues=[
+                DraftIssue(kind="logic", target=draft.text, explanation="Gap", search_query="")
+            ],
+            preserve=[],
+            conflicting_sources=False,
         )
 
     llm.structured_response.side_effect = verify
     result, final = await verify_answer(
         cfg,
         llm,
-        [{"role": "user", "content": "Докажи это утверждение"}],
-        "Докажи это утверждение",
+        [{"role": "user", "content": query}],
+        query,
         plan,
         draft,
         assessment,

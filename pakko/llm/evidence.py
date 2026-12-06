@@ -291,7 +291,6 @@ def _render_citations(
     links: list[_TextLink],
     formatting: list[tuple[int, int]],
     supplied: tuple[str, ...],
-    label_unverified: bool,
 ) -> str:
     spans = sorted(formatting + [(item.start, item.end) for item in links])
     source_ranges: dict[str, list[tuple[int, int, int]]] = defaultdict(list)
@@ -381,11 +380,7 @@ def _render_citations(
         )
 
     for item in links:
-        if (
-            not item.markdown
-            or item.start in used
-            or not (label_unverified or item.start in unverified)
-        ):
+        if not item.markdown or item.start in used or item.start not in unverified:
             continue
         if not item.url:
             edits[item.start] = (item.end, item.label)
@@ -413,8 +408,6 @@ def extract_evidence(
     response: Any,
     user_text: str = "",
     *,
-    search_available: bool = True,
-    label_unverified: bool = True,
     retain_citation_context: bool = False,
 ) -> tuple[str, EvidenceBundle]:
     seen: dict[str, Source] = {}
@@ -494,7 +487,6 @@ def extract_evidence(
                     links,
                     formatting,
                     supplied,
-                    search_available and label_unverified,
                 )
             )
     for item in getattr(response, "output", None) or []:

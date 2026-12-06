@@ -11,11 +11,6 @@ from typing import Any
 from openai import APIError
 
 from pakko.assistant.assessment import AnswerAssessment, assess_result
-from pakko.assistant.confidence import (
-    ConfidenceAssessment,
-    assess_confidence,
-    strip_confidence_marker,
-)
 from pakko.assistant.guard import protected_literals, redact_protected, safe_preview
 from pakko.assistant.verification import verify_answer
 from pakko.config import Settings
@@ -37,20 +32,20 @@ from pakko.llm.client import (
     WebSearchUnavailable,
 )
 from pakko.llm.context import MESSAGE_OVERHEAD, build_context, estimate_text_tokens
-from pakko.llm.evidence import EvidenceBundle, urls
+from pakko.llm.evidence import EvidenceBundle
 from pakko.llm.prompts import (
     CORE_PROMPT,
     CURRENT_INFORMATION_PROMPT,
     DOCUMENT_PROMPT,
     HIGH_STAKES_PROMPT,
     PERSONALITY_PROMPT,
+    PROMPT_REVISION,
     RESEARCH_PROMPT,
     SAFETY_PROMPT,
     SEARCH_PROMPT,
     SELF_CHECK_PROMPT,
-    SYSTEM_PROMPT,
     TELEGRAM_PROMPT,
-    TELEGRAM_RICH_PROMPT_V2,
+    TELEGRAM_RICH_PROMPT,
 )
 from pakko.memory.extraction import MemoryExtractor
 from pakko.memory.long_term import ExtractionSource
@@ -59,7 +54,6 @@ from pakko.memory.repository import (
     ChatContext,
     Conversation,
     DeliveryReceipt,
-    MessageRecord,
 )
 from pakko.memory.service import LoadedContext, MemoryService
 from pakko.pdf_text import extract_pdf
@@ -102,14 +96,6 @@ RESEARCH_FOLLOWUP = re.compile(
     r"какие из этих источников\b|which of (?:these|the) sources\b)",
     re.I,
 )
-
-WEB_SEARCH_RETRY_PROMPT = """Предыдущая попытка ответа получилась низкой уверенности
-или попросила веб-проверку через технический маркер.
-Используй веб-поиск, чтобы проверить факты и усилить ответ, но не затягивай исследование.
-Если после веб-поиска уверенность все еще низкая, дай лучший доступный ответ
-и отметь это только в техническом маркере.
-Не начинай с технических пояснений о повторной попытке."""
-
 
 WEB_SEARCH_UNAVAILABLE_PROMPT = """Веб-поиск недоступен из-за технического сбоя.
 Ответь без веб-поиска: используй доступный контекст, знания модели и осторожные выводы.
@@ -482,7 +468,7 @@ class AssistantService:
                     else user_text,
                     search_policy=SearchPolicy.DISABLED,
                     assessment=assess_result(
-                        LLMResult(calculated, LLMUsage(), "local", []), local_plan
+                        LLMResult(calculated, LLMUsage(), "local"), local_plan
                     ),
                     model="local",
                     task=TaskType.REASONING,
@@ -498,7 +484,6 @@ class AssistantService:
             if scheduled_web is False or (conversation is not None and conversation.search == "off")
             else self._settings
         )
-        optimized_prompts = self._settings.prompt_version == "v3"
         untrusted_history = [context.summary, reply_context, *(m.content for m in context.messages)]
         web_question = unquoted_request(user_text)
         attachment_text = [
@@ -541,7 +526,7 @@ class AssistantService:
         )
         if isolated and plan.search_policy == SearchPolicy.REQUIRED:
             public_plan = plan_request(
-                self._settings.model_copy(update={"search_strategy": "adaptive_v3"}),
+                routing_settings,
                 web_question,
             )
             separate_search = public_plan.search_policy == SearchPolicy.REQUIRED
@@ -577,8 +562,7 @@ class AssistantService:
                                 user_text,
                             )
                     if (
-                        self._settings.context_strategy != "legacy"
-                        and plan.search_policy == SearchPolicy.DISABLED
+                        plan.search_policy == SearchPolicy.DISABLED
                         and not plan.high_stakes
                         and not tools_for_question(web_question, private=True)
                     ):
@@ -590,7 +574,6 @@ class AssistantService:
             and not isolated
             and not protected
             and not (conversation and conversation.private)
-            and self._settings.answer_verification != "always"
             and not (plan.high_stakes or plan.verification_required or plan.search_blocked)
             and plan.search_policy == SearchPolicy.DISABLED
             and not contains_private_data([user_text])
@@ -627,65 +610,51 @@ class AssistantService:
         if conversation is not None and conversation.user_address in {"informal", "formal"}:
             pronoun = "ты" if conversation.user_address == "informal" else "вы"
             instructions += f"\nПо умолчанию обращайся к пользователю на «{pronoun}»."
-        current_user_prompt = self._build_current_user_prompt(user_text, reply_context)
         used_personal_memory = False
         image_details = [
             item.detail_for(user_text, tight_budget=budget.input_left < 8_000)
-            if self._settings.image_detail == "adaptive"
-            else "low"
             for item in input_attachments
         ]
-        if self._settings.context_strategy == "legacy":
-            messages = self._build_messages(
-                current_user_prompt,
-                context.summary,
-                context.messages,
-                attachments=input_attachments,
-                instructions=instructions,
-                image_details=image_details,
-            )
-        else:
-            limit = min(
-                budget.input_left,
-                self._settings.context_token_budget or self._settings.max_input_tokens,
-            )
-            # Binary/provider framing is estimated here, then counted authoritatively by Responses.
-            attachment_reserve = min(
-                limit // 4,
-                sum(
-                    len(attachment.fragments.encode())
-                    if attachment.fragments
-                    else len(attachment.data)
-                    if attachment.mime_type.startswith("text/")
-                    else 1_024
-                    for attachment in input_attachments
+        limit = min(
+            budget.input_left,
+            self._settings.context_token_budget or self._settings.max_input_tokens,
+        )
+        # Binary/provider framing is estimated here, then counted authoritatively by Responses.
+        attachment_reserve = min(
+            limit // 4,
+            sum(
+                len(attachment.fragments.encode())
+                if attachment.fragments
+                else len(attachment.data)
+                if attachment.mime_type.startswith("text/")
+                else 1_024
+                for attachment in input_attachments
+            ),
+        )
+        context_input = build_context(
+            instructions,
+            user_text,
+            reply_context,
+            context.summary,
+            context.messages,
+            limit=limit,
+            attachment_reserve=attachment_reserve,
+            personal_memory=personal_memory,
+        )
+        used_personal_memory = bool(
+            personal_memory and context_input.messages[-1]["content"] == personal_memory
+        )
+        messages: list[dict[str, Any]] = [
+            *context_input.messages,
+            {
+                "role": "user",
+                "content": self._build_user_content(
+                    context_input.current,
+                    input_attachments,
+                    image_details,
                 ),
-            )
-            context_input = build_context(
-                instructions,
-                user_text,
-                reply_context,
-                context.summary,
-                context.messages,
-                limit=limit,
-                attachment_reserve=attachment_reserve,
-                relevant=self._settings.context_strategy == "relevant",
-                personal_memory=personal_memory,
-            )
-            used_personal_memory = bool(
-                personal_memory and context_input.messages[-1]["content"] == personal_memory
-            )
-            messages = [
-                *context_input.messages,
-                {
-                    "role": "user",
-                    "content": self._build_user_content(
-                        context_input.current,
-                        input_attachments,
-                        image_details,
-                    ),
-                },
-            ]
+            },
+        ]
         context_seconds = perf_counter() - context_started
 
         if on_search_required and plan.search_policy == SearchPolicy.REQUIRED and budget.tools_left:
@@ -788,7 +757,7 @@ class AssistantService:
                     messages,
                     generation_plan,
                     budget,
-                    current_user_prompt,
+                    context_input.current,
                     allow_local_tools=not personal_memory,
                 )
             budget.preview_validator = None
@@ -807,7 +776,7 @@ class AssistantService:
                     self._settings,
                     self._llm,
                     messages,
-                    current_user_prompt,
+                    context_input.current,
                     generation_plan,
                     result,
                     assessment,
@@ -853,7 +822,6 @@ class AssistantService:
                     logger.info("protected_output_redacted count=%s", len(protected))
                     result.text = clean
                     result.evidence = EvidenceBundle()
-                    result.sources = []
                     result.artifacts = ()
                     assessment.citation_count = 0
                     assessment.search_state = (
@@ -880,7 +848,7 @@ class AssistantService:
             plan.search_policy,
             plan.decision_reason,
             plan.reasoning_effort,
-            self._settings.prompt_version,
+            PROMPT_REVISION,
             assessment.evidence_status,
             assessment.citation_count,
             assessment.invalid_annotations,
@@ -919,10 +887,7 @@ class AssistantService:
             "",
             context.generation,
             search_policy=plan.search_policy,
-            citation_urls=(
-                tuple(source.url for source in result.evidence.sources)
-                or tuple(url for label in result.sources for url in urls(label))
-            ),
+            citation_urls=tuple(source.url for source in result.evidence.sources),
             assessment=assessment,
             evidence=result.evidence,
             model=result.model,
@@ -956,21 +921,12 @@ class AssistantService:
             )
         ):
             text = f"{SEARCH_NOTICE}\n\n{text}"
-        elif (
-            self._settings.citation_strategy == "structured"
-            and assessment.search_succeeded
-            and not assessment.citation_count
-        ):
+        elif assessment.search_succeeded and not assessment.citation_count:
             text = f"{EVIDENCE_NOTICE}\n\n{text}"
         if (
             (assessment.search_executed or assessment.search_requested)
             and result.evidence.generated_urls
-            and (
-                not optimized_prompts
-                or plan.fresh
-                or plan.high_stakes
-                or plan.task_type == TaskType.RESEARCH
-            )
+            and (plan.fresh or plan.high_stakes or plan.task_type == TaskType.RESEARCH)
         ):
             text = f"{text}\n\n{LINK_NOTICE}"
         document = None
@@ -1130,39 +1086,6 @@ class AssistantService:
                     reasoning_effort=plan.reasoning_effort,
                     user_text=user_text,
                 )
-        if self._settings.prompt_version != "v1":
-            result.text = strip_confidence_marker(result.text)
-            return result, fallback
-        assessment = self._apply_confidence_assessment(result)
-        if (
-            not fallback
-            and plan.search_policy == SearchPolicy.AUTO
-            and not result.web_search_used
-            and result.status == "completed"
-            and assessment.should_improve_with_web_search
-            and budget.remaining() > 1
-        ):
-            try:
-                async with budget.timeout():
-                    improved = await self._llm.create_response(
-                        self._build_retry_messages(messages),
-                        use_web_search=True,
-                        budget=budget,
-                        search_policy=SearchPolicy.REQUIRED,
-                        reasoning_effort=plan.reasoning_effort,
-                        user_text=user_text,
-                    )
-                self._apply_confidence_assessment(improved)
-                if improved.status == "completed" and improved.text:
-                    result = improved
-            except (
-                TimeoutError,
-                APIError,
-                RequestLimitError,
-                ModelResponseError,
-                WebSearchUnavailable,
-            ) as exc:
-                logger.warning("web_search_improvement_failed error=%s", type(exc).__name__)
         return result, fallback
 
     def _instructions(self, plan: RequestPlan, *, rich: bool = False) -> str:
@@ -1173,53 +1096,25 @@ class AssistantService:
             "а приложение не сообщило об успехе, не обещай, что изменение применено или "
             "будет действовать в следующих сообщениях. Объясняй конкретные ограничения Pakko."
         )
-        if self._settings.prompt_version == "v1":
-            return f"{SYSTEM_PROMPT}\n{identity}\nТекущая дата UTC: {today}."
         prompts = [
             CORE_PROMPT,
             SAFETY_PROMPT,
-            TELEGRAM_RICH_PROMPT_V2 if rich else TELEGRAM_PROMPT,
+            TELEGRAM_RICH_PROMPT if rich else TELEGRAM_PROMPT,
             identity,
         ]
         if plan.search_policy != SearchPolicy.DISABLED:
             prompts.append(SEARCH_PROMPT)
         if plan.task_type in {TaskType.RESEARCH, TaskType.COMPARISON}:
             prompts.append(RESEARCH_PROMPT)
-        if self._settings.prompt_version == "v3":
-            prompts.extend([PERSONALITY_PROMPT, SELF_CHECK_PROMPT])
-            if plan.fresh:
-                prompts.append(CURRENT_INFORMATION_PROMPT)
-            if plan.high_stakes:
-                prompts.append(HIGH_STAKES_PROMPT)
-            if plan.document:
-                prompts.append(DOCUMENT_PROMPT)
+        prompts.extend([PERSONALITY_PROMPT, SELF_CHECK_PROMPT])
+        if plan.fresh:
+            prompts.append(CURRENT_INFORMATION_PROMPT)
+        if plan.high_stakes:
+            prompts.append(HIGH_STAKES_PROMPT)
+        if plan.document:
+            prompts.append(DOCUMENT_PROMPT)
         prompts.append(f"Текущая дата UTC: {today}.")
         return "\n\n".join(prompts)
-
-    @staticmethod
-    def _apply_confidence_assessment(result: LLMResult) -> ConfidenceAssessment:
-        assessment = assess_confidence(result.text)
-        result.text = assessment.clean_text
-        return assessment
-
-    @staticmethod
-    def _build_current_user_prompt(user_text: str, reply_context: str | None) -> str:
-        if not reply_context:
-            return user_text
-        return json.dumps(
-            {"quoted_telegram_reply": reply_context.strip(), "current_request": user_text},
-            ensure_ascii=False,
-        )
-
-    @staticmethod
-    def _build_retry_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        if not messages:
-            return [{"role": "developer", "content": WEB_SEARCH_RETRY_PROMPT}]
-        return [
-            *messages[:-1],
-            {"role": "developer", "content": WEB_SEARCH_RETRY_PROMPT},
-            messages[-1],
-        ]
 
     @staticmethod
     def _build_web_search_unavailable_messages(
@@ -1232,44 +1127,6 @@ class AssistantService:
             {"role": "developer", "content": WEB_SEARCH_UNAVAILABLE_PROMPT},
             messages[-1],
         ]
-
-    def _build_messages(
-        self,
-        user_text: str,
-        summary: str | None,
-        recent_messages: list[MessageRecord],
-        *,
-        attachments: list[LLMInputAttachment] | None = None,
-        instructions: str | None = None,
-        image_details: list[str] | None = None,
-    ) -> list[dict[str, Any]]:
-        if instructions is None:
-            today = datetime.now(UTC).date().isoformat()
-            instructions = f"{SYSTEM_PROMPT}\nТекущая дата UTC: {today}."
-        messages: list[dict[str, Any]] = [{"role": "developer", "content": instructions}]
-        # Leave room for trusted search instructions and per-message framing.
-        used = len(instructions.encode()) + len(user_text.encode()) + 1024
-        recent = []
-        for message in reversed(recent_messages):
-            if message.role not in {"user", "assistant"}:
-                continue
-            message_size = len(message.content.encode()) + 32
-            if used + message_size > self._settings.max_input_tokens:
-                break
-            used += message_size
-            recent.append({"role": message.role, "content": message.content})
-        if summary:
-            summary_context = json.dumps({"conversation_summary": summary}, ensure_ascii=False)
-            if used + len(summary_context.encode()) + 32 <= self._settings.max_input_tokens:
-                messages.append({"role": "user", "content": summary_context})
-        messages.extend(reversed(recent))
-        messages.append(
-            {
-                "role": "user",
-                "content": self._build_user_content(user_text, attachments or [], image_details),
-            }
-        )
-        return messages
 
     @staticmethod
     def _build_user_content(

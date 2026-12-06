@@ -4,7 +4,7 @@ import logging
 from pydantic import ValidationError
 from pydantic_settings import SettingsError
 
-from pakko.config import load_settings
+from pakko.config import load_settings, removed_env_keys
 from pakko.logging import configure_logging
 from pakko.telegram.bot import run_bot
 
@@ -25,6 +25,11 @@ async def main() -> None:
         logger.error("invalid_configuration reason=environment decoding failed")
         raise SystemExit(2) from None
     configure_logging(settings.log_level)
+    if obsolete := removed_env_keys():
+        logger.warning(
+            "Ignored removed settings: %s. See docs/core-cleanup.md",
+            ", ".join(obsolete),
+        )
     logger.info("starting Pakko bot")
     try:
         await run_bot(settings)

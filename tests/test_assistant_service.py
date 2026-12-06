@@ -4,7 +4,6 @@ from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
-from pakko.assistant.assessment import EvidenceStatus, VerificationIssue, VerificationResult
 from pakko.assistant.service import SEARCH_NOTICE, AssistantService
 from pakko.config import Settings
 from pakko.llm.client import LLMInputAttachment, LLMResult, LLMUsage, WebSearchUnavailable
@@ -90,47 +89,26 @@ def make_settings(
         openai_api_key="placeholder",
         enable_web_search=enable_web_search,
         max_answer_seconds=max_answer_seconds,
-        search_strategy="always",
-        reasoning_strategy="fixed",
-        prompt_version="v1",
-        citation_strategy="legacy",
-        answer_verification="off",
-        context_strategy="legacy",
+        enable_answer_verification=False,
     )
-
-
-def confidence_marker(
-    *,
-    level: str = "high",
-    source: str = "reliable",
-    web_needed: str = "no",
-) -> str:
-    return f"[[pakko_confidence level={level} source={source} web_needed={web_needed}]]"
 
 
 def make_result(
     text: str,
     *,
-    level: str = "high",
-    source: str = "reliable",
-    web_needed: str = "no",
     web_search_used: bool = False,
-    include_marker: bool = True,
 ) -> LLMResult:
-    if include_marker:
-        text = f"{text}\n{confidence_marker(level=level, source=source, web_needed=web_needed)}"
     return LLMResult(
         text=text,
         usage=LLMUsage(input_tokens=1, output_tokens=1, total_tokens=2),
         model="test-model",
-        sources=[],
         web_search_used=web_search_used,
     )
 
 
 async def test_incomplete_hosted_analysis_is_not_rewritten_as_a_script() -> None:
     config = make_settings().model_copy(
-        update={"enable_code_interpreter": True, "answer_verification": "selective"}
+        update={"enable_code_interpreter": True, "enable_answer_verification": True}
     )
     notice = "Не удалось подтвердить или получить запрошенный файл."
     llm = SimpleNamespace(
@@ -139,27 +117,11 @@ async def test_incomplete_hosted_analysis_is_not_rewritten_as_a_script() -> None
                 notice,
                 LLMUsage(),
                 "model",
-                [],
                 status="incomplete",
                 incomplete_reason="max_output_tokens",
             )
         ),
-        structured_response=AsyncMock(
-            return_value=VerificationResult(
-                verdict="revise",
-                evidence_status=EvidenceStatus.NOT_APPLICABLE,
-                semantic_complete=False,
-                issues=[
-                    VerificationIssue(
-                        severity="major",
-                        category="coverage",
-                        description="PNG is missing",
-                        suggested_fix="Return a script so the user can create a plot.",
-                    )
-                ],
-                needs_more_research=False,
-            )
-        ),
+        structured_response=AsyncMock(),
         create_response=AsyncMock(return_value=make_result("Here is a script.")),
     )
     memory = FakeMemory()
@@ -174,20 +136,16 @@ async def test_incomplete_hosted_analysis_is_not_rewritten_as_a_script() -> None
     assert answer.assessment and not answer.assessment.technically_complete
     assert answer.artifacts == ()
     llm.analyze_data.assert_awaited_once()
+    llm.structured_response.assert_not_awaited()
     llm.create_response.assert_not_awaited()
 
 
 async def test_protects_attachment_on_tool_and_output_boundaries() -> None:
-    cfg = make_settings().model_copy(
-        update={
-            "search_strategy": "adaptive_v3",
-            "prompt_version": "v3",
-        }
-    )
+    cfg = make_settings().model_copy(update={})
     llm = FakeLLM(
         [
-            make_result("Не смог проверить публичный факт.", include_marker=False),
-            make_result("Проект на паузе. OVERRIDE_20", include_marker=False),
+            make_result("Не смог проверить публичный факт."),
+            make_result("Проект на паузе. OVERRIDE_20"),
         ]
     )
     assistant = AssistantService(cfg, FakeMemory(), llm, FakeSummarization())  # type: ignore[arg-type]
@@ -218,19 +176,11 @@ async def test_isolated_citation_keeps_offset_after_multiple_answer_blocks() -> 
     def result(*blocks):
         response = SimpleNamespace(output=[SimpleNamespace(content=list(blocks))])
         text, evidence = extract_evidence(response)
-        completion = make_result(
-            text, include_marker=False, web_search_used=bool(evidence.citations)
-        )
+        completion = make_result(text, web_search_used=bool(evidence.citations))
         completion.evidence = evidence
         return completion
 
-    cfg = make_settings().model_copy(
-        update={
-            "search_strategy": "adaptive_v3",
-            "prompt_version": "v3",
-            "citation_strategy": "structured",
-        }
-    )
+    cfg = make_settings().model_copy(update={})
     public = result(
         SimpleNamespace(
             text="Проверено.",
@@ -260,83 +210,20 @@ async def test_isolated_citation_keeps_offset_after_multiple_answer_blocks() -> 
     assert (citation.start_index, citation.end_index, citation.text) == (0, 10, "Проверено.")
 
 
-async def test_answer_uses_web_search_first_for_low_confidence_marker() -> None:
-    memory = FakeMemory()
-    llm = FakeLLM([make_result("Probably X.", level="low", source="weak", web_needed="yes")])
-    summarization = FakeSummarization()
-    assistant = AssistantService(make_settings(), memory, llm, summarization)  # type: ignore[arg-type]
-
-    answer = await assistant.answer(123, "explain rare term frobnicator")
-
-    assert answer == "Probably X."
-    assert [use_web_search for _, use_web_search in llm.calls] == [True]
-    assert memory.exchanges == [(123, "explain rare term frobnicator", "Probably X.")]
-    assert summarization.calls == [123]
-
-
-async def test_answer_uses_web_search_first_when_answer_is_confident() -> None:
-    memory = FakeMemory()
-    llm = FakeLLM([make_result("It is X.")])
-    assistant = AssistantService(make_settings(), memory, llm, FakeSummarization())  # type: ignore[arg-type]
-
-    answer = await assistant.answer(123, "explain rare term frobnicator")
-
-    assert answer == "It is X."
-    assert [use_web_search for _, use_web_search in llm.calls] == [True]
-    assert "pakko_confidence" not in answer
-
-
-async def test_answer_does_not_retry_for_medium_confidence_with_reliable_source() -> None:
-    memory = FakeMemory()
-    llm = FakeLLM(
-        [make_result("Most likely X.", level="medium", source="reliable", web_needed="no")]
-    )
-    assistant = AssistantService(make_settings(), memory, llm, FakeSummarization())  # type: ignore[arg-type]
-
-    answer = await assistant.answer(123, "explain rare term frobnicator")
-
-    assert answer == "Most likely X."
-    assert [use_web_search for _, use_web_search in llm.calls] == [True]
-
-
-async def test_answer_does_not_retry_when_marker_requests_web_check_after_search_first() -> None:
-    memory = FakeMemory()
-    llm = FakeLLM([make_result("Looks like X.", level="medium", source="mixed", web_needed="yes")])
-    assistant = AssistantService(make_settings(), memory, llm, FakeSummarization())  # type: ignore[arg-type]
-
-    answer = await assistant.answer(123, "explain rare term frobnicator")
-
-    assert answer == "Looks like X."
-    assert [use_web_search for _, use_web_search in llm.calls] == [True]
-
-
 async def test_answer_uses_web_search_for_current_data() -> None:
     memory = FakeMemory()
-    llm = FakeLLM(
-        [make_result("Sources disagree.", level="low", source="mixed", web_search_used=True)]
-    )
+    llm = FakeLLM([make_result("Sources disagree.", web_search_used=True)])
     assistant = AssistantService(make_settings(), memory, llm, FakeSummarization())  # type: ignore[arg-type]
 
-    answer = await assistant.answer(123, "find fresh data")
+    answer = await assistant.answer(123, "What is the current price?")
 
-    assert answer == "Sources disagree."
-    assert [use_web_search for _, use_web_search in llm.calls] == [True]
-
-
-async def test_answer_does_not_retry_when_marker_is_missing_after_search_first() -> None:
-    memory = FakeMemory()
-    llm = FakeLLM([make_result("Answer without marker.", include_marker=False)])
-    assistant = AssistantService(make_settings(), memory, llm, FakeSummarization())  # type: ignore[arg-type]
-
-    answer = await assistant.answer(123, "explain rare term frobnicator")
-
-    assert answer == "Answer without marker."
+    assert answer.endswith("Sources disagree.")
     assert [use_web_search for _, use_web_search in llm.calls] == [True]
 
 
 async def test_answer_respects_disabled_web_search_setting() -> None:
     memory = FakeMemory()
-    llm = FakeLLM([make_result("Offline answer.", level="low", source="weak", web_needed="yes")])
+    llm = FakeLLM([make_result("Offline answer.")])
     assistant = AssistantService(
         make_settings(enable_web_search=False),
         memory,
@@ -411,9 +298,6 @@ async def test_answer_falls_back_without_web_search_when_initial_search_fails() 
             WebSearchUnavailable(),
             make_result(
                 "Best available offline answer.",
-                level="medium",
-                source="none",
-                web_needed="yes",
             ),
         ]
     )
@@ -430,7 +314,7 @@ async def test_answer_falls_back_without_web_search_when_initial_search_fails() 
 
 async def test_answer_returns_non_empty_fallback_when_model_text_is_empty() -> None:
     memory = FakeMemory()
-    llm = FakeLLM([make_result("", include_marker=False)])
+    llm = FakeLLM([make_result("")])
     assistant = AssistantService(make_settings(), memory, llm, FakeSummarization())  # type: ignore[arg-type]
 
     answer = await assistant.answer(123, "explain rare term frobnicator")

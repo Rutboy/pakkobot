@@ -23,6 +23,7 @@ from pakko.analytics import ProductEvent
 from pakko.assistant.service import PreparedAnswer
 from pakko.config import Settings
 from pakko.llm.evidence import source_url
+from pakko.llm.prompts import PROMPT_REVISION
 from pakko.memory.repository import AnswerLink, Conversation, LinkedAnswer, SQLiteMemoryRepository
 from pakko.search.decision import SearchPolicy, TaskType
 from pakko.telegram.localization import profile_language, ui
@@ -135,7 +136,7 @@ def build_link(
         consulted,
         min(ttl, settings.answer_action_ttl_seconds, settings.message_retention_seconds),
         answer.model,
-        settings.prompt_version,
+        PROMPT_REVISION,
         "deep_research" if answer.research else str(answer.task or ""),
         assessment.search_executed,
         bool(assessment.review_calls),

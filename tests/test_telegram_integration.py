@@ -58,9 +58,7 @@ async def runtime(tmp_path: Path, request):
         openai_api_key="placeholder",
         database_path=tmp_path / "test.sqlite3",
         telegram_delivery_retries=1,
-        search_strategy="always",
-        citation_strategy="legacy",
-        answer_verification="off",
+        enable_answer_verification=False,
         telegram_rich_messages=profile in {"rich", "rich-draft"},
         enable_voice_messages=profile == "voice",
         enable_deep_research=profile == "research",
@@ -274,7 +272,7 @@ async def test_repeated_update_only_generates_once_even_if_status_delete_fails(
         budget.report(Stage.SEARCH)
         async with asyncio.timeout(3):
             await status_sent.wait()
-        return LLMResult("visible answer", LLMUsage(), "model", [], True)
+        return LLMResult("visible answer", LLMUsage(), "model")
 
     async def telegram(bot, method, **kwargs):
         nonlocal deletions
@@ -324,7 +322,7 @@ async def test_partial_delivery_retries_only_the_unsent_chunk(runtime) -> None:
     async def generate(*args, budget, **kwargs):
         budget.report(Stage.GENERATION)
         await status_sent.wait()
-        return LLMResult(first + "\n" + "LAST " * 500, LLMUsage(), "model", [], True)
+        return LLMResult(first + "\n" + "LAST " * 500, LLMUsage(), "model")
 
     async def telegram(bot, method, **kwargs):
         if isinstance(method, DeleteMessage):
@@ -372,7 +370,7 @@ async def test_clear_during_generation_discards_the_old_answer(runtime) -> None:
     async def create(*args, budget, **kwargs):
         budget.report(Stage.GENERATION)
         await resume.wait()
-        return LLMResult("obsolete answer", LLMUsage(), "model", [], True)
+        return LLMResult("obsolete answer", LLMUsage(), "model")
 
     llm.create_response.side_effect = create
 
@@ -405,7 +403,7 @@ async def test_clear_during_generation_discards_the_old_answer(runtime) -> None:
 async def test_history_contains_the_actual_plain_fallback(runtime) -> None:
     bot, dispatcher, llm, repository = runtime
     llm.create_response.return_value = LLMResult(
-        "**Read** [source](https://example.test/guide)", LLMUsage(), "model", [], True
+        "**Read** [source](https://example.test/guide)", LLMUsage(), "model"
     )
     fallback = []
 
@@ -515,7 +513,7 @@ async def test_native_progress_is_joined_before_same_topic_delivery(
         budget.report(Stage.GENERATION)
         await sending.wait()
         generated.set()
-        return LLMResult("visible answer", LLMUsage(), "model", [], True)
+        return LLMResult("visible answer", LLMUsage(), "model")
 
     async def telegram(bot, method, **kwargs):
         assert method.chat_id == 1 and method.message_thread_id == 7
@@ -556,7 +554,7 @@ async def test_ordinary_status_finalizes_after_request_ends(runtime, outcome):
             raise RuntimeError("generation failed")
         if outcome == "timeout":
             raise TimeoutError
-        return LLMResult("visible answer", LLMUsage(), "model", [], True)
+        return LLMResult("visible answer", LLMUsage(), "model")
 
     async def telegram(bot, method, **kwargs):
         methods.append(method)
@@ -601,7 +599,7 @@ async def test_native_draft_rejection_cleans_up_ordinary_fallback(runtime):
     async def generate(*args, budget, **kwargs):
         budget.report(Stage.GENERATION)
         await status_sent.wait()
-        return LLMResult("visible answer", LLMUsage(), "model", [], True)
+        return LLMResult("visible answer", LLMUsage(), "model")
 
     async def telegram(bot, method, **kwargs):
         methods.append(method)
@@ -636,7 +634,7 @@ async def test_native_draft_rejection_cleans_up_ordinary_fallback(runtime):
 
 async def test_private_mode_answers_without_saving_the_exchange(runtime) -> None:
     bot, dispatcher, llm, repository = runtime
-    llm.create_response.return_value = LLMResult("visible answer", LLMUsage(), "model", [], True)
+    llm.create_response.return_value = LLMResult("visible answer", LLMUsage(), "model")
     previous = await repository.conversation(1, None, None, legacy_private=True)
     assert await repository.set_conversation_preference(previous, "ttl_seconds", 0)
     sent = []
@@ -659,9 +657,7 @@ async def test_private_mode_answers_without_saving_the_exchange(runtime) -> None
 @pytest.mark.parametrize("runtime", ["rich"], indirect=True)
 async def test_rich_rejection_falls_back_without_second_generation(runtime) -> None:
     bot, dispatcher, llm, repository = runtime
-    llm.create_response.return_value = LLMResult(
-        "## Heading\n\n**answer**", LLMUsage(), "model", [], True
-    )
+    llm.create_response.return_value = LLMResult("## Heading\n\n**answer**", LLMUsage(), "model")
     seen = []
 
     async def telegram(bot, method, **kwargs):
@@ -686,8 +682,8 @@ async def test_long_answer_over_rich_limit_preserves_every_part_and_citation(run
     bot, dispatcher, llm, repository = runtime
     url = "https://example.test/guide"
     paragraphs = [f"Section {i:02} " + "🔍" * 1000 for i in range(35)]
-    text = "\n\n".join(paragraphs + [f"Last paragraph [1]({url})"])
-    llm.create_response.return_value = LLMResult(text, LLMUsage(), "model", [], True)
+    text = "\n\n".join(paragraphs + [f"Last paragraph [guide]({url})"])
+    llm.create_response.return_value = LLMResult(text, LLMUsage(), "model")
     sent = []
 
     async def telegram(bot, method, **kwargs):
@@ -703,7 +699,7 @@ async def test_long_answer_over_rich_limit_preserves_every_part_and_citation(run
     with patch.object(bot.session, "make_request", telegram):
         await dispatcher.feed_update(bot, message_update())
     assert len(sent) > 1
-    expected = "\n\n".join(paragraphs + [f'Last paragraph <a href="{url}">1</a>'])
+    expected = "\n\n".join(paragraphs + [f'Last paragraph <a href="{url}">guide</a>'])
     assert "".join(sent) == expected
     assert (await repository.list_messages(1))[-1].content == text
 
@@ -729,7 +725,7 @@ async def test_reply_does_not_restore_bot_text_from_expired_context(runtime) -> 
     update = update.model_copy(
         update={"message": update.message.model_copy(update={"reply_to_message": old_reply})}
     )
-    llm.create_response.return_value = LLMResult("fresh answer", LLMUsage(), "model", [], True)
+    llm.create_response.return_value = LLMResult("fresh answer", LLMUsage(), "model")
     sent = update.message.model_copy(update={"message_id": 13, "text": "fresh answer"})
 
     with patch.object(bot.session, "make_request", AsyncMock(return_value=sent.as_(bot))):
@@ -768,7 +764,7 @@ async def test_voice_transcript_reaches_the_normal_answer_pipeline(runtime) -> N
     )
     update = update.model_copy(update={"message": voice})
     llm.transcribe_voice.return_value = "Расскажи о фотосинтезе"
-    llm.create_response.return_value = LLMResult("visible answer", LLMUsage(), "model", [], True)
+    llm.create_response.return_value = LLMResult("visible answer", LLMUsage(), "model")
     delivered = voice.model_copy(update={"message_id": 11, "text": "visible answer"})
     with (
         patch("pakko.telegram.handlers._download_file_bytes", AsyncMock(return_value=audio)),
@@ -802,7 +798,7 @@ async def test_album_reaches_the_model_once_with_both_images_in_order(runtime) -
             }
         )
         updates.append(update.model_copy(update={"message": item}))
-    llm.create_response.return_value = LLMResult("visible answer", LLMUsage(), "model", [], True)
+    llm.create_response.return_value = LLMResult("visible answer", LLMUsage(), "model")
     answer = Message(message_id=32, date=datetime.now(UTC), chat=Chat(id=1, type="private")).as_(
         bot
     )
@@ -911,7 +907,7 @@ async def test_data_analysis_delivers_confirmed_file_without_risking_answer(runt
     )
     update = update.model_copy(update={"message": message})
     llm.analyze_data.return_value = LLMResult(
-        "Total sales are 42.", LLMUsage(), "model", [], artifacts=(artifact,)
+        "Total sales are 42.", LLMUsage(), "model", artifacts=(artifact,)
     )
     documents = []
     notices = []

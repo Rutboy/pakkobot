@@ -9,7 +9,7 @@ from aiogram.types import CallbackQuery, Chat, Message, MessageEntity, Update, U
 
 from pakko.assistant import AssistantService
 from pakko.config import Settings
-from pakko.llm.client import OpenAIResponsesClient
+from pakko.llm.client import LLMResult, LLMUsage, OpenAIResponsesClient
 from pakko.memory.repository import SQLiteMemoryRepository
 from pakko.memory.service import MemoryService
 from pakko.request import RequestSlots
@@ -33,6 +33,7 @@ async def test_private_controls_ignore_quoted_commands_and_unauthorized_callback
     await repository.init()
     llm = AsyncMock(spec=OpenAIResponsesClient)
     llm.structured_response.return_value = ControlPlan(actions=[], answer="")
+    llm.create_response.return_value = LLMResult("Ответ на цитату.", LLMUsage(), "model")
     memory = MemoryService(settings, repository)
     assistant = AssistantService(
         settings, memory, llm, SummarizationService(settings, repository, llm)
@@ -77,6 +78,7 @@ async def test_private_controls_ignore_quoted_commands_and_unauthorized_callback
             )
             quoted = message(6, "Напомни через три часа проверить документ", entity="blockquote")
             await dp.feed_update(bot, Update(update_id=6, message=quoted))
+            llm.create_response.assert_awaited_once()
             reminders = ReminderService(settings, repository)
             assert not await reminders.list_reminders(owner.id)
             direct = message(7, "Напомни через три часа проверить документ")
@@ -195,6 +197,7 @@ async def test_daily_news_requires_confirmation_and_preserves_intent_after_timez
     assert "дайджест" in job.spec.content
 
     from pakko.llm.client import LLMResult, LLMUsage
+    from pakko.llm.evidence import Citation, EvidenceBundle, Source
     from pakko.search.decision import SearchPolicy
     from pakko.telegram.reminders import deliver_reminder
 
@@ -207,8 +210,11 @@ async def test_daily_news_requires_confirmation_and_preserves_intent_after_timez
             f"Сегодня опубликован отчёт. [Источник]({source})",
             LLMUsage(web_search_calls=1),
             settings.openai_model,
-            [source],
             web_search_used=True,
+            evidence=EvidenceBundle(
+                (Source("s1", source, None, "example.org", datetime.now(UTC)),),
+                (Citation("s1", 0, 0, 7, "Release"),),
+            ),
         )
 
     llm.create_response.side_effect = perform_search
@@ -386,7 +392,6 @@ async def test_task_selection_handles_direct_text_but_skips_translation(
         "Translated text",
         LLMUsage(),
         settings.openai_model,
-        [],
     )
 
     def extract(messages, model, **kwargs):
