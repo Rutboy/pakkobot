@@ -575,6 +575,7 @@ class AssistantService:
                     result = await self._llm.analyze_data(web_question, input_attachments, budget)
                 except (APIError, RequestLimitError, ModelResponseError, TimeoutError) as exc:
                     logger.info("hosted_analysis_unavailable error=%s", type(exc).__name__)
+            incomplete_hosted_analysis = result is not None and result.status == "incomplete"
             if result is None:
                 if wants_data_analysis and input_attachments:
                     document_notes.append(
@@ -595,7 +596,7 @@ class AssistantService:
             )
             original_tools = result.tool_results
             original_text = result.text
-            if not result.artifacts:
+            if not result.artifacts and not incomplete_hosted_analysis:
                 result, assessment = await verify_answer(
                     self._settings,
                     self._llm,

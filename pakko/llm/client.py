@@ -285,9 +285,13 @@ class OpenAIResponsesClient:
         budget.code_interpreter_started = True
         budget.preview_validator = None
         cost = settings.code_container_price_usd
-        max_output = min(2000, settings.max_output_tokens, budget.output_left)
+        max_output = min(6000, settings.max_output_tokens, budget.output_left)
         if max_output < 16:
             raise RequestLimitError("Code Interpreter output budget exhausted")
+        effort = supported_effort(
+            settings.openai_model, "none" if settings.max_reasoning_effort == "none" else "low"
+        )
+        reasoning = {"reasoning": {"effort": effort}} if effort is not None else {}
         model_estimate = self._estimate_attempt_cost(max_output, 0)
         budget.check_attempt_cost(cost + model_estimate)
         container_id = ""
@@ -354,6 +358,7 @@ class OpenAIResponsesClient:
                         "tools": [{"type": "code_interpreter", "container": container_id}],
                         "tool_choice": "required",
                         "include": ["code_interpreter_call.outputs"],
+                        **reasoning,
                         "input": [
                             {
                                 "role": "developer",
@@ -373,10 +378,19 @@ class OpenAIResponsesClient:
                     output_items=items,
                     prepaid_attempt=model_reservation,
                 )
+            executed = completed_code(items, container_id)
+            logger.info(
+                "code_interpreter_result status=%s reason=%s executed=%s output=%d reasoning=%d",
+                result.status,
+                result.incomplete_reason,
+                executed,
+                result.usage.output_tokens,
+                result.usage.reasoning_tokens,
+            )
             if (
                 result.status not in {"completed", "incomplete"}
                 or result.incomplete_reason == "content_filter"
-                or not completed_code(items, container_id)
+                or not executed
             ):
                 raise ModelResponseError("Code Interpreter did not confirm execution")
             artifacts = []
@@ -402,6 +416,9 @@ class OpenAIResponsesClient:
                     remaining -= len(artifact.data)
                     artifacts.append(artifact)
             result.artifacts = tuple(artifacts)
+            logger.info(
+                "code_interpreter_files confirmed=%d retrieved=%d", len(candidates), len(artifacts)
+            )
             result.text = re.sub(r"!?\[([^\]\n]+)\]\(sandbox:[^\s)]+\)", r"\1", result.text)
             result.text = re.sub(r"\b(?:cntr|cfile)_[a-zA-Z0-9]+\b", "", result.text)
             if len(artifacts) < len(candidates) or (

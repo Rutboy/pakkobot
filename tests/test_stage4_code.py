@@ -1,4 +1,5 @@
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -99,3 +100,66 @@ async def test_container_file_with_unknown_size_uses_bounded_stream() -> None:
     assert result.data == b"verified data"
     with pytest.raises(ValueError):
         await extract_artifact(client, "cntr_own", "cfile_report", "report.txt", 5)
+
+
+async def test_hosted_analysis_uses_configured_output_budget_and_preserves_partial_result(
+    tmp_path, monkeypatch
+) -> None:
+    settings = Settings(
+        TELEGRAM_BOT_TOKEN="123456:fake-token",
+        OPENAI_API_KEY="test",
+        enable_code_interpreter=True,
+        max_output_tokens=6_000,
+        _env_file=None,
+    )
+    repository = SQLiteMemoryRepository(tmp_path / "ledger.sqlite3")
+    await repository.init()
+    budget = RequestBudget.start(settings)
+    budget.output_left = 4_000
+    client = OpenAIResponsesClient(settings, repository)
+    container_id = "cntr_sample"
+    monkeypatch.setattr(
+        client._client.containers,
+        "create",
+        AsyncMock(return_value=SimpleNamespace(id=container_id)),
+    )
+    monkeypatch.setattr(
+        client._client.containers.files,
+        "create",
+        AsyncMock(
+            return_value=SimpleNamespace(
+                id="cfile_input", container_id=container_id, path="/mnt/data/input-1.csv"
+            )
+        ),
+    )
+    monkeypatch.setattr(client._client.containers, "delete", AsyncMock())
+    response = AsyncMock(
+        return_value=SimpleNamespace(
+            status="incomplete",
+            incomplete_details=SimpleNamespace(reason="max_output_tokens"),
+            output=[
+                SimpleNamespace(
+                    type="code_interpreter_call", status="completed", container_id=container_id
+                )
+            ],
+            usage=SimpleNamespace(
+                input_tokens=100,
+                output_tokens=4000,
+                output_tokens_details=SimpleNamespace(reasoning_tokens=4000),
+            ),
+        )
+    )
+    monkeypatch.setattr(client._client.responses, "create", response)
+    try:
+        result = await client.analyze_data(
+            "Plot monthly sales as a PNG.",
+            [LLMInputAttachment("sample.csv", "text/csv", b"month,sales\nMay,7\n")],
+            budget,
+        )
+    finally:
+        await client.close()
+    assert response.await_args.kwargs["max_output_tokens"] == 4_000
+    assert response.await_args.kwargs["reasoning"] == {"effort": "low"}
+    assert result.status == "incomplete"
+    assert "Не удалось подтвердить или получить запрошенный файл" in result.text
+    assert result.artifacts == ()

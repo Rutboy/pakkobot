@@ -31,6 +31,11 @@ async def send_artifact(
         reply_parameters=reply,
         disable_content_type_detection=True,
     )
+    logger.info(
+        "artifact_delivered format=%s bytes=%d",
+        artifact.filename.rsplit(".", 1)[-1],
+        len(artifact.data),
+    )
 
 
 async def _answer_chunk_safely(
