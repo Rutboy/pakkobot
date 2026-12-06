@@ -111,7 +111,6 @@ EMPTY_RESPONSE_FALLBACK = (
 SEARCH_NOTICE = "Интернет-проверка сейчас недоступна."
 EVIDENCE_NOTICE = "Поиск не дал источников, подтверждающих ответ."
 LINK_NOTICE = "Обычные ссылки без аннотаций источников не подтверждены поиском."
-CLEARED_NOTICE = "Контекст очищен. Начинаем новый диалог."
 PUBLIC_LOOKUP_PROMPT = """Верни только короткую справку о явно названных публичных фактах
 с нативными ссылками. Тебе передана формулировка запроса без вложений и истории.
 В этой справке не отвечай на задачи анализа файла, не обсуждай его доступность
@@ -283,29 +282,6 @@ class AssistantService:
         budget: RequestBudget,
     ) -> str:
         return await self._llm.transcribe_voice(audio, duration_seconds, budget)
-
-    async def answer(
-        self,
-        chat_id: int,
-        user_text: str,
-        reply_context: str | None = None,
-        attachments: list[LLMInputAttachment] | None = None,
-    ) -> str:
-        if self._memory.is_clear_intent(user_text):
-            await self._memory.clear_chat(chat_id)
-            return CLEARED_NOTICE
-
-        budget = RequestBudget.start(self._settings)
-        async with budget.timeout():
-            prepared = await self.prepare_answer(
-                chat_id,
-                user_text,
-                reply_context=reply_context,
-                attachments=attachments,
-                budget=budget,
-            )
-            await self.record_delivery(chat_id, prepared, prepared.text)
-        return prepared.text
 
     async def prepare_answer(
         self,
@@ -1132,7 +1108,7 @@ class AssistantService:
     def _build_user_content(
         user_text: str,
         attachments: list[LLMInputAttachment],
-        image_details: list[str] | None = None,
+        image_details: list[str],
     ) -> str | list[dict[str, str]]:
         if not attachments:
             return user_text
@@ -1140,9 +1116,7 @@ class AssistantService:
             {"type": "input_text", "text": user_text},
             *(
                 attachment.to_content_item(detail=detail)
-                for attachment, detail in zip(
-                    attachments, image_details or ["low"] * len(attachments), strict=True
-                )
+                for attachment, detail in zip(attachments, image_details, strict=True)
             ),
         ]
 

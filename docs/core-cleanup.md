@@ -20,12 +20,15 @@
 
 Ранее переключатели поддерживали воспроизводимость поэтапных и изолированных экспериментов. Теперь старые эксперименты воспроизводятся на исходном коммите. Сценарии, данные тестов, отчёты и Conversational Benchmark используются без старых исполнителей. Активный раннер использует профиль `current` и принимает поддерживаемую модель и флаги текущих возможностей. Отдельные отчёты сравниваются по одной версии сценариев и одинаковому набору оценённых случаев. [Слепая оценка](answer-quality.md#слепая-оценка)
 
+В Conversational Benchmark актуальные критерии зафиксированы прямо в JSONL. Проверено точное совпадение всех 64 сценариев и 100 ходов с прежней разметкой по критериям `v2`. Исторические критерии `v1` воспроизводятся с прежней версией раннера. [Запуск Conversational Benchmark](conversational-control.md#автоматические-проверки)
+
 Восемь прямых зависимостей обслуживают работающие сценарии. `aiogram` используется Telegram, `aiosqlite` хранением и планировщиком, `markdown-it-py` разметкой и ссылками, `openai` вызовами Responses API, `pydantic` схемами, `pydantic-settings` окружением, `pypdf` PDF и `tzdata` часовыми поясами на Windows. Зависимости и `uv.lock` сохранены. Проверка lock-файла выполнена закреплённой версией uv.
 
 ## Удалённый код
 
 - Удалены `ConfidenceAssessment`, `assess_confidence`, `strip_confidence_marker`, `CONFIDENCE_MARKER_RE`, `MARKER_FIELD_RE` и инструкции технического маркера. Исторический путь уже удалял маркер перед записью результата в диалог. Для очистки данных миграция не потребовалась.
 - Удалены прежний `_classify`, `needs_web_search` и исторические ветви поиска, reasoning, инструкций, проверки, контекста и детализации. Семь ранее переключаемых групп теперь используют по одной реализации. Из накопительной суммаризации удалены одиночная выборка сообщений и ответвления по версии инструкции.
+- Удалены `AssistantService.answer` и связанные методы `MemoryService.load_context`, `MemoryService.clear_chat`, `MemoryService.is_clear_intent`. Старую обёртку вызывали только тесты. Проверки теперь используют подготовку ответа и запись результата после доставки, как в рабочем контуре. Команды очистки, защищённое удаление SQLite и действующая фраза очистки контекста при выключенном профиле памяти сохранены.
 - Удалены `_build_messages`, `_build_current_user_prompt`, `_build_retry_messages`, `_apply_confidence_assessment`, `_apply_inline_citations`, `_extract_sources`, `_append_source`, `normalize_source_url`, `citation_label`, строковый список `LLMResult.sources` и параметр `render_citations`.
 - Удалены `VerificationIssue`, `VerificationResult`, старый список замечаний и общая генерация поверх полного черновика. Текущая проверка выполняет только допустимое точечное исправление или поиск отдельного факта. Удалены экспериментальные `function_candidates`, `CONTROL_FUNCTIONS` и `CONTROL_FUNCTION_ARGUMENTS`. Вызов штатных вычислительных инструментов через Function Calling сохранён.
 - Удалены 22 переключаемых профиля `baseline`, `prompt`, `search`, `reasoning`, `citations`, `verification`, `context`, `adaptive`, `adaptive-v3`, `routing21`, `verification21`, `context21`, `prompt21`, `image21`, `tools-ordinary`, `tools-gpt54`, `tools-gpt54-mini`, `tools-research`, `tools-code`, `effort-low`, `effort-medium` и `effort-high`. Удалён отдельный исторический пилот. [Код старого раннера](https://github.com/Rutboy/pakkobot/blob/9dc76aea8e2e822d1ae94641197c62ed9032f330/evals/run.py) · [Код пилота](https://github.com/Rutboy/pakkobot/blob/9dc76aea8e2e822d1ae94641197c62ed9032f330/evals/control_architecture.py)
@@ -38,15 +41,15 @@
 | Показатель | `9dc76ae` | Core Cleanup |
 |---|---:|---:|
 | Python-файлы `pakko / evals / tests` | 64 / 6 / 35 | 63 / 5 / 32 |
-| Строки `pakko / evals / tests` | 18 699 / 1 865 / 7 477 | 17 912 / 1 642 / 7 181 |
+| Строки `pakko / evals / tests` | 18 699 / 1 865 / 7 477 | 17 863 / 1 558 / 7 207 |
 | Классы `pakko / evals / tests` | 113 / 7 / 9 | 110 / 7 / 9 |
-| Функции и методы `pakko / evals / tests` | 527 / 45 / 418 | 511 / 44 / 400 |
+| Функции и методы `pakko / evals / tests` | 527 / 45 / 418 | 507 / 43 / 399 |
 | Крупные модули `pakko / evals / tests` | 11 / 2 / 4 | 11 / 2 / 5 |
 | Поля `Settings` | 136 | 129 |
 | Исторические профили Benchmark | 22 | 0 |
 | Прямые зависимости | 8 | 8 |
-| Тесты pytest | 596 | 586 |
-| Добавлено и удалено строк в `pakko`, `evals`, `tests` | — | +504 / −1 947 |
+| Тесты pytest | 596 | 587 |
+| Добавлено и удалено строк в `pakko`, `evals`, `tests` | — | +637 / −2 187 |
 
 Цикломатическая сложность оценена по AST. Базовое значение 1 увеличивалось для ветвлений, циклов, обработчиков исключений, дополнительных логических условий и comprehension. У `plan_request` 82 → 56, у `prepare_answer` 223 → 214, у `build_context` 21 → 18, у `summarize_if_needed` 21 → 13, у `OpenAIResponsesClient._request` 36 → 29, у запуска Benchmark 60 → 49. Две ветви проверки (62 и 66) заменены одной (74), включая безопасное удержание черновика.
 
@@ -63,7 +66,7 @@
 
 ## Проверки
 
-- `pytest` с предупреждениями `RuntimeWarning` и `PytestUnraisableExceptionWarning` в режиме ошибки, 586 тестов. Отдельная проверка миграций, 3 теста.
+- `pytest` с предупреждениями `RuntimeWarning` и `PytestUnraisableExceptionWarning` в режиме ошибки, 587 тестов. Отдельная проверка миграций, 3 теста.
 - `ruff format --check`, `ruff check`, `mypy pakko`, `git diff --check` и `uv lock --check --offline`.
 - Офлайн Benchmark, 250 основных, 14 регрессионных, 50 независимых, 8 инструментальных и 8 исследовательских заданий. Все завершились технически. Conversational Control, сценарии Telegram, память, планировщик, Guest Mode и Code Interpreter также проверены в pytest с подменённым транспортом или провайдером.
 - Сборка `pakko:core-cleanup`. Из образа без сети проверены импорт приложения, настройки с фиктивными ключами, UID 10001, доступ на запись в `/app/data`, создание схемы 7 и обновление синтетической схемы 4 до 7 с повторным запуском. На обеих учебных базах `integrity_check` вернул `ok`, а `foreign_key_check` не вернул записей. Старая история, адрес диалога, часовой пояс и ledger сохранились.
@@ -93,7 +96,7 @@ Live-evals, живой Telegram, нагрузочный прогон и обно
 ## Изменённые файлы
 
 - Конфигурация и эксплуатация — `.env.example`, `.gitignore`, `AGENTS.md`, `README.md`.
-- Документация — `docs/answer-quality.md`, `docs/conversational-control-audit.md`, `docs/core-cleanup.md`, `docs/release-candidate.md`, `docs/stabilization.md`, `docs/tools-benchmark.md`, `docs/validation.md`.
-- Рантайм — `pakko/assistant/assessment.py`, `pakko/assistant/confidence.py` (удалён), `pakko/assistant/service.py`, `pakko/assistant/verification.py`, `pakko/config.py`, `pakko/llm/client.py`, `pakko/llm/context.py`, `pakko/llm/evidence.py`, `pakko/llm/prompts.py`, `pakko/main.py`, `pakko/memory/repository.py`, `pakko/research.py`, `pakko/search/__init__.py`, `pakko/search/decision.py`, `pakko/summarization/service.py`, `pakko/telegram/actions.py`, `pakko/tools/control.py`.
-- Eval — `evals/adaptive-profile.json`, `evals/baseline.json`, `evals/control_architecture.py` (удалены), `evals/blind.py`, `evals/run.py`.
-- Тесты — `tests/test_answer_quality.py`, `tests/test_assistant_service.py`, `tests/test_confidence.py` (удалён), `tests/test_conversational_control.py`, `tests/test_deep_research.py`, `tests/test_evals.py`, `tests/test_guest_mode.py`, `tests/test_llm_client.py`, `tests/test_model_profiles.py`, `tests/test_product_benchmark.py`, `tests/test_prompts.py` (удалён), `tests/test_release_candidate.py`, `tests/test_reminder_scheduler.py`, `tests/test_response_quality.py`, `tests/test_search_decision.py` (удалён), `tests/test_stabilization.py`, `tests/test_telegram_integration.py`, `tests/test_telegram_personal_controls.py`.
+- Документация — `docs/answer-quality.md`, `docs/conversational-control-audit.md`, `docs/conversational-control.md`, `docs/core-cleanup.md`, `docs/release-candidate.md`, `docs/stabilization.md`, `docs/tools-benchmark.md`, `docs/validation.md`.
+- Рантайм — `pakko/assistant/assessment.py`, `pakko/assistant/confidence.py` (удалён), `pakko/assistant/service.py`, `pakko/assistant/verification.py`, `pakko/config.py`, `pakko/llm/client.py`, `pakko/llm/context.py`, `pakko/llm/evidence.py`, `pakko/llm/prompts.py`, `pakko/main.py`, `pakko/memory/repository.py`, `pakko/memory/service.py`, `pakko/research.py`, `pakko/search/__init__.py`, `pakko/search/decision.py`, `pakko/summarization/service.py`, `pakko/telegram/actions.py`, `pakko/telegram/handlers.py`, `pakko/tools/control.py`.
+- Eval — `evals/adaptive-profile.json`, `evals/baseline.json`, `evals/control_architecture.py` (удалены), `evals/blind.py`, `evals/conversational-holdout.jsonl`, `evals/conversational.py`, `evals/run.py`.
+- Тесты — `tests/test_answer_quality.py`, `tests/test_assistant_service.py`, `tests/test_confidence.py` (удалён), `tests/test_conversational_control.py`, `tests/test_conversational_live.py`, `tests/test_deep_research.py`, `tests/test_evals.py`, `tests/test_guest_mode.py`, `tests/test_llm_client.py`, `tests/test_model_profiles.py`, `tests/test_product_benchmark.py`, `tests/test_prompts.py` (удалён), `tests/test_release_candidate.py`, `tests/test_reminder_scheduler.py`, `tests/test_response_quality.py`, `tests/test_search_decision.py` (удалён), `tests/test_stabilization.py`, `tests/test_telegram_integration.py`, `tests/test_telegram_personal_controls.py`.
