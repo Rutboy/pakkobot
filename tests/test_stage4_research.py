@@ -13,11 +13,15 @@ from pakko.research import ResearchService
 
 
 @pytest.mark.asyncio
-async def test_research_isolates_workers_and_uses_only_collected_citations() -> None:
+@pytest.mark.parametrize("timeout_seconds", [30, 180])
+async def test_research_isolates_workers_and_uses_only_collected_citations(
+    timeout_seconds: int,
+) -> None:
     settings = Settings(
         TELEGRAM_BOT_TOKEN="123456:fake-token",
         OPENAI_API_KEY="test",
         enable_deep_research=True,
+        research_timeout_seconds=timeout_seconds,
         _env_file=None,
     )
     budget = RequestBudget.start(settings, research=True)

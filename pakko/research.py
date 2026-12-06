@@ -125,9 +125,12 @@ class ResearchService:
 
     async def _run(self, question: str, budget: RequestBudget) -> LLMResult:
         settings = self._settings
-        report_reserve = settings.telegram_delivery_reserve_seconds + 18
+        delivery_reserve = settings.telegram_delivery_reserve_seconds
+        work_seconds = budget.require_time(reserve=delivery_reserve)
+        report_reserve = delivery_reserve + min(18, work_seconds / 3)
+        coverage_window = min(8, work_seconds / 8)
         budget.report(Stage.RESEARCH_PLAN)
-        async with budget.timeout(reserve=report_reserve, cap=20):
+        async with budget.timeout(reserve=report_reserve, cap=min(20, work_seconds / 4)):
             plan = await self._llm.structured_response(
                 _messages(
                     f"Split the public objective into 2–{settings.research_max_topics} "
@@ -154,7 +157,7 @@ class ResearchService:
         budget.research_progress = (0, len(tasks), 0)
         budget.report(Stage.RESEARCH_GATHER)
         attempts = await self._collect(
-            question, tasks, budget, leave_gap=True, reserve=report_reserve + 8
+            question, tasks, budget, leave_gap=True, reserve=report_reserve + coverage_window
         )
         merged = dict(zip((task.id for task in tasks), attempts, strict=True))
         budget.report(Stage.RESEARCH_CHECK)
@@ -162,10 +165,10 @@ class ResearchService:
         if (
             budget.tools_left > 0
             and budget.calls_left >= 3
-            and budget.remaining() > report_reserve + 8
+            and budget.remaining() > report_reserve + coverage_window
         ):
             try:
-                async with budget.timeout(reserve=report_reserve, cap=8):
+                async with budget.timeout(reserve=report_reserve, cap=coverage_window):
                     check = await self._llm.structured_response(
                         _messages(
                             "Check scope, important missing evidence, contradictions, dates, "
@@ -207,7 +210,7 @@ class ResearchService:
             )
         budget.report(Stage.RESEARCH_REPORT)
         try:
-            async with budget.timeout(reserve=settings.telegram_delivery_reserve_seconds):
+            async with budget.timeout(reserve=delivery_reserve):
                 result = await self._llm.create_response(
                     _messages(
                         "Synthesize an evidence-based report in the user's language. "

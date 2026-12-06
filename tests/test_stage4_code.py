@@ -102,8 +102,18 @@ async def test_container_file_with_unknown_size_uses_bounded_stream() -> None:
         await extract_artifact(client, "cntr_own", "cfile_report", "report.txt", 5)
 
 
+@pytest.mark.parametrize(
+    ("question", "provider_status"),
+    [
+        ("Plot monthly sales as a PNG.", "incomplete"),
+        ("Calculate statistics and save the result as a CSV.", "completed"),
+    ],
+)
 async def test_hosted_analysis_uses_configured_output_budget_and_preserves_partial_result(
-    tmp_path, monkeypatch
+    tmp_path,
+    monkeypatch,
+    question,
+    provider_status,
 ) -> None:
     settings = Settings(
         TELEGRAM_BOT_TOKEN="123456:fake-token",
@@ -135,8 +145,12 @@ async def test_hosted_analysis_uses_configured_output_budget_and_preserves_parti
     monkeypatch.setattr(client._client.containers, "delete", AsyncMock())
     response = AsyncMock(
         return_value=SimpleNamespace(
-            status="incomplete",
-            incomplete_details=SimpleNamespace(reason="max_output_tokens"),
+            status=provider_status,
+            incomplete_details=(
+                SimpleNamespace(reason="max_output_tokens")
+                if provider_status == "incomplete"
+                else None
+            ),
             output=[
                 SimpleNamespace(
                     type="code_interpreter_call", status="completed", container_id=container_id
@@ -152,7 +166,7 @@ async def test_hosted_analysis_uses_configured_output_budget_and_preserves_parti
     monkeypatch.setattr(client._client.responses, "create", response)
     try:
         result = await client.analyze_data(
-            "Plot monthly sales as a PNG.",
+            question,
             [LLMInputAttachment("sample.csv", "text/csv", b"month,sales\nMay,7\n")],
             budget,
         )

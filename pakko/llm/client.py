@@ -38,6 +38,12 @@ TRACKING_QUERY_PREFIXES = ("utm_",)
 TRACKING_QUERY_KEYS = {"fbclid", "gclid", "yclid", "mc_cid", "mc_eid", "igshid", "ref"}
 MAX_INLINE_CITATIONS = 5
 MARKDOWN_LINK_RE = re.compile(r"\[([^\]]+)]\((https?://[^\s)]+)\)")
+FILE_OUTPUT_REQUEST = re.compile(
+    r"график|диаграмм|экспорт|\b(?:plot|chart|export)\b|"
+    r"\b(?:save|return|attach|send|сохрани|верни|прикрепи|пришли)\b"
+    r"[^.!?\n]{0,80}\b(?:csv|xlsx|json|txt|png|md|markdown|file|файл\w*)\b",
+    re.I,
+)
 RETRYABLE_STATUS_CODES = {408, 409, 429}
 QUOTA_ERROR_CODES = {"insufficient_quota", "billing_hard_limit_reached", "billing_not_active"}
 SEARCH_ERROR_CODES = {"web_search_error", "web_search_failed", "web_search_unavailable"}
@@ -422,8 +428,7 @@ class OpenAIResponsesClient:
             result.text = re.sub(r"!?\[([^\]\n]+)\]\(sandbox:[^\s)]+\)", r"\1", result.text)
             result.text = re.sub(r"\b(?:cntr|cfile)_[a-zA-Z0-9]+\b", "", result.text)
             if len(artifacts) < len(candidates) or (
-                not artifacts
-                and re.search(r"график|диаграмм|экспорт|\b(?:plot|chart|export)\b", question, re.I)
+                not artifacts and FILE_OUTPUT_REQUEST.search(question)
             ):
                 result.text += "\n\nНе удалось подтвердить или получить запрошенный файл."
                 result.status = "incomplete"
