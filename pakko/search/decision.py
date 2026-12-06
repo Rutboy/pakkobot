@@ -3,6 +3,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 
 from pakko.config import ReasoningEffort, Settings
+from pakko.model_profiles import EFFORTS, model_profile
 from pakko.request import RequestBudget
 
 
@@ -115,14 +116,11 @@ PRIVATE = re.compile(
     r"\bsk-(?:proj-)?[A-Za-z0-9_-]{16,}",
     re.I,
 )
-EFFORTS: tuple[ReasoningEffort, ...] = ("none", "low", "medium", "high", "xhigh")
 
 
 def supported_effort(model: str, effort: ReasoningEffort) -> ReasoningEffort | None:
-    family = re.sub(r"-\d{4}-\d{2}-\d{2}$", "", model)
-    if family in {"gpt-6-luna", "gpt-5.4", "gpt-5.4-mini"}:
-        return effort
-    return None
+    profile = model_profile(model)
+    return effort if profile and effort in profile.efforts else None
 
 
 QUOTED = re.compile(r'```[\s\S]*?(?:```|$)|`[^`]*`|«[^»]*»|“[^”]*”|"[^"]*"|^\s*>.*$', re.M)

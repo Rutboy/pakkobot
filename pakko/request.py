@@ -3,7 +3,7 @@ import logging
 from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import StrEnum
 from time import monotonic
 
@@ -70,6 +70,8 @@ class RequestBudget:
     research_progress: tuple[int, int, int] | None = None
     research: bool = False
     code_interpreter_started: bool = False
+    operation: str = "responses"
+    started_at: float = field(default_factory=monotonic)
 
     def report(self, stage: Stage) -> None:
         if self.progress is not None:

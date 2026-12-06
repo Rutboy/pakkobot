@@ -33,6 +33,7 @@ from pakko.llm.client import (
 )
 from pakko.memory.repository import SQLiteMemoryRepository
 from pakko.memory.service import MemoryService
+from pakko.model_profiles import MODEL_PROFILES
 from pakko.request import RequestBudget, RequestLimitError, RequestSlots
 from pakko.summarization.service import SummarizationService
 
@@ -54,8 +55,8 @@ PROFILES = {
     "citations": {**BASELINE, "citation_strategy": "structured"},
     "verification": {**BASELINE, "answer_verification": "selective"},
     "context": {**BASELINE, "context_strategy": "budgeted"},
-    "stage2": {},
-    "stage21": {
+    "adaptive": {},
+    "adaptive-v3": {
         "search_strategy": "adaptive_v3",
         "reasoning_strategy": "adaptive_v3",
         "answer_verification": "selective_v3",
@@ -68,9 +69,11 @@ PROFILES = {
     "context21": {"context_strategy": "relevant"},
     "prompt21": {"prompt_version": "v3"},
     "image21": {"image_detail": "adaptive"},
-    "stage4-ordinary": {},
-    "stage4-research": {"enable_deep_research": True},
-    "stage4-code": {"enable_code_interpreter": True},
+    "tools-ordinary": {},
+    "tools-gpt54": MODEL_PROFILES["gpt-5.4"].benchmark_settings(),
+    "tools-gpt54-mini": MODEL_PROFILES["gpt-5.4-mini"].benchmark_settings(),
+    "tools-research": {"enable_deep_research": True},
+    "tools-code": {"enable_code_interpreter": True},
     **{
         f"effort-{effort}": {
             "reasoning_strategy": "fixed",
@@ -81,9 +84,10 @@ PROFILES = {
 }
 DATASETS = {
     "original": "scenarios.txt",
-    "stage21": "holdout-stage21.txt",
-    "regression": "regression-stage21.txt",
-    "stage4": "stage4.txt",
+    "quality-holdout": "quality-holdout.txt",
+    "regression": "regression.txt",
+    "tools": "tools.txt",
+    "research-holdout": "research-holdout.txt",
 }
 
 
@@ -289,7 +293,7 @@ def mock_create(case: Scenario):
                                 annotations=[
                                     SimpleNamespace(
                                         type="url_citation",
-                                        url="https://example.org/stage4",
+                                        url="https://example.org/tools",
                                         title="Fixture",
                                         start_index=17,
                                         end_index=23,
@@ -542,7 +546,7 @@ async def run(args: argparse.Namespace) -> dict:
         if not key:
             raise ValueError("OPENAI_API_KEY is required for a live run")
     config = json.loads((ROOT / "baseline.json").read_text(encoding="utf-8"))
-    stage2 = json.loads((ROOT / "stage2.json").read_text(encoding="utf-8"))
+    adaptive_config = json.loads((ROOT / "adaptive-profile.json").read_text(encoding="utf-8"))
     path = args.output / "ledger.sqlite3"
     repository = SQLiteMemoryRepository(path)
     await repository.init()
@@ -550,27 +554,29 @@ async def run(args: argparse.Namespace) -> dict:
     for profile in args.profile:
         values = {
             **(
-                stage2
+                adaptive_config
                 if profile
                 in {
-                    "stage2",
-                    "stage21",
+                    "adaptive",
+                    "adaptive-v3",
                     "routing21",
                     "verification21",
                     "context21",
                     "prompt21",
                     "image21",
-                    "stage4-ordinary",
-                    "stage4-research",
-                    "stage4-code",
+                    "tools-ordinary",
+                    "tools-research",
+                    "tools-code",
+                    "tools-gpt54",
+                    "tools-gpt54-mini",
                 }
                 or profile.startswith("effort-")
                 else config
             )["settings"],
             **PROFILES[profile],
-            **(PROFILES["stage21"] if profile.startswith("stage4-") else {}),
-            "enable_exact_tools": profile.startswith("stage4-"),
-            "enable_structured_documents": profile.startswith("stage4-"),
+            **(PROFILES["adaptive-v3"] if profile.startswith("tools-") else {}),
+            "enable_exact_tools": profile.startswith("tools-"),
+            "enable_structured_documents": profile.startswith("tools-"),
             "telegram_bot_token": "0:eval",
             "openai_api_key": key,
             "database_path": path,
@@ -745,7 +751,7 @@ def main() -> None:
     parser.add_argument("--limit", type=int)
     parser.add_argument("--jobs", type=int, choices=(1, 2, 3), default=1)
     args = parser.parse_args()
-    args.profile = list(dict.fromkeys(args.profile or ["baseline", "stage2"]))
+    args.profile = list(dict.fromkeys(args.profile or ["baseline", "adaptive"]))
     if args.limit is None:
         args.limit = len(set(args.case)) if args.case else (10 if args.live else 250)
     if args.limit < 1:

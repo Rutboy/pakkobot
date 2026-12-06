@@ -758,7 +758,7 @@ class OpenAIResponsesClient:
                 budget.check_attempt_cost(estimate)
                 if self._ledger is not None:
                     reservation = await self._ledger.reserve_cost(
-                        budget.user_id, estimate, self._settings
+                        budget.user_id, estimate, self._settings, operation=budget.operation
                     )
             try:
                 duration = min(budget.require_time(), self._settings.openai_timeout_seconds)

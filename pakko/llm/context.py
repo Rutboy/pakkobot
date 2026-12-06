@@ -92,6 +92,7 @@ def build_context(
     limit: int,
     attachment_reserve: int = 0,
     relevant: bool = False,
+    personal_memory: str | None = None,
 ) -> BudgetedContext:
     estimate = estimate_context_tokens if relevant else estimate_text_tokens
     if relevant and estimate_text_tokens(instructions) + estimate_text_tokens(current) <= (
@@ -171,6 +172,12 @@ def build_context(
         for _, pair in sorted(selected)
         for message in pair
     )
+    if (
+        personal_memory
+        and (size := MESSAGE_OVERHEAD + estimate_text_tokens(personal_memory)) <= remaining
+    ):
+        messages.append({"role": "user", "content": personal_memory})
+        remaining -= size
     estimated_tokens = limit - attachment_reserve - remaining - extra_reserve
     logger.info(
         "context_budget input_limit=%s estimate=%s instructions=%s current=%s reply=%s "

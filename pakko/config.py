@@ -56,6 +56,27 @@ class Settings(BaseSettings):
     code_container_price_usd: float = Field(default=0.03, ge=0.03, le=5)
     code_max_input_bytes: int = Field(default=2_000_000, ge=1024, le=4_000_000)
     max_local_tool_calls: int = Field(default=4, ge=1, le=12)
+    enable_long_term_memory: bool = False
+    max_memory_records_per_user: int = Field(default=200, ge=1, le=200)
+    max_memory_record_chars: int = Field(default=1000, ge=32, le=1000)
+    memory_retention_seconds: int = Field(default=180 * 86400, ge=60, le=365 * 86400)
+    memory_retrieval_max_records: int = Field(default=10, ge=1, le=10)
+    memory_context_token_budget: int = Field(default=1500, ge=128, le=1500)
+    memory_extraction_max_cost_usd: float = Field(default=0.005, gt=0, le=0.05)
+    memory_extraction_daily_cost_usd: float = Field(default=0.1, gt=0, le=10)
+    enable_guest_mode: bool = False
+    guest_request_timeout_seconds: float = Field(default=22, ge=3, le=45)
+    guest_requests_per_user_per_day: int = Field(default=8, ge=1, le=100)
+    guest_requests_per_day: int = Field(default=100, ge=1, le=10000)
+    guest_max_cost_usd: float = Field(default=0.02, gt=0, le=0.10)
+    enable_reminders: bool = False
+    max_active_reminders_per_user: int = Field(default=20, ge=1, le=20)
+    max_active_reminders: int = Field(default=1000, ge=1, le=10000)
+    scheduler_poll_interval_seconds: float = Field(default=5, ge=1, le=60)
+    scheduler_max_concurrent_jobs: int = Field(default=2, ge=1, le=8)
+    reminder_lateness_seconds: int = Field(default=3600, ge=60, le=86400)
+    enable_product_metrics: bool = False
+    product_metrics_retention_seconds: int = Field(default=30 * 86400, ge=86400, le=90 * 86400)
     enable_deep_research: bool = False
     enable_auto_research: bool = False
     research_timeout_seconds: float = Field(default=180, ge=30, le=300)

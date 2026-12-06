@@ -8,7 +8,7 @@ import pytest
 
 from pakko.config import Settings
 from pakko.llm.client import LLMUsage
-from pakko.memory.repository import SQLiteMemoryRepository
+from pakko.memory.repository import MIGRATIONS, SQLiteMemoryRepository
 from pakko.request import RateLimitError, RequestBudget, SpendLimitError
 
 
@@ -48,7 +48,7 @@ async def test_migrates_unversioned_database_and_reopens(settings: Settings) -> 
     assert [(row.id, row.content) for row in context.messages] == [(3, "legacy message")]
     await repository.clear_chat(1)
     with sqlite3.connect(settings.database_path) as db:
-        assert db.execute("PRAGMA user_version").fetchone() == (4,)
+        assert db.execute("PRAGMA user_version").fetchone() == (len(MIGRATIONS),)
         assert db.execute("SELECT COUNT(*) FROM messages").fetchone() == (0,)
 
 
@@ -64,6 +64,43 @@ async def test_failed_migration_rolls_back_schema_and_data(settings: Settings) -
         assert db.execute("PRAGMA user_version").fetchone() == (0,)
         assert db.execute("SELECT old_field FROM processed_messages").fetchone() == ("preserve me",)
         assert not db.execute("SELECT 1 FROM sqlite_master WHERE name='chats'").fetchone()
+
+
+async def test_migration_keeps_v4_history_routes_and_ledger(settings: Settings) -> None:
+    stamp = "2026-01-02T03:04:05+00:00"
+    with closing(sqlite3.connect(settings.database_path)) as db, db:
+        for migration in MIGRATIONS[:4]:
+            for sql in migration:
+                db.execute(sql)
+        db.execute("PRAGMA user_version=4")
+        db.execute(
+            """INSERT INTO chats(chat_id, generation, created_at, last_activity_at)
+               VALUES (20, 'existing', ?, ?)""",
+            (stamp, stamp),
+        )
+        db.execute(
+            """INSERT INTO messages(chat_id, role, content, created_at)
+               VALUES (20, 'user', 'existing message', ?)""",
+            (stamp,),
+        )
+        db.execute(
+            """INSERT INTO conversation_routes(telegram_chat_id, thread_id, owner_id,
+               legacy_private, timezone) VALUES (20, 0, 0, 1, 'Europe/Moscow')""",
+        )
+        db.execute(
+            "INSERT INTO llm_attempts(user_id, created_at, cost_microusd) VALUES (20, ?, 4500)",
+            (stamp,),
+        )
+    repository = SQLiteMemoryRepository(settings.database_path)
+    await repository.init()
+    assert (await repository.list_messages(20))[0].content == "existing message"
+    assert (await repository.conversation(20, None, None)).timezone == "Europe/Moscow"
+    with closing(sqlite3.connect(settings.database_path)) as db:
+        assert db.execute("SELECT user_id, cost_microusd FROM llm_attempts").fetchall() == [
+            (20, 4500)
+        ]
+        assert db.execute("SELECT COUNT(*) FROM personal_memory_state").fetchone() == (0,)
+        assert db.execute("PRAGMA integrity_check").fetchone() == ("ok",)
 
 
 async def test_admission_survives_restart_and_uses_utc_windows(

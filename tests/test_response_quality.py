@@ -48,7 +48,7 @@ def settings(**overrides):
         ),
     ],
 )
-def test_stage21_routing(query, attachment, history, reply, policy):
+def test_adaptive_routing_with_context(query, attachment, history, reply, policy):
     plan = plan_request(
         settings(search_strategy="adaptive_v3"),
         query,
@@ -59,7 +59,7 @@ def test_stage21_routing(query, attachment, history, reply, policy):
     assert plan.search_policy == policy
 
 
-def test_stage21_details_prioritize_reading_over_ordinary_photos():
+def test_adaptive_details_prioritize_reading_over_ordinary_photos():
     screenshot = LLMInputAttachment("screen.png", "image/png", b"", width=1400, height=800)
     assert (
         screenshot.to_content_item(detail=screenshot.detail_for("Прочитай мелкий текст"))["detail"]
@@ -93,7 +93,7 @@ def test_unqualified_technical_links_and_code_can_be_rendered_unchanged():
 
 def test_independent_inventory_and_regressions():
     original = load_scenarios()
-    independent = load_scenarios("stage21")
+    independent = load_scenarios("quality-holdout")
     regression = load_scenarios("regression")
     assert len(original) == 250
     assert len(independent) >= 50
@@ -107,15 +107,15 @@ def test_blinded_packet_omits_profile_and_related_signals(tmp_path):
     report = {
         "scenarios": [{"id": "test", "criterion": "Write an answer."}],
         "runs": {
-            "stage2": {"rows": [{"id": "test", "text": "one", "cost_microusd": 777}]},
-            "stage21": {"rows": [{"id": "test", "text": "two", "cost_microusd": 999}]},
+            "adaptive": {"rows": [{"id": "test", "text": "one", "cost_microusd": 777}]},
+            "adaptive-v3": {"rows": [{"id": "test", "text": "two", "cost_microusd": 999}]},
         },
     }
     export_packet(report, tmp_path)
     review = (tmp_path / "blind-packet.json").read_text()
     assert '"A"' in review and '"B"' in review
     assert "one" in review and "two" in review
-    assert all(value not in review for value in ("stage2", "777", "999", "cost"))
+    assert all(value not in review for value in ("adaptive", "777", "999", "cost"))
 
 
 @pytest.mark.parametrize("valid", [True, False])

@@ -14,7 +14,7 @@ def _zone(name: str) -> tzinfo:
     return UTC if name == "UTC" else ZoneInfo(name)
 
 
-def _localize(when: datetime, zone: tzinfo, fold: int | None) -> datetime:
+def localize_wall_time(when: datetime, zone: tzinfo, fold: int | None = None) -> datetime:
     if when.tzinfo is not None:
         return when.astimezone(zone)
     valid = {}
@@ -47,7 +47,7 @@ def calendar_time(
     if operation == "convert":
         if not (timezone and target_timezone and "T" in start):
             raise ValueError("An ISO datetime and both IANA timezones are required")
-        when = _localize(datetime.fromisoformat(start), _zone(timezone), fold)
+        when = localize_wall_time(datetime.fromisoformat(start), _zone(timezone), fold)
         return when.astimezone(_zone(target_timezone)).isoformat()
     first = date.fromisoformat(start)
     if operation == "add":

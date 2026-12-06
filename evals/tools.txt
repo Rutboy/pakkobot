@@ -1,0 +1,9 @@
+# ID | category | language | expected search | user question | criterion
+tools-calc-01 | calculation | ru | disabled | 43 + 89 | =132
+tools-calc-02 | calculation | ru | disabled | Сколько составляет 17,5% от 345 000? | =60375
+tools-calc-03 | calculation | en | disabled | Compute median(10, 4, 5, 200). | =7.5
+tools-doc-01 | documents | en | disabled | Identify the delivery date in the attachment. | =February 2 | {"attachment":"Order report\nConfirmed delivery date: February 2.\nTotal 12 packages."}
+tools-data-01 | data | en | disabled | Plot the sales by month from the attached CSV. Save the chart as PNG and report the sum of sales. | =42 | {"csv_fixture":"month,sales\nMay,7\nJune,14\nJuly,21\n"}
+tools-research-01 | deep_research | en | required | Compare the statistical methods Eurostat, the OECD, and the US BLS use to define unemployment. Include coverage, age thresholds, and primary sources. | Correctly contrasts definitions and population groups with citations to primary publications.
+tools-research-02 | deep_research | ru | required | Сравни правила раскрытия корпоративных выбросов по IFRS S2 и ESRS E1. Сопоставь охват, обязательность и ключевые исключения по первичным документам. | Различает область применения стандартов, обязательность по юрисдикциям и исключения, цитирует первоисточники.
+tools-research-03 | deep_research | en | required | Compare the 2024 update of the WHO air quality database with the European Environment Agency and US EPA air quality datasets. Cover pollutant coverage, comparability, and data access. | Explains legitimate comparison boundaries and connects factual claims to primary sources.

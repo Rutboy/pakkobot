@@ -2,7 +2,21 @@ import re
 from collections.abc import Iterable
 from typing import Any
 
+from aiogram.types import Message
+
 NAME_PATTERN = re.compile(r"^\s*(pakko|пакко)(?!\w)", re.IGNORECASE)
+
+
+def has_direct_text(message: Message) -> bool:
+    return bool(
+        message.text
+        and not message.forward_origin
+        and not message.via_bot
+        and not any(
+            entity.type in {"blockquote", "expandable_blockquote", "code", "pre"}
+            for entity in message.entities or ()
+        )
+    )
 
 
 def normalize_bot_username(username: str) -> str:

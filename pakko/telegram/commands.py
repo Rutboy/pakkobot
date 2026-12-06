@@ -31,6 +31,9 @@ COMMANDS = (
     ("research", "Глубокое исследование", "Deep Research"),
     ("timezone", "Часовой пояс диалога", "Conversation timezone"),
     ("privacy", "Как хранятся данные", "How data is stored"),
+    ("memory", "Долговременная память", "Long-term memory"),
+    ("remember", "Сохранить факт или настройку", "Save a fact or preference"),
+    ("reminders", "Напоминания", "Reminders"),
 )
 EXAMPLES = (
     ("Проверить факт", "Check a fact", "Пакко, проверь утверждение: …", "Pakko, fact-check: …"),
@@ -81,6 +84,13 @@ async def set_commands(bot: Bot, settings: Settings) -> None:
                 )
                 for name, ru, en in COMMANDS
                 if name != "sources" or settings.enable_answer_actions
+                if name not in {"memory", "remember"}
+                or (
+                    settings.enable_long_term_memory
+                    and isinstance(scope, BotCommandScopeAllPrivateChats)
+                )
+                if name != "reminders"
+                or (settings.enable_reminders and isinstance(scope, BotCommandScopeAllPrivateChats))
                 if name != "research"
                 or (settings.enable_deep_research and settings.enable_web_search)
             ]
@@ -199,6 +209,9 @@ def register_commands(
                 f"Предел хранения сообщений — {settings.message_retention_seconds} с, "
                 f"резюме — {settings.summary_retention_seconds} с. /clear очищает текущий диалог. "
                 "Приватный режим в /settings отключает запись истории и кнопок для новых запросов. "
+                "Долговременная память включается отдельно в /memory. В приватном режиме она "
+                "не используется и не пополняется. /memory управляет удалением и экспортом. "
+                "Напоминания хранят текст и расписание, управляются через /reminders. "
                 "OpenAI получает данные для обработки и разрешённые поисковые запросы. "
                 "Сроки хранения зависят от политики провайдера. "
                 "Пакко сохраняет технические сведения о квотах и стоимости.",
@@ -207,6 +220,9 @@ def register_commands(
                 f"summaries for {settings.summary_retention_seconds} seconds. "
                 "/clear clears this conversation. "
                 "Private mode in /settings disables history and buttons for new requests. "
+                "Long-term memory is opt-in in /memory, with export and deletion controls. "
+                "Private conversations do not use or add to long-term memory. "
+                "Reminders store their text and schedule and can be managed in /reminders. "
                 "OpenAI receives request content and any allowed search queries. "
                 "Provider retention follows its policies. Pakko keeps quota and cost metadata.",
             ),

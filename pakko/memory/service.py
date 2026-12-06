@@ -3,6 +3,7 @@ from datetime import UTC, datetime
 
 from pakko.config import Settings
 from pakko.documents import DocumentSnapshot
+from pakko.memory.long_term import LongTermMemory
 from pakko.memory.repository import (
     AnswerLink,
     ChatContext,
@@ -20,6 +21,7 @@ class LoadedContext:
 
 class MemoryService:
     def __init__(self, settings: Settings, repository: SQLiteMemoryRepository) -> None:
+        self.long_term = LongTermMemory(settings, repository)
         self._settings = settings
         self._repository = repository
 
@@ -63,6 +65,7 @@ class MemoryService:
         link: AnswerLink | None = None,
         receipt: DeliveryReceipt | None = None,
         document: DocumentSnapshot | None = None,
+        memory_source: tuple[int, int] | None = None,
     ) -> bool:
         return await self._repository.append_exchange(
             chat_id,
@@ -72,6 +75,7 @@ class MemoryService:
             link=link,
             receipt=receipt,
             document=document,
+            memory_source=memory_source,
         )
 
     async def latest_document(

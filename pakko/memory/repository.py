@@ -1,22 +1,28 @@
+import asyncio
 import json
+import logging
 import math
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from sqlite3 import Error as SQLiteError
 from time import monotonic
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
 import aiosqlite
 
+from pakko.analytics import ProductEvent
 from pakko.config import Settings
 from pakko.documents import MAX_RETAINED_DOCUMENT_BYTES, DocumentSnapshot
-from pakko.request import RateLimitError, SpendLimitError, operation_deadline
+from pakko.request import RateLimitError, SpendLimitError, operation_deadline, request_id
 
 if TYPE_CHECKING:
     from pakko.llm.client import LLMUsage
+
+logger = logging.getLogger(__name__)
 
 
 MIGRATIONS = (
@@ -134,6 +140,50 @@ MIGRATIONS = (
             expires_at TEXT NOT NULL, PRIMARY KEY (context_id, user_id)
         ) WITHOUT ROWID""",
         "CREATE INDEX idx_document_expiry ON recent_documents(expires_at)",
+    ),
+    (
+        "ALTER TABLE messages ADD COLUMN memory_source_id INTEGER",
+        "ALTER TABLE messages ADD COLUMN memory_source_version INTEGER",
+        """CREATE TABLE personal_memory_state (
+            user_id INTEGER PRIMARY KEY,
+            mode TEXT NOT NULL CHECK(mode IN ('off', 'explicit', 'automatic')),
+            version INTEGER NOT NULL DEFAULT 0,
+            last_extraction_at TEXT
+        )""",
+        """CREATE TABLE personal_memory (
+            id TEXT PRIMARY KEY, user_id INTEGER NOT NULL
+                REFERENCES personal_memory_state(user_id) ON DELETE CASCADE,
+            category TEXT NOT NULL, subject TEXT NOT NULL, content TEXT NOT NULL,
+            origin TEXT NOT NULL, project TEXT, status TEXT NOT NULL,
+            created_at TEXT NOT NULL, updated_at TEXT NOT NULL, confirmed_at TEXT,
+            expires_at TEXT, revision INTEGER NOT NULL, change_reason TEXT NOT NULL,
+            UNIQUE(user_id, subject)
+        )""",
+        "CREATE INDEX idx_personal_memory_expiry ON personal_memory(expires_at)",
+        """CREATE TABLE memory_exclusions (
+            context_id INTEGER PRIMARY KEY REFERENCES chats(chat_id) ON DELETE CASCADE,
+            generation TEXT NOT NULL
+        )""",
+        """CREATE TABLE guest_queries (
+            query_digest TEXT PRIMARY KEY, user_id INTEGER NOT NULL, created_at TEXT NOT NULL
+        ) WITHOUT ROWID""",
+        "CREATE INDEX idx_guest_queries_age ON guest_queries(created_at, user_id)",
+        """CREATE TABLE reminders (
+            id TEXT PRIMARY KEY, user_id INTEGER NOT NULL, content TEXT NOT NULL,
+            local_start TEXT NOT NULL, timezone TEXT NOT NULL, rule TEXT NOT NULL,
+            weekdays TEXT NOT NULL, due_at INTEGER NOT NULL, available_at INTEGER NOT NULL,
+            status TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
+            lease_token TEXT, lease_until INTEGER, updated_at INTEGER NOT NULL,
+            revision INTEGER NOT NULL DEFAULT 1
+        )""",
+        "CREATE INDEX idx_reminder_owner ON reminders(user_id, status)",
+        "CREATE INDEX idx_reminder_due ON reminders(status, available_at, lease_until)",
+        """CREATE TABLE product_events (
+            id INTEGER PRIMARY KEY, created_at TEXT NOT NULL, kind TEXT NOT NULL,
+            user_id INTEGER, elapsed_ms INTEGER, request_key TEXT
+        )""",
+        "CREATE INDEX idx_product_events_time ON product_events(created_at)",
+        "CREATE INDEX idx_product_events_request ON product_events(kind, request_key, created_at)",
     ),
 )
 
@@ -479,6 +529,7 @@ class SQLiteMemoryRepository:
         link: AnswerLink | None = None,
         receipt: DeliveryReceipt | None = None,
         document: DocumentSnapshot | None = None,
+        memory_source: tuple[int, int] | None = None,
     ) -> bool:
         now = self._now().isoformat()
         async with self._transaction() as db:
@@ -493,6 +544,12 @@ class SQLiteMemoryRepository:
                 return False
             insert = "INSERT INTO messages(chat_id, role, content, created_at) VALUES (?, ?, ?, ?)"
             user = await db.execute(insert, (chat_id, "user", user_text, now))
+            if memory_source is not None:
+                await db.execute(
+                    """UPDATE messages SET memory_source_id=?, memory_source_version=?
+                       WHERE id=?""",
+                    (*memory_source, user.lastrowid),
+                )
             answer = await db.execute(insert, (chat_id, "assistant", assistant_text, now))
             if receipt is not None:
                 await db.executemany(
@@ -976,6 +1033,18 @@ class SQLiteMemoryRepository:
                 used = next(iter(await db.execute_fetchall(sql, params)))[0]
                 if used + units > math.floor(limit * 1_000_000):
                     raise SpendLimitError()
+            if operation == "memory_extraction":
+                (used,) = next(
+                    iter(
+                        await db.execute_fetchall(
+                            """SELECT COALESCE(SUM(cost_microusd), 0) FROM llm_attempts
+                       WHERE created_at >= ? AND operation = ?""",
+                            (day.isoformat(), operation),
+                        )
+                    )
+                )
+                if used + units > math.floor(settings.memory_extraction_daily_cost_usd * 1_000_000):
+                    raise SpendLimitError()
             cursor = await db.execute(
                 """INSERT INTO llm_attempts(user_id, created_at, cost_microusd, operation)
                    VALUES (?, ?, ?, ?)""",
@@ -983,6 +1052,32 @@ class SQLiteMemoryRepository:
             )
             assert cursor.lastrowid is not None
             return cursor.lastrowid
+
+    async def admit_guest(self, digest: str, user_id: int, settings: Settings) -> bool:
+        if not settings.enable_guest_mode or user_id <= 0:
+            return False
+        async with self._transaction() as db:
+            now = self._now()
+            day = now.replace(hour=0, minute=0, second=0, microsecond=0).isoformat()
+            total, personal = next(
+                iter(
+                    await db.execute_fetchall(
+                        """SELECT COUNT(*), COALESCE(SUM(user_id = ?), 0)
+                           FROM guest_queries WHERE created_at >= ?""",
+                        (user_id, day),
+                    )
+                )
+            )
+            if (
+                total >= settings.guest_requests_per_day
+                or personal >= settings.guest_requests_per_user_per_day
+            ):
+                return False
+            cursor = await db.execute(
+                "INSERT INTO guest_queries VALUES (?, ?, ?) ON CONFLICT DO NOTHING",
+                (digest, user_id, now.isoformat()),
+            )
+            return bool(cursor.rowcount)
 
     async def settle_cost(self, reservation: int, usage: "LLMUsage") -> None:
         async with self._connection() as db:
@@ -1002,6 +1097,39 @@ class SQLiteMemoryRepository:
                     reservation,
                 ),
             )
+
+    async def product_event(
+        self,
+        settings: Settings,
+        *kinds: ProductEvent,
+        user_id: int | None = None,
+        elapsed_ms: int | None = None,
+    ) -> None:
+        if not settings.enable_product_metrics or not kinds:
+            return
+        if not all(isinstance(kind, ProductEvent) for kind in kinds):
+            raise TypeError("Product events require a known kind")
+        try:
+            async with asyncio.timeout(0.15), self._transaction() as db:
+                stamp = self._now().isoformat()
+                key = None if request_id.get() == "-" else request_id.get()
+                await db.executemany(
+                    """INSERT INTO product_events
+                       (created_at, kind, user_id, elapsed_ms, request_key)
+                       VALUES (?, ?, ?, ?, ?)""",
+                    [
+                        (
+                            stamp,
+                            kind,
+                            user_id,
+                            elapsed_ms if kind == ProductEvent.DELIVERED else None,
+                            key,
+                        )
+                        for kind in kinds
+                    ],
+                )
+        except (SQLiteError, TimeoutError) as exc:
+            logger.info("product_event_dropped error=%s", type(exc).__name__)
 
     async def cleanup(self, settings: Settings, active_chats: tuple[int, ...] = ()) -> None:
         now = self._now()
@@ -1043,6 +1171,19 @@ class SQLiteMemoryRepository:
                 "DELETE FROM processed_albums WHERE expires_at <= ?", (now.isoformat(),)
             )
             await db.execute("DELETE FROM answer_links WHERE expires_at <= ?", (now.isoformat(),))
+            await db.execute(
+                "DELETE FROM personal_memory WHERE expires_at <= ?", (now.isoformat(),)
+            )
+            await db.execute("DELETE FROM guest_queries WHERE created_at <= ?", (cutoff(172800),))
+            await db.execute(
+                "DELETE FROM product_events WHERE created_at <= ?",
+                (cutoff(settings.product_metrics_retention_seconds),),
+            )
+            await db.execute(
+                """DELETE FROM reminders WHERE status NOT IN ('pending', 'leased')
+                   AND updated_at <= ?""",
+                (int(now.timestamp()) - 7 * 86400,),
+            )
             await db.execute(
                 "DELETE FROM recent_documents WHERE expires_at <= ?", (now.isoformat(),)
             )

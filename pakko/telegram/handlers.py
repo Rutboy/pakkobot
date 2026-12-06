@@ -27,6 +27,7 @@ from aiogram.types import (
 )
 from openai import APIConnectionError, APIError, APIStatusError
 
+from pakko.analytics import ProductEvent
 from pakko.assistant import AssistantService
 from pakko.assistant.service import CLEARED_NOTICE
 from pakko.config import Settings
@@ -37,6 +38,7 @@ from pakko.llm.client import (
     ModelResponseError,
     WebSearchUnavailable,
 )
+from pakko.memory.long_term import LongTermMemory
 from pakko.memory.repository import Conversation, LinkedAnswer, SQLiteMemoryRepository
 from pakko.memory.service import MemoryService
 from pakko.request import (
@@ -50,6 +52,7 @@ from pakko.request import (
     request_id,
 )
 from pakko.research import RESEARCH_INTENT
+from pakko.scheduling import ReminderService
 from pakko.search.decision import contains_private_data, unquoted_request
 from pakko.telegram.actions import FOLLOW_UP, register_actions
 from pakko.telegram.albums import Albums
@@ -60,9 +63,13 @@ from pakko.telegram.attachments import (
 )
 from pakko.telegram.commands import register_commands
 from pakko.telegram.delivery import _deliver, _notify, send_artifact
+from pakko.telegram.guest import register_guest
 from pakko.telegram.localization import profile_language, ui
+from pakko.telegram.personal_memory import register_personal_memory
+from pakko.telegram.reminders import register_reminders
 from pakko.telegram.status import ActiveRequests, RequestStatus, StatusThrottle
 from pakko.telegram.triggers import (
+    has_direct_text,
     is_addressed_to_bot,
     normalize_bot_username,
     strip_bot_addressing,
@@ -228,6 +235,7 @@ def build_router(
         limit=max(128, settings.max_pending_requests * 4),
     )
     router.message.filter(lambda message: _is_allowed(message, settings))
+    register_guest(router, settings, assistant, repository, slots, _is_allowed_user)
 
     async def conversation_for(message: Message, user_id: int | None = None) -> Conversation:
         personal = message.chat.type != "private" and settings.group_context_mode == "personal"
@@ -258,6 +266,12 @@ def build_router(
         ) or await _can_clear(message, user_id)
 
     register_commands(router, settings, repository, conversation_for, can_manage, callback_allowed)
+    register_personal_memory(
+        router, LongTermMemory(settings, repository), conversation_for, callback_allowed
+    )
+    register_reminders(
+        router, ReminderService(settings, repository), conversation_for, callback_allowed
+    )
 
     async def follow_up(message: Message, user_id: int, name: str, link: LinkedAnswer) -> None:
         if name == "export":
@@ -652,6 +666,7 @@ def build_router(
         notice_reserve = min(1.0, budget.remaining() / 10)
         request = None
         progress = None
+        admitted = False
         lang = language_for(message)
         try:
             async with budget.timeout(reserve=notice_reserve):
@@ -739,6 +754,13 @@ def build_router(
                 ):
                     logger.info("duplicate_message")
                     return
+                admitted = True
+                events = (
+                    (ProductEvent.REQUEST, ProductEvent.RESEARCH)
+                    if research
+                    else (ProductEvent.REQUEST,)
+                )
+                await repository.product_event(settings, *events, user_id=user_id)
                 await _process_message(
                     message,
                     user_text,
@@ -759,6 +781,8 @@ def build_router(
             if request is None or request.cancelled_at is None:
                 raise
             logger.info("request_cancelled_ms=%.0f", (monotonic() - request.cancelled_at) * 1000)
+            if admitted:
+                await repository.product_event(settings, ProductEvent.CANCELLED, user_id=user_id)
             if progress is not None:
                 await progress.quiesce()
             if not request.quiet:
@@ -770,6 +794,8 @@ def build_router(
                 )
         except Exception as exc:
             logger.warning("request_failed error=%s", type(exc).__name__)
+            if admitted:
+                await repository.product_event(settings, ProductEvent.ERROR, user_id=user_id)
             if progress is not None:
                 await progress.quiesce()
             await _notify(message, _error_text(exc, lang), budget, reply_parameters)
@@ -929,6 +955,16 @@ async def _process_message(
     prompt_conversation = conversation
     if action and (action[0] == "shorter" or "no_search" in action[1].actions):
         prompt_conversation = replace(conversation, search="off")
+    verified_private_text = (
+        settings.enable_long_term_memory
+        and message.chat.type == "private"
+        and message.from_user is not None
+        and not message.from_user.is_bot
+        and message.from_user.id == message.chat.id == budget.user_id
+        and not (action or attachments or message.voice)
+        and len(batch) == 1
+        and has_direct_text(message)
+    )
     prepared = await assistant.prepare_answer(
         conversation.context_id,
         user_text,
@@ -936,6 +972,7 @@ async def _process_message(
         attachments=attachments,
         budget=budget,
         conversation=prompt_conversation,
+        personal_message_id=message.message_id if verified_private_text else None,
     )
     if action and action[0] == "shorter" and action[1].sources and prepared.user_text:
         label = ui(language, "Источники исходного ответа", "Sources from the original answer")

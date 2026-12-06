@@ -1,6 +1,6 @@
-# Pakko · отчёт по этапу 4
+# Проверка инструментов и исследовательских режимов
 
-## Реализация
+## Проверяемые возможности
 
 Изначально основной путь Responses поддерживал веб-поиск, а транскрипция шла через отдельную операцию. Калькулятор использовался только для безопасного показа простого результата в черновике. Анализ вложений зависел от прямой передачи модели, а исследование выполнялось в пределах обычного ответа.
 
@@ -47,17 +47,17 @@ uv run --no-sync ruff check
 uv run --no-sync ruff format --check
 uv run --no-sync mypy pakko
 docker compose build pakko
-uv run --no-sync python -m evals.run --output data/evals/stage4-original
-uv run --no-sync python -m evals.run --dataset stage4 --profile stage4-ordinary --profile stage4-research --output data/evals/stage4-offline
+uv run --no-sync python -m evals.run --output data/evals/original-offline
+uv run --no-sync python -m evals.run --dataset tools --profile tools-ordinary --profile tools-research --output data/evals/tools-offline
 ```
 
-Для live-прогона укажите новый каталог `--output`, `--live` и положительный `--max-cost-usd`. Для сравнения исследовательских режимов выберите категорию `deep_research` и при необходимости добавьте `--judge`. Для графика укажите `--profile stage4-code --case stage4-data-01`. Стандартные тесты и офлайн-evals не обращаются к платным API.
+Для live-прогона укажите новый каталог `--output`, `--live` и положительный `--max-cost-usd`. Для сравнения исследовательских режимов выберите категорию `deep_research` и при необходимости добавьте `--judge`. Для графика укажите `--profile tools-code --case tools-data-01`. Стандартные тесты и офлайн-evals не обращаются к платным API.
 
 Итоговый pytest прошёл 298 тестов. Ruff lint, Ruff format, mypy и проверка lock-файла прошли. Сборка Docker прошла. В офлайн-контейнере проверено чтение валидного PDF из итогового образа с исходным кодом приложения. Интеграционные тесты запускают `/research`, наблюдают фактический прогресс, останавливают оба направления через `/stop` и проверяют удаление статуса. Для файлов проверяется тело запроса `sendDocument` и сохранение основного ответа при отказе загрузки. Тесты подменяют транспорт Telegram. Ручная доставка нового файла через живой Telegram, нагрузочное тестирование и live-сравнение внешних поисковиков не проводились.
 
-## Миграция и рабочий профиль
+## Условия измерений
 
-SQLite переходит со схемы 3 на 4. Добавляются часовой пояс в маршруты, признак исследовательского запроса в события допуска и таблица временных документов. Сохраняются финансовый ledger, история, темы и оценки. Новые зависимости — `pypdf 7.2.0` для проверки и извлечения текста из PDF и `tzdata 2026.6` для IANA на Windows. Форматы Office читаются стандартными средствами Python. SDK остаётся на OpenAI 3.65.0 и aiogram 3.34.0. [pypdf](https://pypi.org/project/pypdf/) · [aiogram](https://docs.aiogram.dev/en/v3.34.0/api/upload_file.html)
+При измерениях использовалась SQLite-схема 4. Она включает часовой пояс в маршрутах, признак исследовательского запроса в событиях допуска и таблицу временных документов. PDF обрабатывался с `pypdf 7.2.0`, часовые пояса IANA на Windows использовали `tzdata 2026.6`. Форматы Office читались стандартными средствами Python. Версии SDK — OpenAI 3.65.0 и aiogram 3.34.0. [pypdf](https://pypi.org/project/pypdf/) · [aiogram](https://docs.aiogram.dev/en/v3.34.0/api/upload_file.html)
 
 Для обновления остановите действующий экземпляр, сделайте консистентную копию SQLite и перенесите новые параметры из `.env.example`. Соберите образ и запустите Compose, затем проверьте состояние и схему. Оставьте существующий профиль GPT-6 Luna, включённые точные операции и разбор документов. По умолчанию Deep Research, автоисследование, Code Interpreter и хранение исходных документов выключены. Для отдельного испытания задайте лимиты кошелька и включайте нужную функцию на тестовой установке. [Пошаговое обновление и откат](stabilization.md#миграция-действующего-экземпляра)
 
@@ -68,11 +68,11 @@ SQLite переходит со схемы 3 на 4. Добавляются ча�
 - PDF без текстового слоя зависит от визуального ввода модели. Извлечение не воспроизводит произвольную сложную вёрстку и не пересчитывает формулы XLSX. Сохранение исходных файлов требует согласованной политики хранения.
 - Подтверждение выполнения Code Interpreter и валидация файлов не дают независимого доказательства каждой статистической интерпретации. Сводка CSV считается локально, а произвольные программные выводы по-прежнему зависят от выполненного анализа. Полный экспериментальный адаптер MCP, fallback-провайдер и отдельный URL reader отсутствуют.
 
-## Изменённые файлы
+## Файлы для воспроизведения
 
 - Конфигурация и зависимости · `.env.example`, `.gitignore`, `pyproject.toml`, `uv.lock`, `pakko/config.py`, `pakko/request.py`.
 - Инструменты и исследование · `pakko/tools/__init__.py`, `pakko/tools/calculator.py`, `pakko/tools/exact.py`, `pakko/tools/registry.py`, `pakko/research.py`, `pakko/assistant/service.py`.
 - Документы и Responses · `pakko/documents.py`, `pakko/files.py`, `pakko/pdf_text.py`, `pakko/llm/client.py`, `pakko/llm/container_files.py`, `pakko/llm/context.py`, `pakko/llm/evidence.py`, `pakko/llm/prompts.py`.
 - Память и Telegram · `pakko/memory/repository.py`, `pakko/memory/service.py`, `pakko/telegram/actions.py`, `pakko/telegram/attachments.py`, `pakko/telegram/commands.py`, `pakko/telegram/delivery.py`, `pakko/telegram/handlers.py`, `pakko/telegram/localization.py`, `pakko/telegram/status.py`.
-- Проверки · `evals/run.py`, `evals/stage4.txt`, `tests/test_stage4_code.py`, `tests/test_stage4_documents.py`, `tests/test_stage4_research.py`, `tests/test_stage4_tools.py`, `tests/test_storage.py`, `tests/test_telegram_integration.py`.
-- Документация · `README.md`, `docs/answer-quality.md`, `docs/deep-research.md`, `docs/stabilization.md`, `docs/stage4-report.md`, `docs/telegram-ux.md`, `docs/tools.md`.
+- Проверки · `evals/run.py`, `evals/tools.txt`, `tests/test_code_interpreter.py`, `tests/test_document_tools.py`, `tests/test_deep_research.py`, `tests/test_exact_tools.py`, `tests/test_storage.py`, `tests/test_telegram_integration.py`.
+- Документация · `README.md`, `docs/answer-quality.md`, `docs/deep-research.md`, `docs/stabilization.md`, `docs/tools-benchmark.md`, `docs/telegram-ux.md`, `docs/tools.md`.

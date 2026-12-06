@@ -177,7 +177,7 @@ async def test_incomplete_hosted_analysis_is_not_rewritten_as_a_script() -> None
     llm.create_response.assert_not_awaited()
 
 
-async def test_stage21_protects_attachment_on_tool_and_output_boundaries() -> None:
+async def test_protects_attachment_on_tool_and_output_boundaries() -> None:
     cfg = make_settings().model_copy(
         update={
             "search_strategy": "adaptive_v3",

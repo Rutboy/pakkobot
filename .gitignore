@@ -172,7 +172,11 @@ venv.bak/
 !/docs/telegram-ux.md
 !/docs/tools.md
 !/docs/deep-research.md
-!/docs/stage4-report.md
+!/docs/tools-benchmark.md
+!/docs/memory.md
+!/docs/guest-mode.md
+!/docs/scheduling.md
+!/docs/validation.md
 
 # mypy
 .mypy_cache/

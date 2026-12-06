@@ -2,11 +2,13 @@ import asyncio
 import logging
 from collections.abc import AsyncIterator
 from sqlite3 import Error as SQLiteError
+from time import monotonic
 
 from aiogram.enums import ParseMode
 from aiogram.exceptions import TelegramAPIError, TelegramBadRequest, TelegramRetryAfter
 from aiogram.types import BufferedInputFile, InputRichMessage, Message, ReplyParameters
 
+from pakko.analytics import ProductEvent
 from pakko.assistant.service import AssistantService, PreparedAnswer
 from pakko.config import Settings
 from pakko.files import Artifact
@@ -238,6 +240,8 @@ async def _deliver(
                     if not await assistant.is_current(chat_id, answer):
                         break
                     await send_artifact(message, artifact, reply)
+                if repository:
+                    await repository.product_event(settings, ProductEvent.EXPORT)
             except (TimeoutError, TelegramAPIError) as exc:
                 logger.info("artifact_delivery_failed error=%s", type(exc).__name__)
                 await _notify(
@@ -261,6 +265,20 @@ async def _deliver(
             ),
             budget,
             reply,
+        )
+    if repository and completed:
+        events = [ProductEvent.DELIVERED]
+        if answer.used_personal_memory:
+            events.append(ProductEvent.MEMORY_USED)
+        if answer.used_tools:
+            events.append(ProductEvent.TOOL)
+        if answer.assessment and answer.assessment.search_executed:
+            events.append(ProductEvent.SEARCH)
+        await repository.product_event(
+            settings,
+            *events,
+            user_id=budget.user_id,
+            elapsed_ms=max(0, round((monotonic() - budget.started_at) * 1000)),
         )
 
 

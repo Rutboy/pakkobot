@@ -19,6 +19,7 @@ from aiogram.types import (
     Message,
 )
 
+from pakko.analytics import ProductEvent
 from pakko.assistant.service import PreparedAnswer
 from pakko.config import Settings
 from pakko.llm.evidence import source_url
@@ -318,6 +319,7 @@ def register_actions(
                     )
             if rated:
                 logger.info("answer_feedback rating=%s", name)
+                await repository.product_event(settings, ProductEvent.RATING)
             await query.answer(
                 ui(lang, "Оценка сохранена.", "Feedback saved.") if rated else unavailable
             )
