@@ -301,6 +301,27 @@ async def test_unusable_summary_keeps_previous_context(
     assert len(context.messages) == 4
 
 
+async def test_context_volume_triggers_summary_before_message_threshold(settings: Settings) -> None:
+    settings = settings.model_copy(update={"summary_token_threshold": 256})
+    repository = SQLiteMemoryRepository(settings.database_path)
+    await repository.init()
+    await repository.append_exchange(7, "Раннее решение " * 20, "Оно принято.")
+    await repository.append_exchange(7, "Последний вопрос", "Последний ответ")
+    summarize = AsyncMock(return_value=LLMResult("Решение принято.", LLMUsage(), "model", []))
+    service = SummarizationService(settings, repository, SimpleNamespace(summarize=summarize))
+
+    await service.summarize_if_needed(7)
+
+    assert "Раннее решение" in summarize.await_args.args[0][-1]["content"]
+    assert "Последний вопрос" not in summarize.await_args.args[0][-1]["content"]
+    context = await repository.get_context(7, 10)
+    assert context.summary == "Решение принято."
+    assert [message.content for message in context.messages] == [
+        "Последний вопрос",
+        "Последний ответ",
+    ]
+
+
 def test_standard_log_filter_drops_provider_bodies_and_adds_correlation() -> None:
     stream_filter = ApplicationLogFilter()
     provider = logging.LogRecord(

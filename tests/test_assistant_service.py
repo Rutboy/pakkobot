@@ -56,6 +56,7 @@ class FakeLLM:
         *,
         use_web_search: bool,
         budget: RequestBudget,
+        **options: object,
     ) -> LLMResult:
         self.calls.append((messages, use_web_search))
         if self.delay_seconds:
@@ -85,6 +86,12 @@ def make_settings(
         openai_api_key="placeholder",
         enable_web_search=enable_web_search,
         max_answer_seconds=max_answer_seconds,
+        search_strategy="always",
+        reasoning_strategy="fixed",
+        prompt_version="v1",
+        citation_strategy="legacy",
+        answer_verification="off",
+        context_strategy="legacy",
     )
 
 

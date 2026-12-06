@@ -45,6 +45,17 @@ class Settings(BaseSettings):
     log_level: str = Field(default="INFO", alias="LOG_LEVEL")
 
     enable_web_search: bool = Field(default=True, alias="ENABLE_WEB_SEARCH")
+    search_strategy: Literal["adaptive", "always"] = "adaptive"
+    reasoning_strategy: Literal["adaptive", "fixed"] = "adaptive"
+    max_reasoning_effort: ReasoningEffort = "high"
+    prompt_version: Literal["v1", "v2"] = "v2"
+    citation_strategy: Literal["legacy", "structured"] = "structured"
+    answer_verification: Literal["off", "selective", "always"] = "selective"
+    max_answer_revisions: int = Field(default=1, ge=0, le=2)
+    verification_min_seconds: float = Field(default=8, gt=0)
+    context_strategy: Literal["legacy", "budgeted"] = "budgeted"
+    context_token_budget: int | None = Field(default=None, ge=6_000, le=272_000)
+    summary_token_threshold: int | None = Field(default=12_000, ge=256)
     web_search_context_size: SearchContextSize = Field(
         default="medium",
         alias="WEB_SEARCH_CONTEXT_SIZE",
@@ -116,6 +127,11 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def validate_limits(self) -> "Settings":
+        if (
+            self.context_token_budget is not None
+            and self.context_token_budget > self.max_input_tokens
+        ):
+            raise ValueError("CONTEXT_TOKEN_BUDGET must not exceed MAX_INPUT_TOKENS")
         if not self.openai_model.strip():
             raise ValueError("OPENAI_MODEL must not be empty")
         if self.max_recent_messages >= self.summarize_after_messages:

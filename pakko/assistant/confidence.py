@@ -8,7 +8,8 @@ WebNeeded = Literal["yes", "no"]
 
 CONFIDENCE_MARKER_RE = re.compile(r"\[\[pakko_confidence\s+([^\]]+)]]", re.IGNORECASE)
 MARKER_FIELD_RE = re.compile(
-    r"(level|source|web_needed)=(high|medium|low|reliable|mixed|weak|none|yes|no)\b"
+    r"\b(?:level=(high|medium|low)|source=(reliable|mixed|weak|none)|web_needed=(yes|no))\b",
+    re.I,
 )
 
 
@@ -38,7 +39,7 @@ DEFAULT_ASSESSMENT = {
 
 def assess_confidence(text: str) -> ConfidenceAssessment:
     marker = CONFIDENCE_MARKER_RE.search(text)
-    clean_text = CONFIDENCE_MARKER_RE.sub("", text).strip()
+    clean_text = strip_confidence_marker(text)
     if not marker:
         return ConfidenceAssessment(
             level="low",
@@ -48,9 +49,11 @@ def assess_confidence(text: str) -> ConfidenceAssessment:
             clean_text=clean_text,
         )
 
-    fields = DEFAULT_ASSESSMENT | {
-        key.lower(): value.lower() for key, value in MARKER_FIELD_RE.findall(marker.group(1))
-    }
+    fields = DEFAULT_ASSESSMENT.copy()
+    for level, source, web_needed in MARKER_FIELD_RE.findall(marker.group(1)):
+        for field, value in (("level", level), ("source", source), ("web_needed", web_needed)):
+            if value:
+                fields[field] = value.lower()
     return ConfidenceAssessment(
         level=fields["level"],  # type: ignore[arg-type]
         source=fields["source"],  # type: ignore[arg-type]
@@ -58,3 +61,7 @@ def assess_confidence(text: str) -> ConfidenceAssessment:
         marker_found=True,
         clean_text=clean_text,
     )
+
+
+def strip_confidence_marker(text: str) -> str:
+    return CONFIDENCE_MARKER_RE.sub("", text).strip()
