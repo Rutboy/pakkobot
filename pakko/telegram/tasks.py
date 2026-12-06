@@ -5,7 +5,7 @@ from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, time, timedelta
 from sqlite3 import Error as SQLiteError
 from time import monotonic
-from typing import Self
+from typing import Literal, Self
 from uuid import uuid4
 from zoneinfo import ZoneInfoNotFoundError
 
@@ -22,7 +22,7 @@ from aiogram.types import (
 from openai import APIError
 
 from pakko.assistant.service import AssistantService
-from pakko.control import CANCEL_TEXT, CONFIRM_TEXT, PENDING_OPERATION_SECONDS, SELECTIONS
+from pakko.control import PENDING_OPERATION_SECONDS, SELECTIONS, pending_decision
 from pakko.llm.client import ModelResponseError
 from pakko.memory.repository import Conversation, SQLiteMemoryRepository
 from pakko.request import RequestBudget, RequestLimitError, SpendLimitError
@@ -476,12 +476,18 @@ class TaskControls:
         if state and self.current(route) is not state:
             state = None
         decision = text.strip().casefold().rstrip(".! ")
-        if state and decision in CANCEL_TEXT:
+        pending_reply = None
+        if state:
+            action: Literal["update", "create"] = "update" if state.job else "create"
+            pending_reply = pending_decision(
+                text, action="delete" if state.mode == "delete" else action
+            )
+        if state and pending_reply == "cancel":
             self.pending.pop(route.context_id, None)
             await message.answer(task_ui(lang, "draft_discarded"), parse_mode=None)
             return True
         if state and state.mode in {"confirm", "delete"} and owner is not None:
-            if decision in CONFIRM_TEXT:
+            if pending_reply == "confirm":
                 try:
                     if (
                         message.reply_to_message

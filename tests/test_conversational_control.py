@@ -17,6 +17,7 @@ from pakko.memory.repository import AnswerLink, SQLiteMemoryRepository
 from pakko.memory.service import MemoryService
 from pakko.request import RequestSlots
 from pakko.scheduling import ReminderService
+from pakko.search.decision import SearchPolicy
 from pakko.summarization.service import SummarizationService
 from pakko.telegram.handlers import build_router
 from pakko.tools.scheduling import TaskIntent
@@ -190,6 +191,117 @@ async def test_relative_reminder_needs_no_timezone(chat):
     assert await repository.user_preferences(5) == (None, None)
     assert any("Напоминание сохранено" in text for text in replies)
     llm.structured_response.assert_not_awaited()
+
+
+@pytest.mark.parametrize("cancel", ["Вообще не надо, отмени.", "Передумала. Отмена."])
+async def test_plain_language_cancellation_discards_calendar_draft(chat, cancel):
+    say, _, _, scheduler, _ = chat
+    await say("Напомни завтра в 18:25 про гранки")
+    await say(cancel)
+    await say("UTC+5")
+    assert not await scheduler.list_reminders(5)
+
+
+async def test_plain_language_confirmation_saves_only_the_current_preview(chat):
+    say, _, llm, scheduler, _ = chat
+    llm.structured_response.side_effect = lambda _, schema, **kwargs: schema.model_validate(
+        task(timezone="Москва")
+    )
+    await say("Присылай новости ИИ каждый день в 9 по Москве")
+    await say("Да, но сначала уточни источники")
+    assert not await scheduler.list_reminders(5)
+    await say("Подтверждаю, запускай.")
+    (saved,) = await scheduler.list_reminders(5)
+    assert saved.spec.kind == "query"
+
+
+async def test_creation_consent_does_not_confirm_a_pending_update(chat):
+    say, _, llm, scheduler, _ = chat
+    await say("Напомни через 25 минут проверить календарь")
+    (before,) = await scheduler.list_reminders(5)
+    llm.structured_response.side_effect = lambda _, schema, **kwargs: schema.model_validate(
+        task(
+            operation="update_reminder",
+            kind="reminder",
+            target="календарь",
+            rule="keep",
+            date="tomorrow",
+            time="10:00",
+            timezone="UTC",
+            web_required=False,
+        )
+    )
+    await say("Перенеси напоминание про календарь на завтра в 10 утра")
+    await say("Да, создай.")
+    (unchanged,) = await scheduler.list_reminders(5)
+    assert unchanged.due == before.due
+    await say("Да.")
+    (updated,) = await scheduler.list_reminders(5)
+    assert updated.id == before.id and updated.due != before.due
+
+
+@pytest.mark.parametrize(
+    "phrase", ["Мне удобнее получать краткие ответы.", "I prefer concise replies."]
+)
+async def test_indirectly_phrased_preference_is_applied(chat, phrase):
+    say, repository, llm, _, _ = chat
+    plan(llm, {"operation": "set_detail", "scope": "user", "value": "brief"})
+    await say(phrase)
+    assert (await repository.conversation(5, None, None)).user_detail == "brief"
+
+
+@pytest.mark.parametrize(
+    ("phrase", "operation", "scope", "value", "field", "expected"),
+    [
+        (
+            "Switch the bot interface to English.",
+            "set_language",
+            "user",
+            "en",
+            "user_language",
+            "en",
+        ),
+        (
+            "Храни историю этого чата три часа.",
+            "set_ttl_seconds",
+            "conversation",
+            "10800",
+            "ttl_seconds",
+            10800,
+        ),
+    ],
+)
+async def test_interface_and_retention_requests_use_the_control_route(
+    chat, phrase, operation, scope, value, field, expected
+):
+    say, repository, llm, _, _ = chat
+    plan(llm, {"operation": operation, "scope": scope, "value": value})
+    await say(phrase)
+    assert getattr(await repository.conversation(5, None, None), field) == expected
+
+
+async def test_thread_only_wording_never_applies_a_personal_preference(chat):
+    say, repository, llm, _, _ = chat
+    plan(llm, {"operation": "set_detail", "scope": "user", "value": "brief"})
+    await say("I prefer brief answers in this thread.")
+    llm.structured_response.assert_awaited_once()
+    assert (await repository.conversation(5, None, None)).user_detail is None
+
+
+@pytest.mark.parametrize(
+    "phrase",
+    [
+        "Давай без интернета для этого ответа: зачем нужен DNS?",
+        "Please stay offline for this answer: what is a DNS record?",
+    ],
+)
+async def test_one_turn_search_instruction_does_not_change_default(chat, phrase):
+    say, repository, llm, _, _ = chat
+    plan(llm, {"operation": "set_search", "scope": "conversation", "value": "off"})
+    await say(phrase)
+    llm.structured_response.assert_awaited_once()
+    assert (await repository.conversation(5, None, None)).search == "auto"
+    assert llm.create_response.await_args.kwargs["search_policy"] == SearchPolicy.DISABLED
 
 
 async def test_task_uses_local_zone_without_saving_it_and_confirms_by_text(chat):

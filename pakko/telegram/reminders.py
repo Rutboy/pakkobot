@@ -350,6 +350,7 @@ async def deliver_chunks(
                     job.user_id,
                     chunk.html,
                     parse_mode="HTML",
+                    message_thread_id=job.thread_id or None,
                     link_preview_options=previews,
                 )
             except TelegramBadRequest as exc:
@@ -359,6 +360,7 @@ async def deliver_chunks(
                     job.user_id,
                     chunk.plain,
                     parse_mode=None,
+                    message_thread_id=job.thread_id or None,
                     link_preview_options=previews,
                 )
         else:
@@ -366,6 +368,7 @@ async def deliver_chunks(
                 job.user_id,
                 chunk.plain,
                 parse_mode=None,
+                message_thread_id=job.thread_id or None,
                 link_preview_options=previews,
             )
         if not await service.record_chunk_delivery(lease, clock()):

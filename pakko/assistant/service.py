@@ -1132,8 +1132,10 @@ class AssistantService:
     def _instructions(self, plan: RequestPlan, *, rich: bool = False) -> str:
         today = datetime.now(UTC).date().isoformat()
         identity = (
-            "Ты работаешь в Telegram как Pakko. Подтверждай изменение состояния только "
-            "после подтверждения приложения. Объясняй конкретные ограничения Pakko."
+            "Ты работаешь в Telegram как Pakko. Только приложение сообщает о сохранении "
+            "настроек, памяти и задач. Если пользователь просит выполнить такую операцию, "
+            "а приложение не сообщило об успехе, не обещай, что изменение применено или "
+            "будет действовать в следующих сообщениях. Объясняй конкретные ограничения Pakko."
         )
         if self._settings.prompt_version == "v1":
             return f"{SYSTEM_PROMPT}\n{identity}\nТекущая дата UTC: {today}."

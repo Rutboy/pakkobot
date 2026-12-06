@@ -9,11 +9,10 @@ from zoneinfo import ZoneInfoNotFoundError
 from aiogram.types import Message
 
 from pakko.control import (
-    CANCEL_TEXT,
-    CONFIRM_TEXT,
     PENDING_OPERATION_SECONDS,
     ActionResult,
     PreferenceService,
+    pending_decision,
 )
 from pakko.memory.repository import Conversation
 from pakko.search.decision import TRANSFORM, unquoted_request
@@ -88,13 +87,17 @@ _MEMORY_WRITE = {
 _SETTING_WRITE = {
     "set_timezone": (
         r"установ|постав|выстав|выбери|измени|поменяй|смени|используй|мой .*пояс|"
+        r"давай.{0,20}по (?:местно\w*|московск\w*) врем|"
         r"set|use|make|change|switch"
     ),
-    "set_language": r"установ|выбери|измени|поменяй|переключ|set|use|change|switch|select",
-    "set_detail": r"отвечай|давай|хочу|предпочитаю|keep|give|answer|make|prefer",
-    "set_address": r"обраща|общай|address|call me",
+    "set_language": (
+        r"установ|выбери|измени|поменяй|переключ|пусть будет|set|use|change|switch|select"
+    ),
+    "set_detail": r"отвечай|давай|хочу|предпочитаю|удобнее получать|keep|give|answer|make|prefer",
+    "set_address": r"обраща|общай|без выканья|address|call me",
     "set_search": (
         r"отключ|выключ|включ|верни|используй|запрет|запрещ|разреш|"
+        r"(?:теперь|давай).{0,25}без (?:интернет|поиск)|stay offline|"
         r"use|turn|enable|disable|allow|block"
     ),
     "set_ttl_seconds": r"храни|сохраняй|запоминай|установ|keep|use|set|retain",
@@ -104,11 +107,19 @@ _SETTING_WRITE = {
     "set_rich": r"убери|покажи|включ|выключ|отключ|show|hide|turn|enable|disable|format",
 }
 _DISABLE = re.compile(
-    r"отключ|выключ|запрет|не используй|убери|disable|turn off|don't use|hide", re.I
+    r"отключ|выключ|запрет|не используй|убери|без (?:интернет|поиск)|"
+    r"disable|turn off|don't use|hide|stay offline",
+    re.I,
 )
 _ENABLE = re.compile(r"(?:^|\W)включ|разреш|покажи|turn on|enable|show", re.I)
 _LOCAL_SCOPE = re.compile(
-    r"в (?:этом|текущем) (?:чате|диалоге)|in this (?:chat|conversation)", re.I
+    r"в (?:этом|текущем) (?:чате|диалоге)|(?:in|for) this (?:chat|conversation|thread)", re.I
+)
+_SINGLE_RESPONSE = re.compile(
+    r"\b(?:на этот раз|один раз|(?:для|в) (?:этого|этом|текущего|текущем) "
+    r"(?:ответ[ае]|сообщени[ия]|запрос[ае])|for (?:this|the current) (?:answer|reply|request|"
+    r"response|question)|just this once|this time only)\b",
+    re.I,
 )
 _TASK_SCOPE = re.compile(
     r"для (?:этого|этой|конкретного) (?:напоминания|задачи|дайджеста)|"
@@ -268,7 +279,8 @@ class PreferenceControls:
         if self.pending.get(route.context_id) is not state:
             return None
         key = text.casefold().strip().rstrip(".!")
-        if key in CANCEL_TEXT:
+        decision = pending_decision(text)
+        if decision == "cancel":
             self.pending.pop(route.context_id, None)
             await message.answer(task_ui(lang, "draft_discarded"), parse_mode=None)
             return replace(state, following=None)
@@ -279,7 +291,7 @@ class PreferenceControls:
             if value is None:
                 return None
             intent = intent.model_copy(update={"value": value})
-        elif state.mode == "confirm" and key in CONFIRM_TEXT:
+        elif state.mode == "confirm" and decision == "confirm":
             if message.reply_to_message and message.reply_to_message.message_id != state.prompt_id:
                 await message.answer(task_ui(lang, "expired_action"), parse_mode=None)
                 return replace(state, following=None)
@@ -432,6 +444,8 @@ def allows_intent(
     ):
         return False
     if isinstance(action, PreferenceIntent):
+        if action.operation in {"set_search", "set_detail"} and _SINGLE_RESPONSE.search(text):
+            return False
         if (
             action.operation == "set_timezone"
             and _TASK_SCOPE.search(text)
@@ -453,9 +467,11 @@ def allows_intent(
     patterns = {
         "set_timezone": r"часов\w* пояс|местно\w* врем|московск\w* врем|time ?zone|local time",
         "set_language": r"язык|интерфейс|русск|английск|language|english|russian",
-        "set_address": r"обраща|общай|на (?:ты|вы)\b|formal|address me",
-        "set_detail": r"отвечай|ответы|кратк|подробн|детализац|answers|detail|brief|concise",
-        "set_search": r"поиск|интернет|search|web|internet",
+        "set_address": r"обраща|общай|без выканья|на (?:ты|вы)\b|formal|address me",
+        "set_detail": (
+            r"отвечай|ответы|кратк|подробн|детализац|answers|replies|detail|brief|concise"
+        ),
+        "set_search": r"поиск|интернет|search|web|internet|offline",
         "set_ttl_seconds": r"контекст|истори|срок|context|retention|history",
         "set_private": r"приват|сохраняй|private|history",
         "set_show_progress": r"статус|ход выполнени|progress|status",

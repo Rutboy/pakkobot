@@ -1,3 +1,4 @@
+import re
 from dataclasses import dataclass
 from typing import Literal
 from zoneinfo import ZoneInfoNotFoundError
@@ -19,7 +20,7 @@ DEFAULTS: dict[str, str | int | None] = {
 }
 USER_PREFERENCES = ("timezone", "language", "detail", "address")
 PENDING_OPERATION_SECONDS = 1800
-CONFIRM_TEXT = {"да", "подтверждаю", "давай", "создавай", "yes", "confirm", "go ahead"}
+CONFIRM_TEXT = {"да", "подтверждаю", "давай", "yes", "confirm", "go ahead"}
 CANCEL_TEXT = {"отмена", "отмени", "нет", "нет, не надо", "не надо", "cancel", "no", "don't"}
 SELECTIONS = {
     "первое": 0,
@@ -32,6 +33,33 @@ SELECTIONS = {
     "третья": 2,
     "third": 2,
 }
+
+
+def pending_decision(
+    text: str, *, action: Literal["create", "update", "delete", "memory"] | None = None
+) -> Literal["confirm", "cancel"] | None:
+    normalized = text.casefold().strip().rstrip(".!")
+    if normalized in CONFIRM_TEXT or (action == "create" and normalized == "создавай"):
+        return "confirm"
+    if normalized in CANCEL_TEXT:
+        return "cancel"
+    parts = re.split(r"\s*[,!.]\s*", normalized)
+    cancel = CANCEL_TEXT | {"передумал", "передумала", "вообще не надо", "forget it"}
+    if len(parts) > 1 and all(part in cancel for part in parts):
+        return "cancel"
+    action_words = {
+        "create": {"запускай", "создай", "создавай", "create it"},
+        "update": {"сохрани изменения", "save changes"},
+        "delete": {"отменяй", "удаляй", "cancel it", "delete it"},
+        "memory": {"включи", "enable it"},
+    }.get(action or "", set())
+    if (
+        len(parts) == 2
+        and parts[0] in CONFIRM_TEXT
+        and parts[1] in (CONFIRM_TEXT | action_words | {"confirm it", "do it"})
+    ):
+        return "confirm"
+    return None
 
 
 @dataclass(frozen=True, slots=True)

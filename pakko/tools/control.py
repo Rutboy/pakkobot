@@ -15,7 +15,13 @@ SHOW_CAPABILITIES = re.compile(
 CONTROL_CANDIDATE = re.compile(
     r"часов\w* пояс|местно\w* врем|московск\w* врем|\btime ?zone\b|\blocal time\b|"
     r"язык интерфейс|\binterface language\b|переключи.{0,30}интерфейс|"
+    r"(?:интерфейс|меню).{0,35}(?:англий|русск)|\b(?:interface|menus?)\b.{0,35}"
+    r"\b(?:english|russian)\b|"
     r"настройк\w*|предпочитаю|\bsettings\b|\bpreferences?\b|"
+    r"(?:удобнее получать|предпочитаю|\bi prefer\b).{0,45}(?:ответ\w*|replies|answers)|"
+    r"(?:теперь|давай).{0,25}без (?:интернет|поиск)|"
+    r"(?:храни|сохраняй|запоминай).{0,35}истори|"
+    r"\bstay offline\b|(?:^|\W)без выканья\b|"
     r"отвечай|обращайся|детализац|\b(?:always|from now on|in this (?:chat|conversation))\b|"
     r"(?:включи|выключи|отключи|верни|используй|запрети).{0,35}(?:поиск|интернет|статус|памят)|"
     r"\b(?:enable|disable|turn (?:on|off)).{0,35}\b(?:search|memory|status|formatting)\b|"

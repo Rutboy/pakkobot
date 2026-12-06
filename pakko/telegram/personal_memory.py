@@ -17,7 +17,7 @@ from aiogram.types import (
 )
 
 from pakko.analytics import ProductEvent
-from pakko.control import CANCEL_TEXT, CONFIRM_TEXT, PENDING_OPERATION_SECONDS, SELECTIONS
+from pakko.control import PENDING_OPERATION_SECONDS, SELECTIONS, pending_decision
 from pakko.memory.long_term import LongTermMemory, MemoryMode, MemoryRecord, parse_claim, topics
 from pakko.memory.repository import Conversation
 from pakko.telegram.actions import inline_button
@@ -211,7 +211,10 @@ class MemoryControls:
         if self.pending.get(route.context_id) is not state:
             return False
         key = text.casefold().strip().rstrip(".!")
-        if key in CANCEL_TEXT:
+        decision = pending_decision(
+            text, action="memory" if state.intent.operation == "memory_mode" else None
+        )
+        if decision == "cancel":
             self.pending.pop(route.context_id, None)
             await message.answer(task_ui(lang, "draft_discarded"), parse_mode=None)
             return True
@@ -231,7 +234,7 @@ class MemoryControls:
             self.pending.pop(route.context_id, None)
             await self.apply(message, route, lang, state.intent.model_copy(update={"value": mode}))
             return True
-        if key not in CONFIRM_TEXT:
+        if decision != "confirm":
             return False
         if message.reply_to_message and message.reply_to_message.message_id != state.prompt_id:
             await message.answer(task_ui(lang, "expired_action"), parse_mode=None)

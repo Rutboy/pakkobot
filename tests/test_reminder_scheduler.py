@@ -23,6 +23,27 @@ async def scheduler(tmp_path):
     return settings, repository
 
 
+async def test_reminder_delivery_uses_the_source_private_topic(scheduler):
+    from pakko.scheduling import ReminderService, ReminderSpec
+    from pakko.telegram.reminders import deliver_reminder
+
+    settings, repository = scheduler
+    service = ReminderService(settings, repository)
+    route = await repository.conversation(12, 27, None)
+    now = datetime(2026, 12, 8, 8, tzinfo=UTC)
+    job = await service.create_reminder(
+        12,
+        ReminderSpec("Topic reminder", datetime(2026, 12, 8, 9), "UTC"),
+        now,
+        context_id=route.context_id,
+    )
+    (lease,) = await service.claim(job.due)
+    bot = AsyncMock()
+    await deliver_reminder(bot, service, lease, clock=lambda: job.due)
+    assert bot.send_message.await_args.kwargs["message_thread_id"] == 27
+    assert (await service.list_reminders(12))[0].last_outcome == "sent"
+
+
 async def test_due_job_has_one_lease_after_restart(scheduler):
     from pakko.scheduling import ReminderService, ReminderSpec
 
