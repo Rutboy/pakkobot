@@ -1,14 +1,31 @@
 import asyncio
-from collections.abc import AsyncIterator, Iterator
+import logging
+from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
+from enum import StrEnum
 from time import monotonic
 
 from pakko.config import Settings
 
 request_id: ContextVar[str] = ContextVar("request_id", default="-")
 operation_deadline: ContextVar[float | None] = ContextVar("operation_deadline", default=None)
+logger = logging.getLogger(__name__)
+
+
+class Stage(StrEnum):
+    ACCEPTED = "accepted"
+    QUEUED = "queued"
+    IMAGE = "image"
+    DOCUMENT = "document"
+    TRANSCRIPTION = "transcription"
+    SEARCH = "search"
+    GENERATION = "generation"
+    FIRST_DELTA = "first_delta"
+    VERIFICATION = "verification"
+    REVISION = "revision"
+    READY = "ready"
 
 
 class RequestLimitError(Exception):
@@ -40,6 +57,24 @@ class RequestBudget:
     reserved_unknown_cost_usd: float = 0.0
     provider_attempts: int = 0
     token_count_attempts: int = 0
+    progress: Callable[[Stage], None] | None = None
+    stream_responses: bool = True
+    preview: Callable[[str | None], None] | None = None
+    preview_validator: Callable[[str], str | None] | None = None
+
+    def report(self, stage: Stage) -> None:
+        if self.progress is not None:
+            try:
+                self.progress(stage)
+            except Exception:
+                logger.debug("request_progress_failed", exc_info=False)
+
+    def report_preview(self, text: str | None) -> None:
+        if self.preview is not None:
+            try:
+                self.preview(text)
+            except Exception:
+                logger.debug("request_preview_failed", exc_info=False)
 
     @classmethod
     def start(
@@ -170,6 +205,7 @@ class RequestSlots:
             ):
                 raise BusyError()
             self._queue.append(ticket)
+            budget.report(Stage.QUEUED)
             try:
                 async with budget.timeout(cap=self._settings.max_queue_wait_seconds):
                     while not self._can_enter(ticket):

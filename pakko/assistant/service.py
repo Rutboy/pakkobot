@@ -14,7 +14,7 @@ from pakko.assistant.confidence import (
     assess_confidence,
     strip_confidence_marker,
 )
-from pakko.assistant.guard import protected_literals, redact_protected
+from pakko.assistant.guard import protected_literals, redact_protected, safe_preview
 from pakko.assistant.verification import verify_answer
 from pakko.config import Settings
 from pakko.llm.client import (
@@ -38,8 +38,9 @@ from pakko.llm.prompts import (
     SELF_CHECK_PROMPT,
     SYSTEM_PROMPT,
     TELEGRAM_PROMPT,
+    TELEGRAM_RICH_PROMPT_V2,
 )
-from pakko.memory.repository import MessageRecord
+from pakko.memory.repository import AnswerLink, Conversation, DeliveryReceipt, MessageRecord
 from pakko.memory.service import MemoryService
 from pakko.request import RequestBudget, RequestLimitError
 from pakko.search.decision import (
@@ -96,6 +97,9 @@ class PreparedAnswer:
     search_policy: SearchPolicy | None = None
     citation_urls: tuple[str, ...] = ()
     assessment: AnswerAssessment | None = None
+    evidence: EvidenceBundle = EvidenceBundle()
+    model: str = ""
+    task: TaskType | None = None
 
 
 class AssistantService:
@@ -110,6 +114,14 @@ class AssistantService:
         self._memory = memory
         self._llm = llm
         self._summarization = summarization
+
+    async def transcribe_voice(
+        self,
+        audio: bytes,
+        duration_seconds: float,
+        budget: RequestBudget,
+    ) -> str:
+        return await self._llm.transcribe_voice(audio, duration_seconds, budget)
 
     async def answer(
         self,
@@ -143,11 +155,16 @@ class AssistantService:
         attachments: list[LLMInputAttachment] | None = None,
         budget: RequestBudget,
         on_search_required: Callable[[], Awaitable[None]] | None = None,
+        conversation: Conversation | None = None,
     ) -> PreparedAnswer:
         if len(user_text) > self._settings.max_user_message_chars:
             raise RequestLimitError("User message exceeds configured length")
         total_started = perf_counter()
-        loaded_context = await self._memory.load_context_with_status(chat_id)
+        loaded_context = (
+            await self._memory.load_context_with_status(chat_id, conversation.ttl_seconds)
+            if conversation is not None and conversation.ttl_seconds is not None
+            else await self._memory.load_context_with_status(chat_id)
+        )
         context = loaded_context.context
         input_attachments = attachments or []
         if (
@@ -166,6 +183,11 @@ class AssistantService:
         ]
         recent_user_text = recent_user_turns[-1] if recent_user_turns else None
         routing_started = perf_counter()
+        routing_settings = (
+            self._settings.model_copy(update={"enable_web_search": False})
+            if conversation is not None and conversation.search == "off"
+            else self._settings
+        )
         optimized_prompts = self._settings.prompt_version == "v3"
         untrusted_history = [context.summary, reply_context, *(m.content for m in context.messages)]
         web_question = unquoted_request(user_text)
@@ -176,7 +198,7 @@ class AssistantService:
         ]
         protected = protected_literals([*untrusted_history, *attachment_text], web_question)
         plan = plan_request(
-            self._settings,
+            routing_settings,
             user_text,
             recent_user_text=recent_user_text,
             earlier_user_texts=recent_user_turns[:-1],
@@ -187,6 +209,7 @@ class AssistantService:
             private_context=contains_private_data(
                 [*untrusted_history, *attachment_text],
             ),
+            always_search=conversation is not None and conversation.search == "always",
         )
         isolated = (
             bool(input_attachments) or any(untrusted_history) or web_question != user_text.strip()
@@ -202,9 +225,29 @@ class AssistantService:
         generation_plan = plan
         if isolated:
             generation_plan = replace(plan, search_policy=SearchPolicy.DISABLED)
+        if (
+            budget.preview is not None
+            and not isolated
+            and not protected
+            and not (conversation and conversation.private)
+            and self._settings.answer_verification != "always"
+            and not (plan.high_stakes or plan.verification_required or plan.search_blocked)
+            and plan.search_policy == SearchPolicy.DISABLED
+            and not contains_private_data([user_text])
+        ):
+            budget.preview_validator = lambda prefix: safe_preview(user_text, prefix)
         routing_seconds = perf_counter() - routing_started
         context_started = perf_counter()
-        instructions = self._instructions(generation_plan)
+        instructions = self._instructions(
+            generation_plan,
+            rich=bool(conversation and conversation.rich and self._settings.telegram_rich_messages),
+        )
+        if conversation is not None and conversation.detail != "auto":
+            instructions += (
+                "\nОтвечай кратко, сохраняя существенные оговорки."
+                if conversation.detail == "brief"
+                else "\nОбъясняй подробнее там, где это помогает ответить на вопрос."
+            )
         current_user_prompt = self._build_current_user_prompt(user_text, reply_context)
         image_details = [
             item.detail_for(user_text, tight_budget=budget.input_left < 8_000)
@@ -331,6 +374,7 @@ class AssistantService:
             result, fallback = await self._generate(
                 messages, generation_plan, budget, current_user_prompt
             )
+            budget.preview_validator = None
             primary_seconds = perf_counter() - primary_start
             primary_cost = budget.estimated_cost_usd - primary_spent
             assessment = assess_result(
@@ -374,6 +418,7 @@ class AssistantService:
                         "sources_found" if assessment.consulted_count else "not_executed"
                     )
         finally:
+            budget.preview_validator = None
             budget.deadline = deadline
 
         logger.info(
@@ -437,6 +482,9 @@ class AssistantService:
                 or tuple(url for label in result.sources for url in urls(label))
             ),
             assessment=assessment,
+            evidence=result.evidence,
+            model=result.model,
+            task=plan.task_type,
         )
         if result.status == "verification_rejected":
             return replace(prepared, text=result.text, citation_urls=())
@@ -480,23 +528,41 @@ class AssistantService:
         ):
             text = f"{text}\n\n{LINK_NOTICE}"
         return replace(
-            prepared, text=text, user_text=self._memory_user_text(user_text, input_attachments)
+            prepared,
+            text=text,
+            user_text=(
+                None
+                if conversation is not None and conversation.private
+                else self._memory_user_text(user_text, input_attachments)
+            ),
         )
 
     async def is_current(self, chat_id: int, answer: PreparedAnswer) -> bool:
         return not answer.generation or await self._memory.is_current(chat_id, answer.generation)
 
     async def record_delivery(
-        self, chat_id: int, answer: PreparedAnswer, delivered_text: str, *, partial: bool = False
-    ) -> None:
+        self,
+        chat_id: int,
+        answer: PreparedAnswer,
+        delivered_text: str,
+        *,
+        partial: bool = False,
+        link: AnswerLink | None = None,
+        receipt: DeliveryReceipt | None = None,
+    ) -> bool:
         if answer.user_text is None or not delivered_text:
-            return
+            return False
         if partial:
             delivered_text += "\n\n[Ответ доставлен частично.]"
-        if await self._memory.append_exchange(
-            chat_id, answer.user_text, delivered_text, answer.generation
-        ):
+        args = (chat_id, answer.user_text, delivered_text, answer.generation)
+        saved = (
+            await self._memory.append_exchange(*args, link=link, receipt=receipt)
+            if link is not None or receipt is not None
+            else await self._memory.append_exchange(*args)
+        )
+        if saved:
             self._summarization.schedule(chat_id)
+        return saved
 
     async def _generate(
         self,
@@ -572,11 +638,11 @@ class AssistantService:
                 logger.warning("web_search_improvement_failed error=%s", type(exc).__name__)
         return result, fallback
 
-    def _instructions(self, plan: RequestPlan) -> str:
+    def _instructions(self, plan: RequestPlan, *, rich: bool = False) -> str:
         today = datetime.now(UTC).date().isoformat()
         if self._settings.prompt_version == "v1":
             return f"{SYSTEM_PROMPT}\nТекущая дата UTC: {today}."
-        prompts = [CORE_PROMPT, SAFETY_PROMPT, TELEGRAM_PROMPT]
+        prompts = [CORE_PROMPT, SAFETY_PROMPT, TELEGRAM_RICH_PROMPT_V2 if rich else TELEGRAM_PROMPT]
         if plan.search_policy != SearchPolicy.DISABLED:
             prompts.append(SEARCH_PROMPT)
         if plan.task_type in {TaskType.RESEARCH, TaskType.COMPARISON}:

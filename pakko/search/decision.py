@@ -238,6 +238,7 @@ def plan_request(
     has_attachments: bool = False,
     budget: RequestBudget | None = None,
     private_context: bool = False,
+    always_search: bool = False,
 ) -> RequestPlan:
     text = text.strip()
     optimized = settings.search_strategy == "adaptive_v3"
@@ -271,8 +272,12 @@ def plan_request(
     if explicit_web:
         search, reason = SearchPolicy.REQUIRED, "explicit_web"
     if (
-        settings.search_strategy == "always"
+        (settings.search_strategy == "always" or always_search)
         and settings.enable_web_search
+        and (
+            not always_search
+            or task in {TaskType.GENERAL, TaskType.FACTUAL, TaskType.RESEARCH, TaskType.COMPARISON}
+        )
         and needs_web_search(text or reply_context or "")
     ):
         search, reason = SearchPolicy.REQUIRED, "search_first"

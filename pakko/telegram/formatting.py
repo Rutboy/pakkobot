@@ -43,18 +43,19 @@ class _RenderedMarkdown(HTMLParser):
 
 
 def split_for_telegram(text: str, limit: int = TELEGRAM_LIMIT) -> Iterable[str]:
-    if len(text) <= limit:
-        yield text
-        return
-
-    remaining = text
-    while remaining:
-        chunk = remaining[:limit]
-        split_at = max(chunk.rfind("\n"), chunk.rfind(". "), chunk.rfind(" "))
-        if split_at < limit // 2:
-            split_at = limit
-        yield remaining[:split_at].strip()
-        remaining = remaining[split_at:].strip()
+    start = 0
+    while start < len(text):
+        end = _utf16_end(text, start, limit)
+        if end == start:
+            raise ValueError("Text limit cannot fit the next character")
+        if end < len(text):
+            newline = text.rfind("\n", start, end)
+            if newline > start:
+                end = newline + 1
+        part = text[start:end].strip()
+        if part:
+            yield part
+        start = end
 
 
 def markdown_to_telegram_html(text: str) -> str:
@@ -87,16 +88,20 @@ def split_markdown_as_telegram_html(text: str) -> Iterable[str]:
         yield chunk.html
 
 
-def plain_text_fallback(chunk: TelegramChunk) -> str:
+def plain_text_fallback(chunk: TelegramChunk) -> Iterable[str]:
     parser = _RenderedMarkdown()
     parser.feed(chunk.html)
     parser.close()
     if not parser.urls:
-        return chunk.plain
-    with_urls = chunk.plain + "\n\n" + "\n".join(parser.urls)
+        yield chunk.plain
+        return
+    urls = "\n".join(parser.urls)
+    with_urls = chunk.plain + "\n\n" + urls
     if len(with_urls.encode("utf-16-le")) // 2 <= TELEGRAM_LIMIT:
-        return with_urls
-    return chunk.plain
+        yield with_urls
+    else:
+        yield chunk.plain
+        yield from split_for_telegram(urls)
 
 
 def telegram_chunks(text: str) -> Iterable[TelegramChunk]:

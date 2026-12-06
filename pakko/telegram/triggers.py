@@ -2,7 +2,7 @@ import re
 from collections.abc import Iterable
 from typing import Any
 
-NAME_PATTERN = re.compile(r"(?<![\w@])(pakko|пакко)(?!\w)", re.IGNORECASE)
+NAME_PATTERN = re.compile(r"^\s*(pakko|пакко)(?!\w)", re.IGNORECASE)
 
 
 def normalize_bot_username(username: str) -> str:
@@ -49,7 +49,7 @@ def is_addressed_to_bot(
     if not text:
         return False
     username = normalize_bot_username(username)
-    username_pattern = re.compile(rf"@{re.escape(username)}\b", re.IGNORECASE)
+    username_pattern = re.compile(rf"(?<![\w@])@{re.escape(username)}\b", re.IGNORECASE)
     return bool(
         username_pattern.search(text)
         or NAME_PATTERN.search(text)
@@ -59,7 +59,11 @@ def is_addressed_to_bot(
 
 def strip_bot_addressing(text: str, username: str) -> str:
     username = normalize_bot_username(username)
-    without_username = re.sub(rf"@{re.escape(username)}\b", "", text, flags=re.IGNORECASE)
-    without_name = NAME_PATTERN.sub("", without_username)
-    cleaned = without_name.strip(" \t\r\n,.:;!?-")
-    return cleaned or text.strip()
+    cleaned = NAME_PATTERN.sub("", text, count=1)
+    if cleaned == text:
+        cleaned = re.sub(
+            rf"(?<![\w@])@{re.escape(username)}\b", "", text, count=1, flags=re.IGNORECASE
+        )
+    if cleaned == text:
+        return text.strip()
+    return cleaned.lstrip(" \t\r\n,.:;!?-").strip()

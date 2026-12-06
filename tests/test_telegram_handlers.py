@@ -4,8 +4,8 @@ from unittest.mock import AsyncMock
 
 from aiogram.enums import ChatMemberStatus
 
+from pakko.telegram.attachments import _attachment_too_large
 from pakko.telegram.handlers import (
-    _attachment_too_large,
     _can_clear,
     _format_last_activity,
     _has_supported_input,

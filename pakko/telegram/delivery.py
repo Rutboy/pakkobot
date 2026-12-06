@@ -1,0 +1,274 @@
+import asyncio
+import logging
+from collections.abc import AsyncIterator
+from sqlite3 import Error as SQLiteError
+
+from aiogram.enums import ParseMode
+from aiogram.exceptions import TelegramAPIError, TelegramBadRequest, TelegramRetryAfter
+from aiogram.types import InputRichMessage, Message, ReplyParameters
+
+from pakko.assistant.service import AssistantService, PreparedAnswer
+from pakko.config import Settings
+from pakko.memory.repository import Conversation, DeliveryReceipt, SQLiteMemoryRepository
+from pakko.request import RequestBudget
+from pakko.telegram.actions import action_keyboard, build_link
+from pakko.telegram.formatting import TelegramChunk, plain_text_fallback, telegram_chunks
+from pakko.telegram.localization import ui
+from pakko.telegram.rich import rich_html
+from pakko.telegram.status import RequestStatus
+
+logger = logging.getLogger(__name__)
+
+
+async def _delete_message_safely(message: Message | None, budget: RequestBudget) -> None:
+    if message is None or budget.remaining() <= 0:
+        return
+    try:
+        async with budget.timeout(cap=0.5):
+            await message.delete()
+    except (TimeoutError, TelegramAPIError) as exc:
+        logger.debug("status_delete_failed error=%s", type(exc).__name__)
+
+
+async def _answer_chunk_safely(
+    message: Message,
+    chunk: TelegramChunk,
+    reply_parameters: ReplyParameters | None,
+    budget: RequestBudget,
+    retries: int,
+    reserve: float = 0,
+    delivered_ids: list[int] | None = None,
+) -> AsyncIterator[tuple[str, bool]]:
+    try:
+        await _send_text(
+            message,
+            chunk.html,
+            ParseMode.HTML,
+            reply_parameters,
+            budget,
+            retries,
+            reserve,
+            delivered_ids,
+        )
+    except TelegramBadRequest as exc:
+        if "parse entities" not in exc.message.lower():
+            raise
+        logger.warning("telegram_html_fallback")
+        for text in plain_text_fallback(chunk):
+            await _send_text(
+                message,
+                text,
+                None,
+                reply_parameters,
+                budget,
+                retries,
+                reserve,
+                delivered_ids,
+            )
+            yield text, True
+    else:
+        yield chunk.plain, False
+
+
+async def _send_text(
+    message: Message,
+    text: str,
+    parse_mode: ParseMode | None,
+    reply_parameters: ReplyParameters | None,
+    budget: RequestBudget,
+    retries: int,
+    reserve: float,
+    delivered_ids: list[int] | None,
+) -> None:
+    for attempt in range(retries + 1):
+        try:
+            async with budget.timeout(reserve=reserve):
+                sent = await message.answer(
+                    text,
+                    parse_mode=parse_mode,
+                    reply_parameters=reply_parameters,
+                )
+        except TelegramRetryAfter as exc:
+            delay = exc.retry_after
+            if attempt >= retries or delay >= budget.remaining() - reserve:
+                raise
+            await asyncio.sleep(delay)
+        else:
+            if delivered_ids is not None:
+                delivered_ids.append(sent.message_id)
+            return
+
+
+async def _notify(
+    message: Message, text: str, budget: RequestBudget, reply: ReplyParameters | None
+) -> None:
+    try:
+        async with budget.timeout(cap=2):
+            await message.answer(
+                text,
+                parse_mode=None,
+                reply_parameters=reply,
+            )
+    except (TimeoutError, TelegramAPIError) as exc:
+        logger.info("telegram_notice_failed error=%s", type(exc).__name__)
+
+
+async def _deliver(
+    message: Message,
+    reply: ReplyParameters | None,
+    settings: Settings,
+    assistant: AssistantService,
+    answer: PreparedAnswer,
+    budget: RequestBudget,
+    notice_reserve: float,
+    *,
+    conversation: Conversation | None = None,
+    language: str = "ru",
+    repository: SQLiteMemoryRepository | None = None,
+    progress: RequestStatus | None = None,
+) -> None:
+    delivered: list[str] = []
+    delivered_ids: list[int] = []
+    completed = False
+    failed = False
+    used_plain_fallback = False
+    chat_id = conversation.context_id if conversation else message.chat.id
+    history_reserve = min(1.0, budget.remaining() / 4)
+    try:
+        rich_sent = False
+        if settings.telegram_rich_messages and (conversation is None or conversation.rich):
+            rich_sent = await _try_rich_delivery(
+                message,
+                reply,
+                assistant,
+                answer,
+                chat_id,
+                budget,
+                notice_reserve + history_reserve,
+                delivered_ids,
+            )
+            if rich_sent:
+                delivered.append(answer.text)
+                if progress is not None:
+                    progress.record_visible()
+        for chunk in () if rich_sent else telegram_chunks(answer.text):
+            async with budget.timeout(reserve=notice_reserve + history_reserve):
+                if not await assistant.is_current(chat_id, answer):
+                    return
+                async for text, is_plain in _answer_chunk_safely(
+                    message,
+                    chunk,
+                    reply,
+                    budget,
+                    settings.telegram_delivery_retries,
+                    notice_reserve + history_reserve,
+                    delivered_ids,
+                ):
+                    used_plain_fallback |= is_plain
+                    delivered.append(text)
+                    if progress is not None:
+                        progress.record_visible()
+        completed = bool(delivered)
+        if completed and progress is not None:
+            progress.request.accepts_stop = False
+    except (TelegramAPIError, TimeoutError) as exc:
+        if not delivered:
+            raise
+        failed = True
+        logger.warning(
+            "telegram_partial_delivery chunks=%s error=%s", len(delivered), type(exc).__name__
+        )
+    finally:
+        if delivered:
+            if completed and not used_plain_fallback:
+                text = answer.text
+            else:
+                text = "\n".join(delivered) if used_plain_fallback else "".join(delivered)
+            try:
+                link = (
+                    build_link(answer, conversation, settings, budget.user_id, tuple(delivered_ids))
+                    if completed
+                    and conversation is not None
+                    and delivered_ids
+                    and budget.user_id is not None
+                    else None
+                )
+                receipt = (
+                    DeliveryReceipt(budget.user_id, tuple(delivered_ids))
+                    if delivered_ids and budget.user_id is not None
+                    else None
+                )
+                async with budget.timeout(reserve=notice_reserve):
+                    saved = await assistant.record_delivery(
+                        chat_id,
+                        answer,
+                        text,
+                        partial=not completed,
+                        link=link,
+                        receipt=receipt,
+                    )
+                if saved and link and message.bot and repository and conversation:
+                    async with budget.timeout(reserve=notice_reserve, cap=0.5):
+                        if await repository.conversation_is_current(conversation):
+                            await message.bot.edit_message_reply_markup(
+                                chat_id=message.chat.id,
+                                message_id=delivered_ids[-1],
+                                reply_markup=action_keyboard(link, language),
+                            )
+            except (TimeoutError, SQLiteError) as exc:
+                logger.warning("answer_history_write_failed error=%s", type(exc).__name__)
+            except TelegramAPIError as exc:
+                logger.info("answer_keyboard_failed error=%s", type(exc).__name__)
+    if failed:
+        await _notify(
+            message,
+            ui(
+                language,
+                "Доставлена только часть ответа.",
+                "Only part of the answer was delivered.",
+            ),
+            budget,
+            reply,
+        )
+
+
+async def _try_rich_delivery(
+    message: Message,
+    reply: ReplyParameters | None,
+    assistant: AssistantService,
+    answer: PreparedAnswer,
+    context_id: int,
+    budget: RequestBudget,
+    reserve: float,
+    delivered_ids: list[int],
+) -> bool:
+    bot = message.bot
+    if bot is None:
+        return False
+    try:
+        html = rich_html(answer.text)
+    except ValueError:
+        logger.info("telegram_rich_fallback cause=limits")
+        return False
+    try:
+        async with budget.timeout(reserve=reserve):
+            if not await assistant.is_current(context_id, answer):
+                return False
+            sent = await bot.send_rich_message(
+                chat_id=message.chat.id,
+                message_thread_id=message.message_thread_id,
+                reply_parameters=reply,
+                rich_message=InputRichMessage(
+                    html=html,
+                    skip_entity_detection=True,
+                ),
+            )
+    except (TelegramBadRequest, TelegramRetryAfter) as exc:
+        if isinstance(exc, TelegramRetryAfter):
+            if exc.retry_after >= budget.remaining() - reserve:
+                raise
+            await asyncio.sleep(exc.retry_after)
+        logger.info("telegram_rich_fallback cause=%s", type(exc).__name__)
+        return False
+    delivered_ids.append(sent.message_id)
+    return True

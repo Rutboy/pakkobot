@@ -24,6 +24,24 @@ class Settings(BaseSettings):
     max_answer_seconds: float = Field(default=60.0, gt=0)
     telegram_delivery_reserve_seconds: float = Field(default=5.0, gt=0)
     telegram_delivery_retries: int = Field(default=2, ge=0, le=10)
+    telegram_streaming_mode: Literal["off", "safe", "status"] = "status"
+    telegram_rich_messages: bool = False
+    telegram_draft_update_interval_ms: int = Field(default=800, ge=500, le=5000)
+    default_ui_language: Literal["ru", "en"] = "ru"
+    enable_private_topics: bool = False
+    group_context_mode: Literal["personal", "shared"] = "personal"
+    max_context_ttl_seconds: int = Field(default=86_400, ge=60, le=86_400)
+    enable_voice_messages: bool = False
+    transcription_model: Literal["gpt-transcribe"] = "gpt-transcribe"
+    transcription_price_usd_per_minute: float = Field(default=0.0045, gt=0)
+    transcription_timeout_seconds: float = Field(default=15, gt=0, le=60)
+    max_voice_duration_seconds: int = Field(default=120, ge=1, le=600)
+    max_voice_file_bytes: int = Field(default=4_000_000, ge=1, le=20_000_000)
+    enable_media_groups: bool = True
+    media_group_wait_ms: int = Field(default=750, ge=500, le=1000)
+    enable_answer_actions: bool = True
+    enable_feedback: bool = True
+    answer_action_ttl_seconds: int = Field(default=1800, ge=60, le=86_400)
     max_llm_calls_per_request: int = Field(default=3, ge=1)
     max_input_tokens: int = Field(default=32_000, ge=6_000, le=272_000)
     max_total_input_tokens: int = Field(default=96_000, ge=6_000)
@@ -72,7 +90,7 @@ class Settings(BaseSettings):
         alias="MAX_INPUT_FILE_BYTES",
     )
     max_attachment_bytes: int = Field(default=20_000_000, ge=1, le=20_000_000)
-    max_attachments: int = Field(default=1, ge=1, le=2)
+    max_attachments: int = Field(default=1, ge=1, le=4)
     max_user_message_chars: int = Field(default=4096, ge=1, le=4096)
     max_concurrent_requests: int = Field(default=10, ge=1)
     max_concurrent_requests_per_user: int = Field(default=1, ge=1)

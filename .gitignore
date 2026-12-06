@@ -169,6 +169,7 @@ venv.bak/
 /docs/*
 !/docs/stabilization.md
 !/docs/answer-quality.md
+!/docs/telegram-ux.md
 
 # mypy
 .mypy_cache/

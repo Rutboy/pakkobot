@@ -2,7 +2,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 
 from pakko.config import Settings
-from pakko.memory.repository import ChatContext, SQLiteMemoryRepository
+from pakko.memory.repository import AnswerLink, ChatContext, DeliveryReceipt, SQLiteMemoryRepository
 
 
 @dataclass(slots=True)
@@ -19,10 +19,23 @@ class MemoryService:
     async def load_context(self, chat_id: int) -> ChatContext:
         return (await self.load_context_with_status(chat_id)).context
 
-    async def load_context_with_status(self, chat_id: int) -> LoadedContext:
-        context = await self._repository.get_context(chat_id, self._settings.max_recent_messages)
+    async def load_context_with_status(
+        self,
+        chat_id: int,
+        ttl_seconds: int | None = None,
+    ) -> LoadedContext:
+        limit = 0 if ttl_seconds == 0 else self._settings.max_recent_messages
+        context = await self._repository.get_context(chat_id, limit)
+        if ttl_seconds == 0:
+            context.summary = None
+            return LoadedContext(context)
         age_seconds = (datetime.now(UTC) - context.last_activity_at).total_seconds()
-        if age_seconds >= self._settings.context_ttl_seconds:
+        ttl = (
+            self._settings.context_ttl_seconds
+            if ttl_seconds is None
+            else min(ttl_seconds, self._settings.max_context_ttl_seconds)
+        )
+        if age_seconds >= ttl:
             await self._repository.clear_chat(chat_id, context.generation)
             return LoadedContext(
                 context=await self._repository.get_context(
@@ -34,10 +47,17 @@ class MemoryService:
         return LoadedContext(context=context)
 
     async def append_exchange(
-        self, chat_id: int, user_text: str, assistant_text: str, generation: str | None = None
+        self,
+        chat_id: int,
+        user_text: str,
+        assistant_text: str,
+        generation: str | None = None,
+        *,
+        link: AnswerLink | None = None,
+        receipt: DeliveryReceipt | None = None,
     ) -> bool:
         return await self._repository.append_exchange(
-            chat_id, user_text, assistant_text, generation
+            chat_id, user_text, assistant_text, generation, link=link, receipt=receipt
         )
 
     async def is_current(self, chat_id: int, generation: str) -> bool:

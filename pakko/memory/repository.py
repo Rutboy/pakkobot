@@ -1,3 +1,4 @@
+import json
 import math
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -61,6 +62,65 @@ MIGRATIONS = (
         "CREATE INDEX idx_cost_period ON llm_attempts(created_at)",
         "CREATE INDEX idx_cost_user ON llm_attempts(user_id, created_at)",
     ),
+    (
+        """CREATE TABLE conversation_routes (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            telegram_chat_id INTEGER NOT NULL,
+            thread_id INTEGER NOT NULL,
+            owner_id INTEGER NOT NULL,
+            legacy_private INTEGER NOT NULL DEFAULT 0,
+            context_id INTEGER GENERATED ALWAYS AS (
+                CASE WHEN legacy_private = 1 THEN telegram_chat_id
+                     ELSE -4503599627370496 - id END
+            ) STORED UNIQUE,
+            ttl_seconds INTEGER,
+            search TEXT NOT NULL DEFAULT 'auto',
+            detail TEXT NOT NULL DEFAULT 'auto',
+            language TEXT,
+            streaming INTEGER NOT NULL DEFAULT 1,
+            rich INTEGER NOT NULL DEFAULT 1,
+            UNIQUE(telegram_chat_id, thread_id, owner_id)
+        )""",
+        "ALTER TABLE llm_attempts ADD COLUMN operation TEXT NOT NULL DEFAULT 'responses'",
+        """CREATE TABLE processed_albums (
+            chat_id INTEGER NOT NULL, thread_id INTEGER NOT NULL, user_id INTEGER NOT NULL,
+            album_id TEXT NOT NULL, expires_at TEXT NOT NULL,
+            PRIMARY KEY (chat_id, thread_id, user_id, album_id)
+        ) WITHOUT ROWID""",
+        "CREATE INDEX idx_album_expiry ON processed_albums(expires_at)",
+        """CREATE TABLE answer_links (
+            link_id TEXT PRIMARY KEY, context_id INTEGER NOT NULL, generation TEXT NOT NULL,
+            telegram_chat_id INTEGER NOT NULL, thread_id INTEGER NOT NULL,
+            user_id INTEGER NOT NULL, telegram_ids TEXT NOT NULL,
+            keyboard_message_id INTEGER NOT NULL,
+            user_message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+            assistant_message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+            created_at TEXT NOT NULL, expires_at TEXT NOT NULL, actions TEXT NOT NULL,
+            sources TEXT NOT NULL, consulted TEXT NOT NULL, model TEXT NOT NULL,
+            prompt TEXT NOT NULL, profile TEXT NOT NULL, searched INTEGER NOT NULL,
+            verified INTEGER NOT NULL
+        )""",
+        "CREATE INDEX idx_links_lookup ON answer_links(context_id, user_id, created_at)",
+        "CREATE INDEX idx_links_expiry ON answer_links(expires_at)",
+        "CREATE INDEX idx_links_user_message ON answer_links(user_message_id)",
+        "CREATE INDEX idx_links_assistant_message ON answer_links(assistant_message_id)",
+        """CREATE TABLE answer_receipts (
+            context_id INTEGER NOT NULL REFERENCES chats(chat_id) ON DELETE CASCADE,
+            assistant_message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+            user_id INTEGER NOT NULL, telegram_message_id INTEGER NOT NULL,
+            PRIMARY KEY (context_id, telegram_message_id)
+        ) WITHOUT ROWID""",
+        "CREATE INDEX idx_receipt_message ON answer_receipts(assistant_message_id)",
+        """CREATE TABLE answer_action_claims (
+            link_id TEXT NOT NULL REFERENCES answer_links(link_id) ON DELETE CASCADE,
+            action TEXT NOT NULL, PRIMARY KEY (link_id, action)
+        ) WITHOUT ROWID""",
+        """CREATE TABLE answer_feedback (
+            link_id TEXT NOT NULL REFERENCES answer_links(link_id) ON DELETE CASCADE,
+            user_id INTEGER NOT NULL, rating TEXT NOT NULL, rated_at TEXT NOT NULL,
+            PRIMARY KEY (link_id, user_id)
+        ) WITHOUT ROWID""",
+    ),
 )
 
 
@@ -96,6 +156,63 @@ class SummarySnapshot:
     revision: int
     summary: str | None
     messages: list[MessageRecord]
+
+
+@dataclass(frozen=True, slots=True)
+class Conversation:
+    context_id: int
+    telegram_chat_id: int
+    thread_id: int
+    owner_id: int
+    ttl_seconds: int | None
+    search: str
+    detail: str
+    language: str | None
+    streaming: bool
+    rich: bool
+
+    @property
+    def private(self) -> bool:
+        return self.ttl_seconds == 0
+
+    def effective_ttl(self, settings: Settings) -> int:
+        if self.ttl_seconds is None:
+            return settings.context_ttl_seconds
+        return min(self.ttl_seconds, settings.max_context_ttl_seconds)
+
+
+@dataclass(frozen=True, slots=True)
+class AnswerLink:
+    link_id: str
+    telegram_chat_id: int
+    thread_id: int
+    user_id: int
+    telegram_ids: tuple[int, ...]
+    actions: tuple[str, ...]
+    sources: tuple[tuple[str, str], ...]
+    consulted: tuple[tuple[str, str], ...]
+    ttl_seconds: int
+    model: str
+    prompt: str
+    profile: str
+    searched: bool
+    verified: bool
+
+
+@dataclass(frozen=True, slots=True)
+class DeliveryReceipt:
+    user_id: int
+    telegram_ids: tuple[int, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class LinkedAnswer:
+    link_id: str
+    user_text: str
+    assistant_text: str
+    actions: tuple[str, ...]
+    sources: tuple[tuple[str, str], ...]
+    consulted: tuple[tuple[str, str], ...]
 
 
 class SQLiteMemoryRepository:
@@ -145,6 +262,138 @@ class SQLiteMemoryRepository:
                     await db.execute(sql)
                 await db.execute(f"PRAGMA user_version={index + 1}")
 
+    async def conversation(
+        self,
+        chat_id: int,
+        thread_id: int | None,
+        owner_id: int | None,
+        *,
+        legacy_private: bool = False,
+    ) -> Conversation:
+        address = (chat_id, thread_id or 0, owner_id or 0)
+        query = """SELECT * FROM conversation_routes
+                   WHERE telegram_chat_id = ? AND thread_id = ? AND owner_id = ?"""
+        async with self._connection() as db:
+            rows = await db.execute_fetchall(query, address)
+        if not rows:
+            async with self._transaction() as db:
+                await db.execute(
+                    """INSERT INTO conversation_routes
+                       (telegram_chat_id, thread_id, owner_id, legacy_private)
+                       VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING""",
+                    (*address, int(legacy_private)),
+                )
+                rows = await db.execute_fetchall(query, address)
+        return self._conversation(next(iter(rows)))
+
+    @staticmethod
+    def _conversation(row: aiosqlite.Row) -> Conversation:
+        return Conversation(
+            row["context_id"],
+            row["telegram_chat_id"],
+            row["thread_id"],
+            row["owner_id"],
+            row["ttl_seconds"],
+            row["search"],
+            row["detail"],
+            row["language"],
+            bool(row["streaming"]),
+            bool(row["rich"]),
+        )
+
+    async def new_conversation(
+        self, conversation: Conversation, *, message_id: int, dedup_seconds: int
+    ) -> bool:
+        async with self._transaction() as db:
+            current = await db.execute_fetchall(
+                "SELECT * FROM conversation_routes WHERE context_id = ?", (conversation.context_id,)
+            )
+            if not current or not await self._claim_message(
+                db, conversation.telegram_chat_id, message_id, self._now(), dedup_seconds
+            ):
+                return False
+            await self._rotate_conversation(db, self._conversation(next(iter(current))))
+            return True
+
+    async def open_topic(self, conversation: Conversation, thread_id: int) -> None:
+        async with self._transaction() as db:
+            await db.execute(
+                """INSERT INTO conversation_routes
+                   (telegram_chat_id, thread_id, owner_id, ttl_seconds, search, detail,
+                    language, streaming, rich) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(telegram_chat_id, thread_id, owner_id) DO NOTHING""",
+                (
+                    conversation.telegram_chat_id,
+                    thread_id,
+                    conversation.owner_id,
+                    conversation.ttl_seconds,
+                    conversation.search,
+                    conversation.detail,
+                    conversation.language,
+                    conversation.streaming,
+                    conversation.rich,
+                ),
+            )
+
+    async def clear_conversation(
+        self,
+        conversation: Conversation,
+        *,
+        message_id: int,
+        dedup_seconds: int,
+    ) -> bool:
+        async with self._transaction() as db:
+            rows = await db.execute_fetchall(
+                "SELECT * FROM conversation_routes WHERE context_id = ?", (conversation.context_id,)
+            )
+            current = next(iter(rows), None)
+            if not current or not await self._claim_message(
+                db, conversation.telegram_chat_id, message_id, self._now(), dedup_seconds
+            ):
+                return False
+            await db.execute("DELETE FROM chats WHERE chat_id = ?", (conversation.context_id,))
+            await self._rotate_conversation(db, self._conversation(current))
+            return True
+
+    @staticmethod
+    async def _rotate_conversation(db: aiosqlite.Connection, current: Conversation) -> None:
+        await db.execute(
+            "UPDATE chats SET generation = ? WHERE chat_id = ?", (uuid4().hex, current.context_id)
+        )
+        await db.execute(
+            "DELETE FROM conversation_routes WHERE context_id = ?", (current.context_id,)
+        )
+        await db.execute(
+            """INSERT INTO conversation_routes
+               (telegram_chat_id, thread_id, owner_id, ttl_seconds, search, detail,
+                language, streaming, rich) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                current.telegram_chat_id,
+                current.thread_id,
+                current.owner_id,
+                current.ttl_seconds,
+                current.search,
+                current.detail,
+                current.language,
+                current.streaming,
+                current.rich,
+            ),
+        )
+
+    async def set_conversation_preference(
+        self, conversation: Conversation, name: str, value: str | int | None
+    ) -> bool:
+        if name not in {"ttl_seconds", "search", "detail", "language", "streaming", "rich"}:
+            raise ValueError("Invalid preference name")
+        async with self._transaction() as db:
+            rows = await db.execute_fetchall(
+                f"UPDATE conversation_routes SET {name} = ? WHERE context_id = ? RETURNING *",
+                (value, conversation.context_id),
+            )
+            if rows and name == "ttl_seconds" and ((value == 0) != conversation.private):
+                await self._rotate_conversation(db, self._conversation(next(iter(rows))))
+            return bool(rows)
+
     @staticmethod
     async def _ensure_chat(db: aiosqlite.Connection, chat_id: int, now: str) -> None:
         await db.execute(
@@ -193,7 +442,14 @@ class SQLiteMemoryRepository:
         return (await self.get_context(chat_id, -1)).messages
 
     async def append_exchange(
-        self, chat_id: int, user_text: str, assistant_text: str, generation: str | None = None
+        self,
+        chat_id: int,
+        user_text: str,
+        assistant_text: str,
+        generation: str | None = None,
+        *,
+        link: AnswerLink | None = None,
+        receipt: DeliveryReceipt | None = None,
     ) -> bool:
         now = self._now().isoformat()
         async with self._transaction() as db:
@@ -206,11 +462,143 @@ class SQLiteMemoryRepository:
             )
             if cursor.rowcount != 1:
                 return False
-            await db.executemany(
-                "INSERT INTO messages(chat_id, role, content, created_at) VALUES (?, ?, ?, ?)",
-                ((chat_id, "user", user_text, now), (chat_id, "assistant", assistant_text, now)),
-            )
+            insert = "INSERT INTO messages(chat_id, role, content, created_at) VALUES (?, ?, ?, ?)"
+            user = await db.execute(insert, (chat_id, "user", user_text, now))
+            answer = await db.execute(insert, (chat_id, "assistant", assistant_text, now))
+            if receipt is not None:
+                await db.executemany(
+                    """INSERT INTO answer_receipts
+                       (context_id, assistant_message_id, user_id, telegram_message_id)
+                       VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING""",
+                    (
+                        (chat_id, answer.lastrowid, receipt.user_id, mid)
+                        for mid in receipt.telegram_ids
+                    ),
+                )
+            if link is not None and generation is not None:
+                await db.execute(
+                    """INSERT INTO answer_links VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                       ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (
+                        link.link_id,
+                        chat_id,
+                        generation,
+                        link.telegram_chat_id,
+                        link.thread_id,
+                        link.user_id,
+                        json.dumps(link.telegram_ids),
+                        link.telegram_ids[-1],
+                        user.lastrowid,
+                        answer.lastrowid,
+                        now,
+                        (self._parse_dt(now) + timedelta(seconds=link.ttl_seconds)).isoformat(),
+                        json.dumps(link.actions),
+                        json.dumps(link.sources),
+                        json.dumps(link.consulted),
+                        link.model,
+                        link.prompt,
+                        link.profile,
+                        int(link.searched),
+                        int(link.verified),
+                    ),
+                )
             return True
+
+    async def has_receipt(
+        self,
+        conversation: Conversation,
+        user_id: int,
+        message_id: int,
+        settings: Settings,
+    ) -> bool:
+        ttl = conversation.effective_ttl(settings)
+        if ttl <= 0:
+            return False
+        now = self._now()
+        context_cutoff = (now - timedelta(seconds=ttl)).isoformat()
+        message_cutoff = (now - timedelta(seconds=settings.message_retention_seconds)).isoformat()
+        async with self._connection() as db:
+            return bool(
+                await db.execute_fetchall(
+                    """SELECT 1 FROM answer_receipts AS receipt
+                       JOIN chats AS chat ON chat.chat_id = receipt.context_id
+                       JOIN messages AS message ON message.id = receipt.assistant_message_id
+                       WHERE receipt.context_id = ? AND receipt.telegram_message_id = ?
+                       AND receipt.user_id = ? AND julianday(chat.last_activity_at) > julianday(?)
+                       AND julianday(message.created_at) > julianday(?)""",
+                    (conversation.context_id, message_id, user_id, context_cutoff, message_cutoff),
+                )
+            )
+
+    async def answer_link(
+        self,
+        context_id: int,
+        user_id: int,
+        *,
+        link_id: str | None = None,
+        message_id: int | None = None,
+    ) -> LinkedAnswer | None:
+        async with self._connection() as db:
+            rows = await db.execute_fetchall(
+                """SELECT a.*, u.content AS user_text, m.content AS assistant_text
+                   FROM answer_links a
+                   JOIN conversation_routes r ON r.context_id = a.context_id
+                   JOIN chats c ON c.chat_id = a.context_id AND c.generation = a.generation
+                   JOIN messages u ON u.id = a.user_message_id
+                   JOIN messages m ON m.id = a.assistant_message_id
+                   WHERE a.context_id = ? AND a.user_id = ? AND a.expires_at > ?
+                   AND (? IS NULL OR a.link_id = ?)
+                   AND (? IS NULL OR a.keyboard_message_id = ?)
+                   ORDER BY a.created_at DESC LIMIT 1""",
+                (
+                    context_id,
+                    user_id,
+                    self._now().isoformat(),
+                    link_id,
+                    link_id,
+                    message_id,
+                    message_id,
+                ),
+            )
+        row = next(iter(rows), None)
+        if row is None:
+            return None
+        return LinkedAnswer(
+            row["link_id"],
+            row["user_text"],
+            row["assistant_text"],
+            tuple(json.loads(row["actions"])),
+            tuple(tuple(source) for source in json.loads(row["sources"])),
+            tuple(tuple(source) for source in json.loads(row["consulted"])),
+        )
+
+    async def rate_answer(
+        self,
+        link_id: str,
+        user_id: int,
+        rating: str,
+        *,
+        address: tuple[int, int, int] | None = None,
+    ) -> bool:
+        if rating not in {"helpful", "error"}:
+            return False
+        now = self._now().isoformat()
+        chat, thread, message = address or (None, None, None)
+        async with self._transaction() as db:
+            updated = await db.execute(
+                """INSERT INTO answer_feedback
+                   SELECT a.link_id, ?, ?, ? FROM answer_links a
+                   JOIN conversation_routes r ON r.context_id = a.context_id
+                   JOIN chats c ON c.chat_id = a.context_id AND c.generation = a.generation
+                   WHERE a.link_id = ? AND a.expires_at > ?
+                   AND (? IS NULL OR (a.telegram_chat_id = ? AND a.thread_id = ?
+                        AND a.keyboard_message_id = ?))
+                   AND EXISTS (SELECT 1 FROM json_each(a.actions) WHERE value = ?)
+                   ON CONFLICT(link_id, user_id)
+                   DO UPDATE SET rating = excluded.rating, rated_at = excluded.rated_at""",
+                (user_id, rating, now, link_id, now, chat, chat, thread, message, rating),
+            )
+            return updated.rowcount == 1
 
     async def is_current(self, chat_id: int, generation: str) -> bool:
         async with self._connection() as db:
@@ -362,7 +750,14 @@ class SQLiteMemoryRepository:
         )
 
     async def admit_message(
-        self, chat_id: int, message_id: int, user_id: int, settings: Settings
+        self,
+        chat_id: int,
+        message_id: int,
+        user_id: int,
+        settings: Settings,
+        *,
+        album: tuple[int, str] | None = None,
+        action: tuple[str, str, int] | None = None,
     ) -> bool:
         async with self._transaction() as db:
             now = self._now()
@@ -373,6 +768,34 @@ class SQLiteMemoryRepository:
                 db, chat_id, message_id, now, settings.dedup_retention_seconds
             ):
                 return False
+            if album is not None:
+                thread, album_id = album
+                expires = (now + timedelta(seconds=settings.dedup_retention_seconds)).isoformat()
+                claimed = await db.execute(
+                    """INSERT INTO processed_albums
+                       (chat_id, thread_id, user_id, album_id, expires_at) VALUES (?, ?, ?, ?, ?)
+                       ON CONFLICT(chat_id, thread_id, user_id, album_id)
+                       DO UPDATE SET expires_at = excluded.expires_at
+                       WHERE processed_albums.expires_at <= ?""",
+                    (chat_id, thread, user_id, album_id, expires, now_iso),
+                )
+                if claimed.rowcount != 1:
+                    return False
+            if action is not None:
+                link_id, name, context_id = action
+                claimed = await db.execute(
+                    """INSERT INTO answer_action_claims
+                       SELECT a.link_id, ? FROM answer_links a
+                       JOIN conversation_routes r ON r.context_id = a.context_id
+                       JOIN chats c ON c.chat_id = a.context_id AND c.generation = a.generation
+                       WHERE a.link_id = ? AND a.expires_at > ? AND a.context_id = ?
+                       AND a.user_id = ?
+                       AND EXISTS (SELECT 1 FROM json_each(a.actions) WHERE value = ?)
+                       ON CONFLICT DO NOTHING""",
+                    (name, link_id, now_iso, context_id, user_id, name),
+                )
+                if claimed.rowcount != 1:
+                    return False
             counts = await db.execute_fetchall(
                 """SELECT
                        (SELECT COUNT(*) FROM request_events WHERE user_id = ? AND created_at > ?),
@@ -409,8 +832,26 @@ class SQLiteMemoryRepository:
         )
         return cursor.rowcount == 1
 
+    async def claim_message(self, chat_id: int, message_id: int, retention: int) -> bool:
+        async with self._transaction() as db:
+            return await self._claim_message(db, chat_id, message_id, self._now(), retention)
+
+    async def conversation_is_current(self, conversation: Conversation) -> bool:
+        async with self._connection() as db:
+            return bool(
+                await db.execute_fetchall(
+                    "SELECT 1 FROM conversation_routes WHERE context_id = ?",
+                    (conversation.context_id,),
+                )
+            )
+
     async def reserve_cost(
-        self, user_id: int | None, estimate_usd: float, settings: Settings
+        self,
+        user_id: int | None,
+        estimate_usd: float,
+        settings: Settings,
+        *,
+        operation: str = "responses",
     ) -> int:
         units = math.ceil(estimate_usd * 1_000_000)
         async with self._transaction() as db:
@@ -436,8 +877,9 @@ class SQLiteMemoryRepository:
                 if used + units > math.floor(limit * 1_000_000):
                     raise SpendLimitError()
             cursor = await db.execute(
-                "INSERT INTO llm_attempts(user_id, created_at, cost_microusd) VALUES (?, ?, ?)",
-                (user_id, now.isoformat(), units),
+                """INSERT INTO llm_attempts(user_id, created_at, cost_microusd, operation)
+                   VALUES (?, ?, ?, ?)""",
+                (user_id, now.isoformat(), units, operation),
             )
             assert cursor.lastrowid is not None
             return cursor.lastrowid
@@ -472,8 +914,17 @@ class SQLiteMemoryRepository:
         )
         async with self._transaction() as db:
             await db.execute(
-                "DELETE FROM chats WHERE last_activity_at <= ?" + inactive,
-                (cutoff(settings.context_ttl_seconds), *active_chats),
+                """DELETE FROM chats WHERE
+                   (julianday(?) - julianday(last_activity_at)) * 86400 >=
+                   COALESCE((SELECT min(ttl_seconds, ?) FROM conversation_routes
+                             WHERE context_id = chat_id), ?)"""
+                + inactive,
+                (
+                    now.isoformat(),
+                    settings.max_context_ttl_seconds,
+                    settings.context_ttl_seconds,
+                    *active_chats,
+                ),
             )
             await db.execute(
                 "DELETE FROM messages WHERE created_at <= ?" + inactive,
@@ -488,6 +939,10 @@ class SQLiteMemoryRepository:
             await db.execute(
                 "DELETE FROM processed_messages WHERE expires_at <= ?", (now.isoformat(),)
             )
+            await db.execute(
+                "DELETE FROM processed_albums WHERE expires_at <= ?", (now.isoformat(),)
+            )
+            await db.execute("DELETE FROM answer_links WHERE expires_at <= ?", (now.isoformat(),))
             await db.execute(
                 "DELETE FROM request_events WHERE created_at <= ?",
                 (cutoff(settings.technical_retention_seconds),),

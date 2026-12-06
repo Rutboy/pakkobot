@@ -29,7 +29,7 @@ from pakko.llm.client import (
 from pakko.llm.context import estimate_messages
 from pakko.llm.evidence import urls
 from pakko.llm.prompts import SAFETY_PROMPT, SEARCH_PROMPT, VERIFICATION_PROMPT
-from pakko.request import RequestBudget, RequestLimitError
+from pakko.request import RequestBudget, RequestLimitError, Stage
 from pakko.search.decision import RequestPlan, SearchPolicy
 
 logger = logging.getLogger(__name__)
@@ -132,6 +132,7 @@ async def verify_answer(
             spent = budget.estimated_cost_usd
             assessment.review_calls += 1
             async with budget.timeout(reserve=0.5):
+                budget.report(Stage.VERIFICATION)
                 verification = await llm.structured_response(
                     verification_messages,
                     VerificationResult,
@@ -197,6 +198,7 @@ async def verify_answer(
             if effort in {"medium", "high", "xhigh"} and budget.output_left < 1_024:
                 effort = "low"
             async with budget.timeout(reserve=0.5):
+                budget.report(Stage.REVISION)
                 revised = await llm.create_response(
                     revision_messages,
                     use_web_search=revised_policy != SearchPolicy.DISABLED,
@@ -326,6 +328,7 @@ async def _verify_selective(
     assessment.review_calls += 1
     try:
         async with budget.timeout(cap=8, reserve=1):
+            budget.report(Stage.VERIFICATION)
             review = await llm.structured_response(
                 review_messages,
                 DraftReview,
@@ -380,6 +383,7 @@ async def _verify_selective(
             spent = budget.estimated_cost_usd
             try:
                 async with budget.timeout(cap=8, reserve=1):
+                    budget.report(Stage.REVISION)
                     checked = await llm.create_response(
                         [
                             {
@@ -447,6 +451,7 @@ async def _verify_selective(
     spent = budget.estimated_cost_usd
     try:
         async with budget.timeout(cap=8, reserve=1):
+            budget.report(Stage.REVISION)
             repair = await llm.structured_response(
                 repair_messages,
                 DraftRepair,

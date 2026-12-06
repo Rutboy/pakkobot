@@ -1,30 +1,33 @@
 import asyncio
 import logging
-import random
-from collections.abc import Buffer
+from dataclasses import replace
 from datetime import UTC, datetime
-from io import BytesIO
-from pathlib import PurePath
 from sqlite3 import Error as SQLiteError
 from time import monotonic
 from typing import cast
 from uuid import uuid4
 
 from aiogram import Bot, Router
-from aiogram.enums import ChatMemberStatus, ParseMode
+from aiogram.enums import ChatMemberStatus
 from aiogram.exceptions import (
     TelegramAPIError,
-    TelegramBadRequest,
-    TelegramNetworkError,
-    TelegramRetryAfter,
-    TelegramServerError,
 )
 from aiogram.filters import Command
-from aiogram.types import Message, MessageEntity, ReplyParameters
+from aiogram.types import (
+    CallbackQuery,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    Message,
+    MessageEntity,
+    MessageGenerationStopped,
+    MessageOriginChannel,
+    ReplyParameters,
+    User,
+)
 from openai import APIConnectionError, APIError, APIStatusError
 
 from pakko.assistant import AssistantService
-from pakko.assistant.service import CLEARED_NOTICE, PreparedAnswer
+from pakko.assistant.service import CLEARED_NOTICE
 from pakko.config import Settings
 from pakko.llm.client import (
     QUOTA_ERROR_CODES,
@@ -32,7 +35,7 @@ from pakko.llm.client import (
     ModelResponseError,
     WebSearchUnavailable,
 )
-from pakko.memory.repository import SQLiteMemoryRepository
+from pakko.memory.repository import Conversation, LinkedAnswer, SQLiteMemoryRepository
 from pakko.memory.service import MemoryService
 from pakko.request import (
     BusyError,
@@ -41,82 +44,71 @@ from pakko.request import (
     RequestLimitError,
     RequestSlots,
     SpendLimitError,
+    Stage,
     request_id,
 )
-from pakko.telegram.formatting import TelegramChunk, plain_text_fallback, telegram_chunks
+from pakko.search.decision import contains_private_data, unquoted_request
+from pakko.telegram.actions import FOLLOW_UP, register_actions
+from pakko.telegram.albums import Albums
+from pakko.telegram.attachments import (
+    AttachmentTooLarge,
+    _collect_input_attachments,
+    _download_file_bytes,
+)
+from pakko.telegram.commands import register_commands
+from pakko.telegram.delivery import _delete_message_safely, _deliver, _notify
+from pakko.telegram.localization import profile_language, ui
+from pakko.telegram.status import ActiveRequests, RequestStatus, StatusThrottle
 from pakko.telegram.triggers import (
     is_addressed_to_bot,
     normalize_bot_username,
     strip_bot_addressing,
 )
+from pakko.telegram.voice import voice_duration
 
 logger = logging.getLogger(__name__)
-
-START_TEXT = """Пакко помогает искать информацию, проверять факты и собирать краткие исследования.
-
-Что можно спросить:
-- проверь факт и покажи, где могут быть сомнения;
-- найди свежие данные с источниками;
-- сравни варианты и выдели главное;
-- объясни сложную тему простыми словами.
-
-В личном чате просто отправьте вопрос. В группе обратитесь ко мне через @username, Pakko или Пакко.
-"""
-
-HELP_TEXT = """Команды:
-/start - описание возможностей
-/help - справка
-/clear - очистить контекст текущего чата
-/status - состояние памяти текущего чата
-
-Примеры:
-Пакко, проверь этот факт
-@pakkkobot найди свежую статистику рынка игр
-Пакко, сравни эти два подхода
-Пакко, объясни проще
-
-Поддерживаются текст, фото, PDF и простые текстовые файлы.
-В группе очистить общий контекст могут администраторы.
-"""
 
 UNSUPPORTED_MESSAGE_TEXT = (
     "Этот тип сообщения не поддерживается. "
     "Пришлите вопрос текстом, а если вложение важно, кратко опишите его."
 )
 
-SEARCH_STATUS_TEXT = "Ищу и проверяю источники..."
 DEFAULT_ATTACHMENT_PROMPT = "Проанализируй вложение и ответь на основе его содержимого."
-ATTACHMENT_TYPES = {
-    ".pdf": "application/pdf",
-    ".jpg": "image/jpeg",
-    ".jpeg": "image/jpeg",
-    ".png": "image/png",
-    ".webp": "image/webp",
-    ".txt": "text/plain",
-    ".md": "text/markdown",
-    ".csv": "text/csv",
-    ".json": "application/json",
+FORWARD_ACTIONS = {
+    "check": (
+        "Проверить факты",
+        "Check facts",
+        "Проверь существенные факты пересланного материала.",
+    ),
+    "explain": ("Объяснить", "Explain", "Объясни основные идеи пересланного материала."),
+    "summary": ("Пересказать", "Summarize", "Перескажи пересланный материал кратко."),
+    "translate": ("Перевести", "Translate", "Переведи пересланный материал на язык интерфейса."),
 }
 
 
 def _is_allowed(message: Message, settings: Settings) -> bool:
-    user = message.from_user
+    chat_id = message.chat.id if settings.access_mode == "chats" else None
+    return _is_allowed_user(chat_id, message.from_user, settings)
+
+
+def _is_allowed_user(chat_id: int | None, user: User | None, settings: Settings) -> bool:
     if user and (user.is_bot or user.id in settings.blocked_user_ids):
         return False
     if settings.access_mode == "users":
         return user is not None and user.id in settings.allowed_user_ids
     if settings.access_mode == "chats":
-        return message.chat.id in settings.allowed_chat_ids
+        return chat_id in settings.allowed_chat_ids
     return True
 
 
-async def _can_clear(message: Message) -> bool:
+async def _can_clear(message: Message, user_id: int | None = None) -> bool:
     if message.chat.type == "private":
         return True
-    if message.from_user is None or message.bot is None:
+    user_id = user_id or (message.from_user.id if message.from_user else None)
+    if user_id is None or message.bot is None:
         return False
     try:
-        member = await message.bot.get_chat_member(message.chat.id, message.from_user.id)
+        member = await message.bot.get_chat_member(message.chat.id, user_id)
     except TelegramAPIError as exc:
         logger.warning("clear_permission_failed error=%s", type(exc).__name__)
         return False
@@ -146,10 +138,13 @@ def _reply_parameters_for_group(message: Message) -> ReplyParameters | None:
     if message.chat.type == "private":
         return None
 
-    return ReplyParameters(message_id=message.message_id)
+    return ReplyParameters(message_id=message.message_id, allow_sending_without_reply=True)
 
 
 def _reply_context_text(message: Message) -> str | None:
+    quote = getattr(message, "quote", None)
+    if quote and quote.text:
+        return quote.text.strip() or None
     reply = message.reply_to_message
     if not reply:
         return None
@@ -165,6 +160,13 @@ def _message_text(message: Message) -> str:
     return (message.text or message.caption or "").strip()
 
 
+def _forward_context(message: Message) -> str:
+    origin = message.forward_origin
+    if origin is None:
+        return ""
+    return f"{origin.type}, {origin.date.isoformat()}\n{_message_text(message)}"
+
+
 def _message_entities(message: Message) -> list[MessageEntity] | None:
     if message.text is not None:
         return message.entities
@@ -173,124 +175,6 @@ def _message_entities(message: Message) -> list[MessageEntity] | None:
 
 def _has_supported_input(message: Message) -> bool:
     return bool(message.text or message.caption or message.photo or message.document)
-
-
-def _attachment_too_large(file_size: int | None, settings: Settings) -> bool:
-    return file_size is not None and file_size > settings.max_input_file_bytes
-
-
-class AttachmentTooLarge(ValueError):
-    pass
-
-
-class _LimitedBuffer(BytesIO):
-    def __init__(self, limit: int) -> None:
-        super().__init__()
-        self._limit = limit
-
-    def write(self, data: Buffer, /) -> int:
-        if self.tell() + memoryview(data).nbytes > self._limit:
-            raise AttachmentTooLarge()
-        return super().write(data)
-
-
-async def _download_file_bytes(bot: Bot, file_id: str, limit: int) -> bytes:
-    telegram_file = await bot.get_file(file_id)
-    if not telegram_file.file_path:
-        raise ValueError("Telegram file_path is empty")
-    if telegram_file.file_size is not None and telegram_file.file_size > limit:
-        raise AttachmentTooLarge()
-
-    with _LimitedBuffer(limit) as buffer:
-        await bot.download_file(telegram_file.file_path, destination=buffer)
-        if buffer.getbuffer().nbytes > limit:
-            raise AttachmentTooLarge()
-        return buffer.getvalue()
-
-
-def _matches_attachment_type(data: bytes, mime: str) -> bool:
-    if mime == "application/pdf":
-        return data.startswith(b"%PDF-") and b"%%EOF" in data[-1024:]
-    if mime == "image/jpeg":
-        return data.startswith(b"\xff\xd8\xff")
-    if mime == "image/png":
-        return data.startswith(b"\x89PNG\r\n\x1a\n")
-    if mime == "image/webp":
-        return data.startswith(b"RIFF") and data[8:12] == b"WEBP"
-    try:
-        return bool(data) and "\x00" not in data.decode("utf-8-sig")
-    except UnicodeError:
-        return False
-
-
-async def _collect_input_attachments(
-    message: Message,
-    settings: Settings,
-) -> tuple[list[LLMInputAttachment], list[str]]:
-    attachments: list[LLMInputAttachment] = []
-    rejected: list[str] = []
-    bot = cast(Bot, message.bot)
-    remaining = settings.max_attachment_bytes
-
-    photos = message.photo or []
-    document = message.document
-    if int(bool(photos)) + int(bool(document)) > settings.max_attachments:
-        return [], ["Слишком много вложений в одном сообщении."]
-
-    async def add(
-        file_id: str,
-        filename: str,
-        mime: str,
-        size: int | None,
-        width: int | None = None,
-        height: int | None = None,
-    ) -> None:
-        nonlocal remaining
-        limit = min(settings.max_input_file_bytes, remaining)
-        if (
-            limit <= 0
-            or _attachment_too_large(size, settings)
-            or (size is not None and size > limit)
-        ):
-            rejected.append(f"{filename} — превышен лимит размера")
-            return
-        try:
-            data = await _download_file_bytes(bot, file_id, limit)
-        except AttachmentTooLarge:
-            rejected.append(f"{filename} — превышен лимит размера")
-            return
-        if not _matches_attachment_type(data, mime):
-            rejected.append(f"{filename} — содержимое не соответствует формату")
-            return
-        attachments.append(LLMInputAttachment(filename, mime, data, width, height))
-        remaining -= len(data)
-
-    if photos:
-        photo = max(photos, key=lambda item: ((item.file_size or 0), item.width * item.height))
-        await add(
-            photo.file_id,
-            "telegram-photo.jpg",
-            "image/jpeg",
-            photo.file_size,
-            photo.width,
-            photo.height,
-        )
-
-    if document:
-        filename = PurePath(document.file_name or "document").name
-        mime_type = ATTACHMENT_TYPES.get(PurePath(filename).suffix.lower())
-        declared = (document.mime_type or "").split(";", 1)[0].strip().lower()
-        accepted = {"", "application/octet-stream", mime_type}
-        if mime_type in {"application/json", "text/csv", "text/markdown"}:
-            accepted.add("text/plain")
-        if mime_type is None or declared not in accepted:
-            rejected.append(f"{filename} — формат не поддерживается")
-        else:
-            if len(filename) > 220:
-                filename = f"document{PurePath(filename).suffix}"
-            await add(document.file_id, filename, mime_type, document.file_size)
-
-    return attachments, rejected
 
 
 def _format_last_activity(value: datetime | None) -> str:
@@ -327,52 +211,6 @@ def _plural_ru(value: int, one: str, few: str, many: str) -> str:
     return many
 
 
-async def _delete_message_safely(message: Message | None, budget: RequestBudget) -> None:
-    if message is None or budget.remaining() <= 0:
-        return
-    try:
-        async with budget.timeout(cap=0.5):
-            await message.delete()
-    except (TimeoutError, TelegramAPIError) as exc:
-        logger.debug("status_delete_failed error=%s", type(exc).__name__)
-
-
-async def _answer_chunk_safely(
-    message: Message,
-    chunk: TelegramChunk,
-    reply_parameters: ReplyParameters | None,
-    budget: RequestBudget,
-    retries: int,
-    reserve: float = 0,
-) -> str | None:
-    text = chunk.html
-    parse_mode: ParseMode | None = ParseMode.HTML
-    for attempt in range(retries + 1):
-        while True:
-            try:
-                async with budget.timeout(reserve=reserve):
-                    await message.answer(
-                        text, parse_mode=parse_mode, reply_parameters=reply_parameters
-                    )
-                return text if parse_mode is None else None
-            except TelegramBadRequest as exc:
-                if parse_mode is None or "parse entities" not in exc.message.lower():
-                    raise
-                logger.warning("telegram_html_fallback")
-                text, parse_mode = plain_text_fallback(chunk), None
-            except (TelegramRetryAfter, TelegramNetworkError, TelegramServerError) as exc:
-                delay = (
-                    exc.retry_after
-                    if isinstance(exc, TelegramRetryAfter)
-                    else (random.uniform(0, min(2, 0.5 * 2**attempt)))
-                )
-                if attempt >= retries or delay >= budget.remaining() - reserve:
-                    raise
-                await asyncio.sleep(delay)
-                break
-    raise RuntimeError("Telegram retry loop exhausted")
-
-
 def build_router(
     settings: Settings,
     assistant: AssistantService,
@@ -380,85 +218,426 @@ def build_router(
     slots: RequestSlots,
 ) -> Router:
     router = Router()
+    active = ActiveRequests(settings.max_concurrent_requests + settings.max_pending_requests)
+    throttle = StatusThrottle()
+    albums = Albums[Message](
+        wait_seconds=settings.media_group_wait_ms / 1000,
+        limit=max(128, settings.max_pending_requests * 4),
+    )
     router.message.filter(lambda message: _is_allowed(message, settings))
 
-    @router.message(Command("start"))
-    async def start(message: Message) -> None:
-        await message.answer(START_TEXT)
+    async def conversation_for(message: Message, user_id: int | None = None) -> Conversation:
+        personal = message.chat.type != "private" and settings.group_context_mode == "personal"
+        owner = user_id or (message.from_user.id if message.from_user else None)
+        return await repository.conversation(
+            message.chat.id,
+            message.message_thread_id,
+            owner if personal else None,
+            legacy_private=not message.message_thread_id and not personal,
+        )
 
-    @router.message(Command("help"))
-    async def help_command(message: Message) -> None:
-        await message.answer(HELP_TEXT)
+    def language_for(message: Message, conversation: Conversation | None = None) -> str:
+        return (conversation.language if conversation else None) or profile_language(
+            message.from_user.language_code if message.from_user else None,
+            settings.default_ui_language,
+        )
+
+    def callback_allowed(query: CallbackQuery) -> bool:
+        return isinstance(query.message, Message) and _is_allowed_user(
+            query.message.chat.id, query.from_user, settings
+        )
+
+    async def can_manage(message: Message, user_id: int | None) -> bool:
+        return (
+            settings.group_context_mode == "personal"
+            and message.chat.type != "private"
+            and (user_id is not None or message.from_user is not None)
+        ) or await _can_clear(message, user_id)
+
+    register_commands(router, settings, repository, conversation_for, can_manage, callback_allowed)
+
+    async def follow_up(message: Message, user_id: int, name: str, link: LinkedAnswer) -> None:
+        instruction = FOLLOW_UP[name]
+        if "no_search" in link.actions:
+            instruction += " Без веб-поиска."
+        public_target = unquoted_request(link.user_text).strip()
+        if (
+            name == "recheck"
+            and "public_recheck" in link.actions
+            and 0 < len(public_target) <= 900
+            and "[Attachments:" not in link.user_text
+            and not contains_private_data([public_target])
+        ):
+            instruction += f" Используй веб-поиск для проверки публичного вопроса. {public_target}"
+        elif name == "recheck":
+            instruction += " Проверь по доступному контексту без веб-поиска."
+        context = (
+            f"Original request\n{link.user_text[:1300]}\n\nSelected answer\n{link.assistant_text}"
+        )
+        await run_request(
+            message,
+            user_id,
+            instruction,
+            (),
+            context,
+            action=(name, link),
+        )
+
+    register_actions(router, settings, repository, conversation_for, callback_allowed, follow_up)
+
+    @router.stopped_message_generation()
+    async def native_stop(event: MessageGenerationStopped) -> None:
+        if event.chat.type == "private":
+            active.stop(
+                chat_id=event.chat.id, thread_id=event.message_thread_id, draft_id=event.draft_id
+            )
+
+    @router.callback_query(lambda query: bool(query.data and query.data.startswith("stop:")))
+    async def stop_button(query: CallbackQuery) -> None:
+        message = query.message
+        key = (query.data or "").removeprefix("stop:")
+        cancelled = (
+            isinstance(message, Message)
+            and _is_allowed_user(message.chat.id, query.from_user, settings)
+            and key.isascii()
+            and key.isdecimal()
+            and len(key) <= 16
+            and active.stop(
+                chat_id=message.chat.id,
+                thread_id=message.message_thread_id,
+                user_id=query.from_user.id,
+                draft_id=int(key),
+            )
+        )
+        lang = profile_language(query.from_user.language_code, settings.default_ui_language)
+        await query.answer(
+            ui(lang, "Останавливаю…", "Stopping…")
+            if cancelled
+            else ui(lang, "Нет активного запроса.", "No active request.")
+        )
+
+    @router.message(Command("stop"))
+    async def stop_command(message: Message) -> None:
+        conversation = await conversation_for(message)
+        user = message.from_user
+        if user and active.stop(
+            chat_id=message.chat.id,
+            thread_id=message.message_thread_id,
+            user_id=user.id,
+            conversation_id=conversation.context_id,
+        ):
+            return
+        lang = language_for(message, conversation)
+        await message.answer(
+            ui(lang, "Нет активного запроса.", "No active request."),
+            parse_mode=None,
+        )
 
     @router.message(Command("clear"))
     async def clear(message: Message) -> None:
         budget = RequestBudget.start(settings)
         try:
             async with budget.timeout():
-                if await _can_clear(message):
-                    if await repository.clear_chat(
-                        message.chat.id,
+                conversation = await conversation_for(message)
+                lang = language_for(message, conversation)
+                if conversation.owner_id or await _can_clear(message):
+                    if await repository.clear_conversation(
+                        conversation,
                         message_id=message.message_id,
                         dedup_seconds=settings.dedup_retention_seconds,
                     ):
-                        await message.answer(CLEARED_NOTICE, parse_mode=None)
+                        active.invalidate(conversation.context_id)
+                        await message.answer(
+                            ui(lang, CLEARED_NOTICE, "Context cleared."),
+                            parse_mode=None,
+                        )
                 else:
                     await message.answer(
-                        "Очистить общий контекст могут администраторы чата.", parse_mode=None
+                        ui(
+                            lang,
+                            "Очистить общий контекст могут администраторы чата.",
+                            "Only chat admins can clear shared context.",
+                        ),
+                        parse_mode=None,
                     )
         except (SQLiteError, TimeoutError, TelegramAPIError) as exc:
-            await _notify(message, _error_text(exc), budget, _reply_parameters_for_group(message))
+            await _notify(
+                message,
+                _error_text(exc, language_for(message)),
+                budget,
+                _reply_parameters_for_group(message),
+            )
 
     @router.message(Command("status"))
     async def status(message: Message) -> None:
-        chat_status = await repository.status(message.chat.id)
-        last_activity = _format_last_activity(chat_status.last_activity_at)
-        await message.answer(
-            "\n".join(
-                [
-                    "Статус контекста:",
-                    f"- сообщений в памяти: {chat_status.message_count}",
-                    f"- размер summary: {chat_status.summary_chars} символов",
-                    f"- последняя активность: {last_activity}",
-                    "\nЧтобы начать с чистого листа, отправьте /clear.",
-                ]
+        conversation = await conversation_for(message)
+        chat_status = await repository.status(conversation.context_id)
+        lang = language_for(message, conversation)
+        ttl = conversation.effective_ttl(settings)
+        stamp = chat_status.last_activity_at
+        last_activity = (
+            _format_last_activity(stamp)
+            if lang == "ru"
+            else (stamp.astimezone(UTC).strftime("%Y-%m-%d %H:%M UTC") if stamp else "none")
+        )
+        memory = (
+            ui(lang, "приватный режим", "private mode")
+            if not ttl
+            else ui(
+                lang,
+                f"{ttl // 60} мин",
+                f"{ttl // 60} min",
             )
         )
+        search_mode = conversation.search if settings.enable_web_search else "off"
+        search = {
+            "auto": ui(lang, "автоматически", "automatic"),
+            "always": ui(lang, "когда допустимо", "whenever allowed"),
+            "off": ui(lang, "отключён", "off"),
+        }[search_mode]
+        detail = {
+            "auto": ui(lang, "автоматически", "automatic"),
+            "brief": ui(lang, "кратко", "brief"),
+            "detailed": ui(lang, "подробно", "detailed"),
+        }[conversation.detail]
+        await message.answer(
+            ui(
+                lang,
+                f"Текущий диалог\nПамять — {memory}\nПоследняя активность — {last_activity}\n"
+                f"Веб-поиск — {search}\nДетализация — {detail}",
+                f"Current conversation\nMemory — {memory}\nLast active — {last_activity}\n"
+                f"Web search — {search}\nDetail — {detail}",
+            ),
+            parse_mode=None,
+        )
 
-    @router.message(_has_supported_input)
-    async def supported_message(message: Message) -> None:
-        text = _message_text(message)
-        if message.chat.type != "private" and not (
-            is_addressed_to_bot(
-                text,
-                settings.telegram_bot_username,
-                _message_entities(message),
+    @router.callback_query(lambda query: bool(query.data and query.data.startswith("forward:")))
+    async def forward_action(query: CallbackQuery) -> None:
+        key = (query.data or "").removeprefix("forward:")
+        prompt = query.message
+        origin = prompt.reply_to_message if isinstance(prompt, Message) else None
+        if (
+            key not in FORWARD_ACTIONS
+            or not callback_allowed(query)
+            or not isinstance(prompt, Message)
+            or not origin
+            or not origin.forward_origin
+            or not origin.from_user
+            or origin.from_user.id != query.from_user.id
+            or origin.chat.id != prompt.chat.id
+            or origin.message_thread_id != prompt.message_thread_id
+        ):
+            await query.answer()
+            return
+        await query.answer()
+        conversation = await conversation_for(origin, query.from_user.id)
+        lang = language_for(origin, conversation)
+        instruction = FORWARD_ACTIONS[key][2]
+        if key == "translate":
+            instruction = ui(
+                lang,
+                "Переведи пересланный материал на русский.",
+                "Translate the forwarded material into English.",
             )
-            or _is_reply_to_bot(message, settings.telegram_bot_username)
+        if key == "check" and isinstance(origin.forward_origin, MessageOriginChannel):
+            source = origin.forward_origin
+            username = source.chat.username
+            if username and username.isascii() and username.replace("_", "").isalnum():
+                instruction = (
+                    "Проверь факты в публичной публикации. Используй веб-поиск. "
+                    f"https://t.me/{username}/{source.message_id}"
+                )
+        await run_request(
+            origin, query.from_user.id, instruction, (origin,), _forward_context(origin)
+        )
+
+    @router.message(
+        lambda message: (
+            _has_supported_input(message)
+            or (settings.enable_voice_messages and bool(message.voice))
+        )
+    )
+    async def supported_message(message: Message) -> None:
+        received = monotonic()
+        user_id = message.from_user.id if message.from_user else message.chat.id
+        album_id = message.media_group_id if settings.enable_media_groups else None
+        batch: tuple[Message, ...] = (message,)
+        if album_id:
+            collected = await albums.collect(
+                (message.chat.id, message.message_thread_id or 0, album_id, user_id),
+                message.message_id,
+                message,
+            )
+            if not collected:
+                return
+            batch = collected
+            message = next((part for part in batch if _message_text(part)), batch[0])
+            logger.info("telegram_album_items=%d", len(batch))
+        if message.chat.type != "private" and not any(
+            _is_reply_to_bot(part, settings.telegram_bot_username)
+            or (
+                not part.forward_origin
+                and is_addressed_to_bot(
+                    _message_text(part), settings.telegram_bot_username, _message_entities(part)
+                )
+            )
+            for part in batch
         ):
             return
 
+        text = "\n".join(
+            filter(None, (_message_text(part) for part in batch if not part.forward_origin))
+        )
+        if any(
+            entity.type == "bot_command" and entity.offset == 0
+            for entity in (_message_entities(message) or ())
+        ):
+            return
         user_text = strip_bot_addressing(text, settings.telegram_bot_username).strip()
-        reply_parameters = _reply_parameters_for_group(message)
+        forwarded = [_forward_context(part) for part in batch if part.forward_origin]
+        reply_context = "\n\n".join(forwarded) or None
+        if forwarded and not user_text:
+            lang = language_for(message, await conversation_for(message))
+            if len(batch) == 1:
+                options = [
+                    InlineKeyboardButton(text=ui(lang, ru, en), callback_data=f"forward:{key}")
+                    for key, (ru, en, _) in FORWARD_ACTIONS.items()
+                ]
+                await message.answer(
+                    ui(
+                        lang,
+                        "Что сделать с этим сообщением?",
+                        "What should I do with this message?",
+                    ),
+                    parse_mode=None,
+                    reply_parameters=ReplyParameters(message_id=message.message_id),
+                    reply_markup=InlineKeyboardMarkup(inline_keyboard=[options[:2], options[2:]]),
+                )
+                return
+            user_text = ui(
+                lang,
+                "Кратко перескажи пересланное сообщение. Отметь, что требует проверки.",
+                "Summarize the forwarded message and point out any claims that need checking.",
+            )
         if MemoryService.is_clear_intent(user_text):
             await clear(message)
             return
+        await run_request(
+            message,
+            user_id,
+            user_text,
+            batch,
+            reply_context,
+            album_id=album_id,
+            received=received,
+        )
+
+    async def run_request(
+        message: Message,
+        user_id: int,
+        user_text: str,
+        batch: tuple[Message, ...],
+        reply_context: str | None,
+        *,
+        album_id: str | None = None,
+        action: tuple[str, LinkedAnswer] | None = None,
+        received: float | None = None,
+    ) -> None:
+        started = monotonic() if received is None else received
+        reply_parameters = (
+            ReplyParameters(message_id=message.message_id, allow_sending_without_reply=True)
+            if action
+            else _reply_parameters_for_group(message)
+        )
         token = request_id.set(uuid4().hex)
-        user_id = message.from_user.id if message.from_user else message.chat.id
         budget = RequestBudget.start(settings, user_id=user_id)
+        budget.deadline -= monotonic() - started
         notice_reserve = min(1.0, budget.remaining() / 10)
+        request = None
+        progress = None
+        lang = language_for(message)
         try:
+            async with budget.timeout(reserve=notice_reserve):
+                conversation = await conversation_for(message, user_id)
+            lang = language_for(message, conversation)
+            task = asyncio.current_task()
+            assert task is not None
+            request = active.add(
+                message.chat.id,
+                message.message_thread_id,
+                conversation.context_id,
+                user_id,
+                0 if action else message.message_id,
+                task,
+            )
+            if request is None:
+                return
+            streaming = settings.telegram_streaming_mode != "off" and conversation.streaming
+            progress = RequestStatus(
+                message,
+                request,
+                budget,
+                settings,
+                throttle,
+                lang,
+                rich=conversation.rich,
+                drafts=streaming,
+                started_at=started,
+            )
+            budget.progress = progress.report
+            budget.stream_responses = streaming
+            if (
+                streaming
+                and settings.telegram_streaming_mode == "safe"
+                and message.chat.type == "private"
+            ):
+                budget.preview = progress.offer_preview
+            budget.report(Stage.ACCEPTED)
+            logger.info("request_accepted_ms=%.0f", (monotonic() - started) * 1000)
+            wait_started = monotonic()
             async with (
                 budget.timeout(reserve=notice_reserve),
-                slots.acquire(message.chat.id, user_id, budget),
+                slots.acquire(conversation.context_id, user_id, budget),
             ):
+                logger.info("request_queue_ms=%.0f", (monotonic() - wait_started) * 1000)
+                if not await repository.conversation_is_current(conversation):
+                    return
+                original_reply = message.reply_to_message
+                if not action and (
+                    not original_reply
+                    or not _is_reply_to_bot(message, settings.telegram_bot_username)
+                    or await repository.has_receipt(
+                        conversation,
+                        user_id,
+                        original_reply.message_id,
+                        settings,
+                    )
+                ):
+                    reply_context = (
+                        "\n\n".join(filter(None, (reply_context, _reply_context_text(message))))
+                        or None
+                    )
                 if len(user_text) > settings.max_user_message_chars:
                     raise RequestLimitError("Message is too long")
-                if not user_text and not (message.photo or message.document):
-                    await _notify(message, "Слушаю. Задайте вопрос.", budget, reply_parameters)
+                if not user_text and not any(
+                    part.photo or part.document or part.voice for part in batch
+                ):
+                    await _notify(
+                        message,
+                        ui(lang, "Слушаю. Задайте вопрос.", "Send me a question."),
+                        budget,
+                        reply_parameters,
+                    )
                     return
                 if not await repository.admit_message(
-                    message.chat.id, message.message_id, user_id, settings
+                    message.chat.id,
+                    0 if action else message.message_id,
+                    user_id,
+                    settings,
+                    album=(message.message_thread_id or 0, album_id) if album_id else None,
+                    action=(action[1].link_id, action[0], conversation.context_id)
+                    if action
+                    else None,
                 ):
                     logger.info("duplicate_message")
                     return
@@ -470,15 +649,47 @@ def build_router(
                     assistant,
                     budget,
                     notice_reserve,
+                    conversation,
+                    progress,
+                    repository,
+                    batch=batch,
+                    reply_context=reply_context,
+                    language=lang,
+                    action=action,
+                )
+        except asyncio.CancelledError:
+            if request is None or request.cancelled_at is None:
+                raise
+            logger.info("request_cancelled_ms=%.0f", (monotonic() - request.cancelled_at) * 1000)
+            if progress is not None:
+                await progress.stop()
+            if not request.quiet:
+                await _notify(
+                    message,
+                    ui(lang, "Генерация остановлена.", "Generation stopped."),
+                    budget,
+                    reply_parameters,
                 )
         except Exception as exc:
             logger.warning("request_failed error=%s", type(exc).__name__)
-            await _notify(message, _error_text(exc), budget, reply_parameters)
+            await _notify(message, _error_text(exc, lang), budget, reply_parameters)
         finally:
+            if progress is not None:
+                await progress.stop()
+                await _delete_message_safely(progress.status_message, budget)
+            if request is not None:
+                active.remove(request)
+            logger.info("request_total_ms=%.0f", (monotonic() - started) * 1000)
             request_id.reset(token)
 
     @router.message()
     async def unsupported_message(message: Message) -> None:
+        if (
+            message.forum_topic_created
+            or message.forum_topic_closed
+            or message.forum_topic_reopened
+        ):
+            return
         caption = (message.caption or "").strip()
         if message.chat.type != "private" and not (
             is_addressed_to_bot(
@@ -491,21 +702,15 @@ def build_router(
             return
 
         await message.answer(
-            UNSUPPORTED_MESSAGE_TEXT,
+            ui(
+                language_for(message),
+                UNSUPPORTED_MESSAGE_TEXT,
+                "I can't read this message type. Send your question as text.",
+            ),
             reply_parameters=_reply_parameters_for_group(message),
         )
 
     return router
-
-
-async def _notify(
-    message: Message, text: str, budget: RequestBudget, reply: ReplyParameters | None
-) -> None:
-    try:
-        async with budget.timeout(cap=2):
-            await message.answer(text, parse_mode=None, reply_parameters=reply)
-    except (TimeoutError, TelegramAPIError) as exc:
-        logger.info("telegram_notice_failed error=%s", type(exc).__name__)
 
 
 async def _process_message(
@@ -516,131 +721,224 @@ async def _process_message(
     assistant: AssistantService,
     budget: RequestBudget,
     notice_reserve: float,
+    conversation: Conversation,
+    progress: RequestStatus,
+    repository: SQLiteMemoryRepository,
+    *,
+    batch: tuple[Message, ...],
+    reply_context: str | None = None,
+    language: str,
+    action: tuple[str, LinkedAnswer] | None = None,
 ) -> None:
+    if any(part.photo for part in batch):
+        budget.report(Stage.IMAGE)
+    elif any(part.document for part in batch):
+        budget.report(Stage.DOCUMENT)
+    attachments: list[LLMInputAttachment] = []
+    rejected: list[str] = []
+    remaining = settings.max_attachment_bytes
     try:
-        attachments, rejected = await _collect_input_attachments(message, settings)
+        for index, part in enumerate(batch, 1):
+            if not (part.document or part.photo):
+                continue
+            if len(attachments) >= settings.max_attachments:
+                rejected.append(
+                    ui(
+                        language,
+                        f"Вложение {index} — превышен лимит количества",
+                        f"Attachment {index} — attachment count limit reached",
+                    )
+                )
+                continue
+            collected, issues = await _collect_input_attachments(
+                part,
+                settings,
+                byte_limit=remaining,
+                language=language,
+            )
+            attachments.extend(collected)
+            remaining -= sum(len(item.data) for item in collected)
+            rejected.extend(issues)
     except (TelegramAPIError, ValueError) as exc:
         logger.warning("attachment_download_failed error=%s", type(exc).__name__)
         await _notify(
-            message, "Не удалось скачать вложение. Попробуйте отправить его ещё раз.", budget, reply
-        )
-        return
-    if rejected:
-        await _notify(message, "Вложения пропущены.\n" + "\n".join(rejected), budget, reply)
-        if not attachments:
-            return
-    user_text = user_text or DEFAULT_ATTACHMENT_PROMPT
-    reply_context = _reply_context_text(message)
-    status_message: Message | None = None
-
-    async def show_search_status() -> None:
-        nonlocal status_message
-        try:
-            async with budget.timeout(cap=1):
-                status_message = await message.answer(SEARCH_STATUS_TEXT, reply_parameters=reply)
-        except (TelegramAPIError, TimeoutError) as exc:
-            logger.debug("search_status_failed error=%s", type(exc).__name__)
-
-    try:
-        prepared = await assistant.prepare_answer(
-            message.chat.id,
-            user_text,
-            reply_context=reply_context,
-            attachments=attachments,
-            budget=budget,
-            on_search_required=show_search_status,
-        )
-        delivery_start = monotonic()
-        try:
-            await _deliver(message, reply, settings, assistant, prepared, budget, notice_reserve)
-        finally:
-            logger.info("answer_delivery_ms=%.0f", (monotonic() - delivery_start) * 1_000)
-    finally:
-        await _delete_message_safely(status_message, budget)
-
-
-async def _deliver(
-    message: Message,
-    reply: ReplyParameters | None,
-    settings: Settings,
-    assistant: AssistantService,
-    answer: PreparedAnswer,
-    budget: RequestBudget,
-    notice_reserve: float,
-) -> None:
-    delivered: list[str] = []
-    completed = False
-    failed = False
-    used_plain_fallback = False
-    chat_id = message.chat.id
-    history_reserve = min(1.0, budget.remaining() / 4)
-    try:
-        for chunk in telegram_chunks(answer.text):
-            async with budget.timeout(reserve=notice_reserve + history_reserve):
-                if not await assistant.is_current(chat_id, answer):
-                    return
-                fallback_text = await _answer_chunk_safely(
-                    message,
-                    chunk,
-                    reply,
-                    budget,
-                    settings.telegram_delivery_retries,
-                    notice_reserve + history_reserve,
-                )
-            used_plain_fallback |= fallback_text is not None
-            delivered.append(fallback_text if fallback_text is not None else chunk.plain)
-        completed = bool(delivered)
-    except (TelegramAPIError, TimeoutError) as exc:
-        if not delivered:
-            raise
-        failed = True
-        logger.warning(
-            "telegram_partial_delivery chunks=%s error=%s", len(delivered), type(exc).__name__
-        )
-    finally:
-        if delivered:
-            if completed and not used_plain_fallback:
-                text = answer.text
-            else:
-                text = "\n".join(delivered) if used_plain_fallback else "".join(delivered)
-            try:
-                async with budget.timeout(reserve=notice_reserve):
-                    await assistant.record_delivery(chat_id, answer, text, partial=not completed)
-            except (TimeoutError, SQLiteError) as exc:
-                logger.warning("answer_history_write_failed error=%s", type(exc).__name__)
-    if failed:
-        await _notify(
             message,
-            "Доставлена только часть ответа. Остальные части отправить не удалось.",
+            ui(
+                language,
+                "Не удалось скачать вложение. Отправьте его ещё раз.",
+                "Could not download the attachment. Send it again.",
+            ),
             budget,
             reply,
         )
+        return
+    if rejected:
+        heading = ui(language, "Вложения пропущены.", "Some attachments were skipped.")
+        await _notify(message, heading + "\n" + "\n".join(rejected), budget, reply)
+        if not attachments:
+            return
+    if message.voice and settings.enable_voice_messages:
+        voice = message.voice
+        try:
+            if not 0 < voice.duration <= settings.max_voice_duration_seconds or (
+                voice.file_size is not None and voice.file_size > settings.max_voice_file_bytes
+            ):
+                raise AttachmentTooLarge("Voice metadata exceeds configured limits")
+            bot = cast(Bot, message.bot)
+            data = await _download_file_bytes(bot, voice.file_id, settings.max_voice_file_bytes)
+            duration = max(voice_duration(data), voice.duration)
+            if duration > settings.max_voice_duration_seconds:
+                raise AttachmentTooLarge("Voice exceeds configured duration")
+        except ValueError:
+            await _notify(
+                message,
+                ui(
+                    language,
+                    "Не удалось прочитать запись. Пришлите короткое голосовое сообщение.",
+                    "Could not read the recording. Try sending a short voice message.",
+                ),
+                budget,
+                reply,
+            )
+            return
+        transcript = await assistant.transcribe_voice(data, duration, budget)
+        del data
+        if not transcript:
+            await _notify(
+                message,
+                ui(language, "Речь не удалось распознать.", "No speech could be transcribed."),
+                budget,
+                reply,
+            )
+            return
+        if message.forward_origin or user_text:
+            reply_context = "\n\n".join(filter(None, (reply_context, transcript)))
+            user_text = user_text or ui(
+                language,
+                "Кратко перескажи пересланную запись.",
+                "Summarize the forwarded recording.",
+            )
+        else:
+            user_text = transcript
+    user_text = user_text or ui(
+        language,
+        DEFAULT_ATTACHMENT_PROMPT,
+        "Analyze the attachment and answer based on its contents.",
+    )
+    prompt_conversation = conversation
+    if action and (action[0] == "shorter" or "no_search" in action[1].actions):
+        prompt_conversation = replace(conversation, search="off")
+    prepared = await assistant.prepare_answer(
+        conversation.context_id,
+        user_text,
+        reply_context=reply_context,
+        attachments=attachments,
+        budget=budget,
+        conversation=prompt_conversation,
+    )
+    if action and action[0] == "shorter" and action[1].sources and prepared.user_text:
+        label = ui(language, "Источники исходного ответа", "Sources from the original answer")
+        source_lines = "\n".join(f"- {url}" for _, url in action[1].sources[:8])
+        prepared = replace(prepared, text=f"{prepared.text}\n\n{label}\n{source_lines}")
+    if not await repository.conversation_is_current(conversation):
+        return
+    budget.report(Stage.READY)
+    await progress.stop()
+    delivery_start = monotonic()
+    try:
+        await _deliver(
+            message,
+            reply,
+            settings,
+            assistant,
+            prepared,
+            budget,
+            notice_reserve,
+            conversation=conversation,
+            language=language,
+            repository=repository,
+            progress=progress,
+        )
+    finally:
+        logger.info("answer_delivery_ms=%.0f", (monotonic() - delivery_start) * 1_000)
 
 
-def _error_text(exc: Exception) -> str:
+def _error_text(exc: Exception, lang: str) -> str:
     if isinstance(exc, BusyError):
-        return "Сейчас слишком много запросов. Попробуйте чуть позже."
+        return ui(
+            lang,
+            "Сейчас слишком много запросов. Попробуйте чуть позже.",
+            "Too many requests right now. Try again shortly.",
+        )
     if isinstance(exc, RateLimitError):
-        return "Достигнут лимит запросов. Попробуйте позже."
+        return ui(
+            lang,
+            "Достигнут лимит запросов. Попробуйте позже.",
+            "You reached the request limit. Try again later.",
+        )
     if isinstance(exc, SpendLimitError):
-        return "Достигнут бюджет обработки запросов. Попробуйте в следующем расчётном периоде."
+        return ui(
+            lang,
+            "Достигнут бюджет запросов. Попробуйте в следующем расчётном периоде.",
+            "The request budget has been reached. Try in the next billing period.",
+        )
     if isinstance(exc, RequestLimitError):
-        return "Запрос превышает лимит контекста или обработки. Сократите его и попробуйте снова."
+        return ui(
+            lang,
+            "Запрос превышает лимит обработки. Сократите его и попробуйте снова.",
+            "This request exceeds the processing limit. Shorten it and try again.",
+        )
     if isinstance(exc, TimeoutError):
-        return "Время ожидания истекло. Попробуйте сократить запрос или отправить его позже."
+        return ui(
+            lang,
+            "Время ожидания истекло. Сократите запрос или попробуйте позже.",
+            "The request timed out. Shorten it or try again later.",
+        )
     if isinstance(exc, APIStatusError):
         if exc.code in QUOTA_ERROR_CODES:
-            return "Провайдер исчерпал квоту обработки запросов. Попробуйте позже."
+            return ui(
+                lang,
+                "Провайдер исчерпал квоту. Попробуйте позже.",
+                "The provider's quota is exhausted. Try again later.",
+            )
         if exc.status_code in {401, 403, 404}:
-            return "Сервису не удалось получить доступ к модели. Сообщите администратору бота."
+            return ui(
+                lang,
+                "Модель недоступна. Сообщите администратору бота.",
+                "The model is inaccessible. Contact the bot administrator.",
+            )
         if exc.status_code in {400, 422}:
-            return "Модель отклонила параметры запроса или формат вложения."
+            return ui(
+                lang,
+                "Модель отклонила запрос или формат вложения.",
+                "The model rejected the request or attachment format.",
+            )
     if isinstance(exc, WebSearchUnavailable):
-        return "Интернет-проверка сейчас недоступна. Попробуйте позже."
+        return ui(
+            lang,
+            "Интернет-проверка сейчас недоступна. Попробуйте позже.",
+            "Web verification is temporarily unavailable.",
+        )
     if isinstance(exc, (APIConnectionError, APIError, ModelResponseError)):
-        return "Сервис модели временно недоступен. Попробуйте позже."
+        return ui(
+            lang,
+            "Сервис модели временно недоступен. Попробуйте позже.",
+            "The model service is temporarily unavailable. Try again later.",
+        )
     if isinstance(exc, SQLiteError):
-        return "Не удалось обратиться к памяти чата. Попробуйте позже."
+        return ui(
+            lang,
+            "Память диалога временно недоступна. Попробуйте позже.",
+            "Conversation memory is temporarily unavailable. Try again later.",
+        )
     if isinstance(exc, TelegramAPIError):
-        return "Не удалось доставить ответ через Telegram. Попробуйте позже."
-    return "Не удалось обработать запрос. Попробуйте ещё раз позже."
+        return ui(
+            lang,
+            "Не удалось доставить ответ через Telegram. Попробуйте позже.",
+            "Telegram could not deliver the answer. Try again later.",
+        )
+    return ui(
+        lang,
+        "Не удалось обработать запрос. Попробуйте ещё раз позже.",
+        "The request could not be completed. Try again later.",
+    )

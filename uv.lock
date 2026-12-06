@@ -1229,6 +1229,7 @@ source = { editable = "." }
 dependencies = [
     { name = "aiogram" },
     { name = "aiosqlite" },
+    { name = "markdown-it-py" },
     { name = "openai" },
     { name = "pydantic" },
     { name = "pydantic-settings" },
@@ -1247,6 +1248,7 @@ dev = [
 requires-dist = [
     { name = "aiogram", specifier = ">=3.34.0,<4" },
     { name = "aiosqlite", specifier = ">=0.22.1,<1" },
+    { name = "markdown-it-py", specifier = ">=4.3.0,<5" },
     { name = "mypy", marker = "extra == 'dev'", specifier = ">=2.4.1" },
     { name = "openai", specifier = ">=3.65.0,<4" },
     { name = "pip-audit", marker = "extra == 'dev'", specifier = "==2.10.0" },

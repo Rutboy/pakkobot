@@ -8,6 +8,7 @@ from typing import Any
 from aiogram import Bot, Dispatcher
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
+from aiogram.exceptions import TelegramAPIError
 from aiogram.methods import GetUpdates, TelegramMethod
 
 from pakko.assistant import AssistantService
@@ -16,6 +17,7 @@ from pakko.llm import OpenAIResponsesClient
 from pakko.memory import MemoryService, SQLiteMemoryRepository
 from pakko.request import RequestSlots
 from pakko.summarization import SummarizationService
+from pakko.telegram.commands import set_commands
 from pakko.telegram.handlers import build_router
 
 logger = logging.getLogger(__name__)
@@ -68,6 +70,11 @@ async def run_bot(settings: Settings) -> None:
         ) as bot:
             if heartbeat:
                 bot.session.middleware(record_poll)
+            try:
+                async with asyncio.timeout(5):
+                    await set_commands(bot, settings)
+            except (TimeoutError, TelegramAPIError) as exc:
+                logger.warning("telegram_command_registration_failed error=%s", type(exc).__name__)
             await dispatcher.start_polling(
                 bot,
                 allowed_updates=dispatcher.resolve_used_update_types(),

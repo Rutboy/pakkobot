@@ -11,13 +11,13 @@ from sqlite3 import Error as SQLiteError
 from typing import Any, Protocol, TypeVar
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
-from openai import APIConnectionError, APIStatusError, AsyncOpenAI
+from openai import APIConnectionError, APIError, APIStatusError, AsyncOpenAI
 from pydantic import BaseModel
 
 from pakko.config import ReasoningEffort, Settings
 from pakko.llm.context import estimate_messages
 from pakko.llm.evidence import EvidenceBundle, extract_evidence
-from pakko.request import RequestBudget, RequestLimitError
+from pakko.request import RequestBudget, RequestLimitError, Stage
 from pakko.search.decision import SearchPolicy, supported_effort
 
 logger = logging.getLogger(__name__)
@@ -41,9 +41,18 @@ class ModelResponseError(Exception):
     """The provider returned an unusable response status."""
 
 
+class StreamInterrupted(ModelResponseError):
+    """The connection ended without a terminal Responses API event."""
+
+
 class CostLedger(Protocol):
     async def reserve_cost(
-        self, user_id: int | None, estimate_usd: float, settings: Settings
+        self,
+        user_id: int | None,
+        estimate_usd: float,
+        settings: Settings,
+        *,
+        operation: str = "responses",
     ) -> int: ...
 
     async def settle_cost(self, reservation: int, usage: "LLMUsage") -> None: ...
@@ -125,6 +134,53 @@ class OpenAIResponsesClient:
 
     async def close(self) -> None:
         await self._client.close()
+
+    async def transcribe_voice(
+        self,
+        audio: bytes,
+        duration_seconds: float,
+        budget: RequestBudget,
+    ) -> str:
+        settings = self._settings
+        if (
+            not settings.enable_voice_messages
+            or not 0 < duration_seconds <= (settings.max_voice_duration_seconds)
+            or len(audio) > settings.max_voice_file_bytes
+        ):
+            raise RequestLimitError("Voice exceeds configured limits")
+        # A transcription and its subsequent answer share the request's paid calls.
+        if budget.calls_left < 2:
+            raise RequestLimitError("No call budget left to answer after transcription")
+        budget.begin_call()
+        timeout = min(
+            settings.transcription_timeout_seconds,
+            budget.require_time(reserve=settings.telegram_delivery_reserve_seconds),
+        )
+        cost = math.ceil(duration_seconds) * settings.transcription_price_usd_per_minute / 60
+        if self._ledger is None:
+            raise RuntimeError("Transcription requires a cost ledger")
+        reservation = await self._ledger.reserve_cost(
+            budget.user_id, cost, settings, operation="transcription"
+        )
+        budget.reserved_unknown_cost_usd += cost
+        budget.provider_attempts += 1
+        budget.report(Stage.TRANSCRIPTION)
+        async with budget.timeout(reserve=settings.telegram_delivery_reserve_seconds, cap=timeout):
+            transcript = await self._client.audio.transcriptions.create(
+                model=settings.transcription_model,
+                file=("voice.ogg", audio, "audio/ogg"),
+                response_format="json",
+                timeout=timeout,
+            )
+        budget.estimated_cost_usd += cost
+        budget.reserved_unknown_cost_usd -= cost
+        try:
+            async with budget.timeout(cap=0.5):
+                await self._ledger.settle_cost(reservation, LLMUsage(estimated_cost_usd=cost))
+        except (SQLiteError, TimeoutError) as exc:
+            logger.warning("transcription_settlement_failed error=%s", type(exc).__name__)
+        logger.info("transcription_complete duration_s=%.1f cost_usd=%.6f", duration_seconds, cost)
+        return transcript.text.strip()
 
     async def create_response(
         self,
@@ -372,11 +428,23 @@ class OpenAIResponsesClient:
                 budget.provider_attempts += 1
                 budget.reserved_unknown_cost_usd += estimate
                 async with asyncio.timeout(duration):
-                    response = await self._client.responses.create(**options, timeout=duration)
+                    if budget.progress is None or not budget.stream_responses or "text" in options:
+                        if "text" not in options:
+                            budget.report(Stage.GENERATION)
+                        response = await self._client.responses.create(**options, timeout=duration)
+                    else:
+                        response = await self._stream_response(options, duration, budget)
             except asyncio.CancelledError:
+                budget.output_left -= max_output
+                budget.tools_left -= max_tools
                 logger.info("openai_attempt attempt=%s status=cancelled usage=unknown", attempt + 1)
                 raise
-            except (TimeoutError, APIConnectionError, APIStatusError) as exc:
+            except (
+                TimeoutError,
+                APIError,
+                StreamInterrupted,
+                WebSearchUnavailable,
+            ) as exc:
                 if self._may_have_run(exc):
                     budget.output_left -= max_output
                     budget.tools_left -= max_tools
@@ -447,6 +515,51 @@ class OpenAIResponsesClient:
             return response, usage
         raise RuntimeError("OpenAI response retry loop exhausted")
 
+    async def _stream_response(
+        self, options: dict[str, Any], duration: float, budget: RequestBudget
+    ) -> Any:
+        budget.report(Stage.GENERATION)
+        budget.report_preview(None)
+        first_delta = True
+        prefix = ""
+        preview_block: tuple[int, int] | None = None
+        preview_sent = False
+        stream = await self._client.responses.create(**options, timeout=duration, stream=True)
+        async with stream:
+            async for event in stream:
+                match event.type:
+                    case "response.output_text.delta":
+                        if first_delta:
+                            budget.report(Stage.FIRST_DELTA)
+                            first_delta = False
+                        validate = budget.preview_validator
+                        if validate is not None and not preview_sent and len(prefix) < 64:
+                            block = (event.output_index, event.content_index)
+                            if preview_block is None:
+                                preview_block = block
+                            if block != preview_block:
+                                continue
+                            prefix += event.delta[: 64 - len(prefix)]
+                            approved = validate(prefix)
+                            if approved is not None:
+                                budget.report_preview(approved)
+                                preview_sent = True
+                    case (
+                        "response.web_search_call.in_progress"
+                        | "response.web_search_call.searching"
+                    ):
+                        budget.report(Stage.SEARCH)
+                    case "response.web_search_call.completed":
+                        budget.report(Stage.GENERATION)
+                    case "response.completed" | "response.incomplete" | "response.failed":
+                        return event.response
+                    case "error":
+                        if event.code in SEARCH_ERROR_CODES:
+                            raise WebSearchUnavailable()
+                        break
+        # A partial output can never substitute for the terminal response and usage.
+        raise StreamInterrupted("Responses stream ended before its terminal event")
+
     def _estimate_attempt_cost(self, max_output: int, max_tools: int) -> float:
         settings = self._settings
         estimated_input = (
@@ -463,7 +576,7 @@ class OpenAIResponsesClient:
 
     @staticmethod
     def _is_retryable_error(exc: Exception) -> bool:
-        if isinstance(exc, (APIConnectionError, TimeoutError)):
+        if isinstance(exc, (APIConnectionError, TimeoutError, StreamInterrupted)):
             return True
         if isinstance(exc, APIStatusError):
             if (
