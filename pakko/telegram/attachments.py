@@ -7,11 +7,14 @@ from aiogram import Bot
 from aiogram.types import Message
 
 from pakko.config import Settings
+from pakko.documents import DOCX_MIME, MAX_OFFICE_BYTES, OFFICE_TYPES, XLSX_MIME
 from pakko.llm.client import LLMInputAttachment
 from pakko.telegram.localization import ui
 
 ATTACHMENT_TYPES = {
     ".pdf": "application/pdf",
+    ".docx": DOCX_MIME,
+    ".xlsx": XLSX_MIME,
     ".jpg": "image/jpeg",
     ".jpeg": "image/jpeg",
     ".png": "image/png",
@@ -57,6 +60,8 @@ async def _download_file_bytes(bot: Bot, file_id: str, limit: int) -> bytes:
 
 
 def _matches_attachment_type(data: bytes, mime: str) -> bool:
+    if mime in OFFICE_TYPES:
+        return data.startswith(b"PK\x03\x04")
     if mime == "application/pdf":
         return data.startswith(b"%PDF-") and b"%%EOF" in data[-1024:]
     if mime == "image/jpeg":
@@ -98,6 +103,8 @@ async def _collect_input_attachments(
     ) -> None:
         nonlocal remaining
         limit = min(settings.max_input_file_bytes, remaining)
+        if mime in OFFICE_TYPES:
+            limit = min(limit, MAX_OFFICE_BYTES)
         size_error = ui(language, "превышен лимит размера", "file size limit exceeded")
         if (
             limit <= 0
@@ -140,7 +147,11 @@ async def _collect_input_attachments(
         accepted = {"", "application/octet-stream", mime_type}
         if mime_type in {"application/json", "text/csv", "text/markdown"}:
             accepted.add("text/plain")
-        if mime_type is None or declared not in accepted:
+        if (
+            mime_type is None
+            or declared not in accepted
+            or (mime_type in OFFICE_TYPES and not settings.enable_structured_documents)
+        ):
             reason = ui(language, "формат не поддерживается", "unsupported format")
             rejected.append(f"{filename} — {reason}")
         else:

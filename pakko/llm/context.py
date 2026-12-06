@@ -35,7 +35,13 @@ def estimate_context_tokens(text: str) -> int:
 def estimate_messages(messages: list[dict[str, Any]]) -> int:
     total = 0
     for message in messages:
-        content = message["content"]
+        if "content" not in message and message.get("type") == "reasoning":
+            # Encrypted reasoning is provider state, rather than user-supplied prose.
+            total += MESSAGE_OVERHEAD
+            continue
+        content = message.get("content")
+        if content is None:
+            content = json.dumps(message, ensure_ascii=False)
         if isinstance(content, list):
             content = "".join(item.get("text", "") for item in content)
         total += MESSAGE_OVERHEAD + estimate_text_tokens(content)

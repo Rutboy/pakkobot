@@ -49,6 +49,21 @@ class Settings(BaseSettings):
     max_total_output_tokens: int = Field(default=18_000, ge=16)
     max_tool_calls: int = Field(default=5, ge=1)
     max_tool_calls_per_attempt: int = Field(default=3, ge=1)
+    enable_exact_tools: bool = True
+    enable_structured_documents: bool = True
+    document_retention_seconds: int = Field(default=0, ge=0, le=3600)
+    enable_code_interpreter: bool = False
+    code_container_price_usd: float = Field(default=0.03, ge=0.03, le=5)
+    code_max_input_bytes: int = Field(default=2_000_000, ge=1024, le=4_000_000)
+    max_local_tool_calls: int = Field(default=4, ge=1, le=12)
+    enable_deep_research: bool = False
+    enable_auto_research: bool = False
+    research_timeout_seconds: float = Field(default=180, ge=30, le=300)
+    research_budget_usd: float = Field(default=0.30, gt=0, le=5)
+    research_max_topics: int = Field(default=3, ge=2, le=6)
+    research_max_search_calls: int = Field(default=12, ge=2, le=20)
+    research_parallelism: int = Field(default=3, ge=1, le=3)
+    research_requests_per_user_per_day: int = Field(default=5, ge=1, le=50)
     search_tokens_per_call_reserve: int = Field(default=8192, ge=0)
     openai_input_price_usd_per_million: float = Field(default=0.10, gt=0)
     openai_cached_input_price_usd_per_million: float = Field(default=0.01, ge=0)

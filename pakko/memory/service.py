@@ -2,7 +2,14 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 
 from pakko.config import Settings
-from pakko.memory.repository import AnswerLink, ChatContext, DeliveryReceipt, SQLiteMemoryRepository
+from pakko.documents import DocumentSnapshot
+from pakko.memory.repository import (
+    AnswerLink,
+    ChatContext,
+    DeliveryReceipt,
+    LinkedAnswer,
+    SQLiteMemoryRepository,
+)
 
 
 @dataclass(slots=True)
@@ -55,10 +62,28 @@ class MemoryService:
         *,
         link: AnswerLink | None = None,
         receipt: DeliveryReceipt | None = None,
+        document: DocumentSnapshot | None = None,
     ) -> bool:
         return await self._repository.append_exchange(
-            chat_id, user_text, assistant_text, generation, link=link, receipt=receipt
+            chat_id,
+            user_text,
+            assistant_text,
+            generation,
+            link=link,
+            receipt=receipt,
+            document=document,
         )
+
+    async def latest_document(
+        self,
+        chat_id: int,
+        user_id: int,
+        generation: str,
+    ) -> DocumentSnapshot | None:
+        return await self._repository.latest_document(chat_id, user_id, generation)
+
+    async def last_research(self, chat_id: int, user_id: int) -> LinkedAnswer | None:
+        return await self._repository.answer_link(chat_id, user_id, profile="deep_research")
 
     async def is_current(self, chat_id: int, generation: str) -> bool:
         return await self._repository.is_current(chat_id, generation)

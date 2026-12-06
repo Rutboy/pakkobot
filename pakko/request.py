@@ -25,6 +25,11 @@ class Stage(StrEnum):
     FIRST_DELTA = "first_delta"
     VERIFICATION = "verification"
     REVISION = "revision"
+    RESEARCH_PLAN = "research_plan"
+    RESEARCH_GATHER = "research_gather"
+    RESEARCH_CHECK = "research_check"
+    RESEARCH_REPORT = "research_report"
+    DATA_ANALYSIS = "data_analysis"
     READY = "ready"
 
 
@@ -61,6 +66,10 @@ class RequestBudget:
     stream_responses: bool = True
     preview: Callable[[str | None], None] | None = None
     preview_validator: Callable[[str], str | None] | None = None
+    spend_limit_usd: float | None = None
+    research_progress: tuple[int, int, int] | None = None
+    research: bool = False
+    code_interpreter_started: bool = False
 
     def report(self, stage: Stage) -> None:
         if self.progress is not None:
@@ -78,8 +87,25 @@ class RequestBudget:
 
     @classmethod
     def start(
-        cls, settings: Settings, *, user_id: int | None = None, maintenance: bool = False
+        cls,
+        settings: Settings,
+        *,
+        user_id: int | None = None,
+        maintenance: bool = False,
+        research: bool = False,
     ) -> "RequestBudget":
+        if research:
+            return cls(
+                deadline=monotonic() + settings.research_timeout_seconds,
+                calls_left=settings.research_max_topics + 4,
+                retries_left=0,
+                input_left=settings.max_input_tokens * (settings.research_max_topics + 4),
+                output_left=24_000,
+                tools_left=settings.research_max_search_calls,
+                user_id=user_id,
+                spend_limit_usd=settings.research_budget_usd,
+                research=True,
+            )
         return cls(
             deadline=monotonic()
             + (settings.summary_timeout_seconds if maintenance else settings.max_answer_seconds),
@@ -96,6 +122,14 @@ class RequestBudget:
             tools_left=0 if maintenance else settings.max_tool_calls,
             user_id=user_id,
         )
+
+    def check_attempt_cost(self, estimate: float) -> None:
+        if (
+            self.spend_limit_usd is not None
+            and self.estimated_cost_usd + self.reserved_unknown_cost_usd + estimate
+            > self.spend_limit_usd + 1e-9
+        ):
+            raise SpendLimitError("Request spend cap exhausted")
 
     def remaining(self) -> float:
         return max(0.0, self.deadline - monotonic())

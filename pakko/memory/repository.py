@@ -12,6 +12,7 @@ from uuid import uuid4
 import aiosqlite
 
 from pakko.config import Settings
+from pakko.documents import MAX_RETAINED_DOCUMENT_BYTES, DocumentSnapshot
 from pakko.request import RateLimitError, SpendLimitError, operation_deadline
 
 if TYPE_CHECKING:
@@ -121,6 +122,19 @@ MIGRATIONS = (
             PRIMARY KEY (link_id, user_id)
         ) WITHOUT ROWID""",
     ),
+    (
+        "ALTER TABLE conversation_routes ADD COLUMN timezone TEXT",
+        "ALTER TABLE request_events ADD COLUMN research INTEGER NOT NULL DEFAULT 0",
+        """CREATE INDEX idx_research_events_user_created ON request_events(user_id, created_at)
+           WHERE research = 1""",
+        """CREATE TABLE recent_documents (
+            context_id INTEGER NOT NULL REFERENCES chats(chat_id) ON DELETE CASCADE,
+            user_id INTEGER NOT NULL, generation TEXT NOT NULL, filename TEXT NOT NULL,
+            mime TEXT NOT NULL, data BLOB NOT NULL, received_at TEXT NOT NULL,
+            expires_at TEXT NOT NULL, PRIMARY KEY (context_id, user_id)
+        ) WITHOUT ROWID""",
+        "CREATE INDEX idx_document_expiry ON recent_documents(expires_at)",
+    ),
 )
 
 
@@ -170,6 +184,7 @@ class Conversation:
     language: str | None
     streaming: bool
     rich: bool
+    timezone: str | None = None
 
     @property
     def private(self) -> bool:
@@ -300,6 +315,7 @@ class SQLiteMemoryRepository:
             row["language"],
             bool(row["streaming"]),
             bool(row["rich"]),
+            row["timezone"],
         )
 
     async def new_conversation(
@@ -321,7 +337,7 @@ class SQLiteMemoryRepository:
             await db.execute(
                 """INSERT INTO conversation_routes
                    (telegram_chat_id, thread_id, owner_id, ttl_seconds, search, detail,
-                    language, streaming, rich) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    language, streaming, rich, timezone) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                    ON CONFLICT(telegram_chat_id, thread_id, owner_id) DO NOTHING""",
                 (
                     conversation.telegram_chat_id,
@@ -333,6 +349,7 @@ class SQLiteMemoryRepository:
                     conversation.language,
                     conversation.streaming,
                     conversation.rich,
+                    conversation.timezone,
                 ),
             )
 
@@ -358,6 +375,7 @@ class SQLiteMemoryRepository:
 
     @staticmethod
     async def _rotate_conversation(db: aiosqlite.Connection, current: Conversation) -> None:
+        await db.execute("DELETE FROM recent_documents WHERE context_id = ?", (current.context_id,))
         await db.execute(
             "UPDATE chats SET generation = ? WHERE chat_id = ?", (uuid4().hex, current.context_id)
         )
@@ -367,7 +385,7 @@ class SQLiteMemoryRepository:
         await db.execute(
             """INSERT INTO conversation_routes
                (telegram_chat_id, thread_id, owner_id, ttl_seconds, search, detail,
-                language, streaming, rich) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                language, streaming, rich, timezone) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (
                 current.telegram_chat_id,
                 current.thread_id,
@@ -378,13 +396,22 @@ class SQLiteMemoryRepository:
                 current.language,
                 current.streaming,
                 current.rich,
+                current.timezone,
             ),
         )
 
     async def set_conversation_preference(
         self, conversation: Conversation, name: str, value: str | int | None
     ) -> bool:
-        if name not in {"ttl_seconds", "search", "detail", "language", "streaming", "rich"}:
+        if name not in {
+            "ttl_seconds",
+            "search",
+            "detail",
+            "language",
+            "streaming",
+            "rich",
+            "timezone",
+        }:
             raise ValueError("Invalid preference name")
         async with self._transaction() as db:
             rows = await db.execute_fetchall(
@@ -451,6 +478,7 @@ class SQLiteMemoryRepository:
         *,
         link: AnswerLink | None = None,
         receipt: DeliveryReceipt | None = None,
+        document: DocumentSnapshot | None = None,
     ) -> bool:
         now = self._now().isoformat()
         async with self._transaction() as db:
@@ -503,7 +531,56 @@ class SQLiteMemoryRepository:
                         int(link.verified),
                     ),
                 )
+            if (
+                document is not None
+                and generation is not None
+                and document.ttl_seconds > 0
+                and len(document.data) <= MAX_RETAINED_DOCUMENT_BYTES
+            ):
+                expires = self._parse_dt(now) + timedelta(seconds=document.ttl_seconds)
+                await db.execute(
+                    """INSERT INTO recent_documents VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                       ON CONFLICT(context_id, user_id) DO UPDATE SET
+                       generation = excluded.generation, filename = excluded.filename,
+                       mime = excluded.mime, data = excluded.data,
+                       received_at = excluded.received_at, expires_at = excluded.expires_at""",
+                    (
+                        chat_id,
+                        document.user_id,
+                        generation,
+                        document.filename,
+                        document.mime,
+                        document.data,
+                        now,
+                        expires.isoformat(),
+                    ),
+                )
+                await db.execute(
+                    """DELETE FROM recent_documents WHERE expires_at <= ? OR (context_id, user_id)
+                       IN (SELECT context_id, user_id FROM recent_documents
+                           ORDER BY received_at DESC LIMIT -1 OFFSET 24)""",
+                    (now,),
+                )
             return True
+
+    async def latest_document(
+        self,
+        context_id: int,
+        user_id: int,
+        generation: str,
+    ) -> DocumentSnapshot | None:
+        async with self._connection() as db:
+            rows = await db.execute_fetchall(
+                """SELECT d.filename, d.mime, d.data FROM recent_documents d
+                   JOIN chats c ON c.chat_id = d.context_id AND c.generation = d.generation
+                   WHERE d.context_id = ? AND d.user_id = ? AND d.generation = ?
+                     AND d.expires_at > ?""",
+                (context_id, user_id, generation, self._now().isoformat()),
+            )
+        row = next(iter(rows), None)
+        if row is None:
+            return None
+        return DocumentSnapshot(user_id, row["filename"], row["mime"], row["data"], 0)
 
     async def has_receipt(
         self,
@@ -538,6 +615,7 @@ class SQLiteMemoryRepository:
         *,
         link_id: str | None = None,
         message_id: int | None = None,
+        profile: str | None = None,
     ) -> LinkedAnswer | None:
         async with self._connection() as db:
             rows = await db.execute_fetchall(
@@ -551,6 +629,7 @@ class SQLiteMemoryRepository:
                    WHERE a.context_id = ? AND a.user_id = ? AND a.expires_at > ?
                    AND (? IS NULL OR a.link_id = ?)
                    AND (? IS NULL OR a.keyboard_message_id = ?)
+                   AND (? IS NULL OR a.profile = ?)
                    ORDER BY a.created_at DESC LIMIT 1""",
                 (
                     context_id,
@@ -560,6 +639,8 @@ class SQLiteMemoryRepository:
                     link_id,
                     message_id,
                     message_id,
+                    profile,
+                    profile,
                 ),
             )
         row = next(iter(rows), None)
@@ -763,6 +844,7 @@ class SQLiteMemoryRepository:
         *,
         album: tuple[int, str] | None = None,
         action: tuple[str, str, int] | None = None,
+        research: bool = False,
     ) -> bool:
         async with self._transaction() as db:
             now = self._now()
@@ -816,9 +898,22 @@ class SQLiteMemoryRepository:
                 or chat_minute >= settings.chat_requests_per_minute
             ):
                 raise RateLimitError()
+            if research:
+                used = next(
+                    iter(
+                        await db.execute_fetchall(
+                            """SELECT COUNT(*) FROM request_events
+                       WHERE user_id = ? AND created_at >= ? AND research = 1""",
+                            (user_id, day),
+                        )
+                    )
+                )[0]
+                if used >= settings.research_requests_per_user_per_day:
+                    raise RateLimitError()
             await db.execute(
-                "INSERT INTO request_events(user_id, chat_id, created_at) VALUES (?, ?, ?)",
-                (user_id, chat_id, now_iso),
+                """INSERT INTO request_events(user_id, chat_id, created_at, research)
+                   VALUES (?, ?, ?, ?)""",
+                (user_id, chat_id, now_iso, int(research)),
             )
             return True
 
@@ -948,6 +1043,9 @@ class SQLiteMemoryRepository:
                 "DELETE FROM processed_albums WHERE expires_at <= ?", (now.isoformat(),)
             )
             await db.execute("DELETE FROM answer_links WHERE expires_at <= ?", (now.isoformat(),))
+            await db.execute(
+                "DELETE FROM recent_documents WHERE expires_at <= ?", (now.isoformat(),)
+            )
             await db.execute(
                 "DELETE FROM request_events WHERE created_at <= ?",
                 (cutoff(settings.technical_retention_seconds),),

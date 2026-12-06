@@ -48,7 +48,7 @@ async def test_migrates_unversioned_database_and_reopens(settings: Settings) -> 
     assert [(row.id, row.content) for row in context.messages] == [(3, "legacy message")]
     await repository.clear_chat(1)
     with sqlite3.connect(settings.database_path) as db:
-        assert db.execute("PRAGMA user_version").fetchone() == (3,)
+        assert db.execute("PRAGMA user_version").fetchone() == (4,)
         assert db.execute("SELECT COUNT(*) FROM messages").fetchone() == (0,)
 
 

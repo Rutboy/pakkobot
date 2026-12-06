@@ -170,6 +170,9 @@ venv.bak/
 !/docs/stabilization.md
 !/docs/answer-quality.md
 !/docs/telegram-ux.md
+!/docs/tools.md
+!/docs/deep-research.md
+!/docs/stage4-report.md
 
 # mypy
 .mypy_cache/
