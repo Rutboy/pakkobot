@@ -1,6 +1,47 @@
+from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
+from pakko.config import Settings
 from pakko.llm.client import LLMInputAttachment, OpenAIResponsesClient, normalize_source_url
+from pakko.request import RequestBudget
+
+
+async def test_native_control_calls_are_returned_without_executing_them(tmp_path: Path) -> None:
+    settings = Settings(
+        _env_file=None,
+        telegram_bot_token="123456:placeholder",
+        openai_api_key="placeholder",
+        database_path=tmp_path / "test.sqlite3",
+    )
+    client = OpenAIResponsesClient(settings)
+    budget = RequestBudget.start(settings)
+    functions = [{"type": "function", "name": "set_preference"}]
+
+    async def request(params, budget, limit, *, output_items):
+        assert params["tools"] == functions
+        assert params["tool_choice"] == "auto"
+        output_items.append(
+            SimpleNamespace(
+                type="function_call",
+                name="set_preference",
+                arguments='{"operation":"set_timezone","scope":"user","value":"Europe/Moscow"}',
+            )
+        )
+        return SimpleNamespace(status="completed", text="")
+
+    client._request = AsyncMock(side_effect=request)
+    try:
+        _, calls = await client.function_candidates(
+            [{"role": "user", "content": "Use Moscow as my time zone"}],
+            functions,
+            budget=budget,
+        )
+    finally:
+        await client.close()
+    assert calls == [
+        ("set_preference", '{"operation":"set_timezone","scope":"user","value":"Europe/Moscow"}')
+    ]
 
 
 def test_normalize_source_url_removes_tracking_params() -> None:

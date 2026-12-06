@@ -1,6 +1,8 @@
 import re
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from typing import Literal
+from time import monotonic
+from typing import Literal, Protocol, overload
 from zoneinfo import ZoneInfoNotFoundError
 
 from pakko.config import Settings
@@ -19,6 +21,7 @@ DEFAULTS: dict[str, str | int | None] = {
     "rich": 0,
 }
 USER_PREFERENCES = ("timezone", "language", "detail", "address")
+type ResolveTarget = Callable[[str, list[dict[str, str]]], Awaitable[str | None]]
 PENDING_OPERATION_SECONDS = 1800
 CONFIRM_TEXT = {"да", "подтверждаю", "давай", "yes", "confirm", "go ahead"}
 CANCEL_TEXT = {"отмена", "отмени", "нет", "нет, не надо", "не надо", "cancel", "no", "don't"}
@@ -35,11 +38,57 @@ SELECTIONS = {
 }
 
 
+class PendingState(Protocol):
+    @property
+    def owner(self) -> int: ...
+
+    @property
+    def expires(self) -> float: ...
+
+    @property
+    def generation(self) -> str | None: ...
+
+
+class PendingOperationManager:
+    """Keep one current operation per logical conversation."""
+
+    def __init__(self) -> None:
+        self._states: dict[int, PendingState] = {}
+
+    @overload
+    def get(self, context_id: int) -> PendingState | None: ...
+
+    @overload
+    def get[T: PendingState](self, context_id: int, kind: type[T]) -> T | None: ...
+
+    def get(self, context_id: int, kind: type[PendingState] | None = None) -> PendingState | None:
+        state = self._states.get(context_id)
+        if state is not None and state.expires <= monotonic():
+            del self._states[context_id]
+            return None
+        return state if kind is None or isinstance(state, kind) else None
+
+    def put(self, context_id: int, state: PendingState) -> None:
+        if len(self._states) >= 1024 and context_id not in self._states:
+            now = monotonic()
+            self._states = {key: item for key, item in self._states.items() if item.expires > now}
+            if len(self._states) >= 1024:
+                del self._states[next(iter(self._states))]
+        self._states[context_id] = state
+
+    def discard(self, context_id: int, kind: type[PendingState] | None = None) -> None:
+        state = self.get(context_id)
+        if state is not None and (kind is None or isinstance(state, kind)):
+            del self._states[context_id]
+
+
 def pending_decision(
     text: str, *, action: Literal["create", "update", "delete", "memory"] | None = None
 ) -> Literal["confirm", "cancel"] | None:
     normalized = text.casefold().strip().rstrip(".!")
     if normalized in CONFIRM_TEXT or (action == "create" and normalized == "создавай"):
+        return "confirm"
+    if action == "update" and normalized in {"подтверждаю перенос", "confirm the reschedule"}:
         return "confirm"
     if normalized in CANCEL_TEXT:
         return "cancel"

@@ -28,9 +28,29 @@ from pakko.search.decision import contains_private_data
 from pakko.telegram.formatting import telegram_chunks
 from pakko.telegram.triggers import strip_bot_addressing
 from pakko.tools.registry import CAPABILITY_QUESTION, describe_capabilities
-from pakko.tools.scheduling import TASK_CANDIDATE
 
 logger = logging.getLogger(__name__)
+_GUEST_SCHEDULING_MENTION = re.compile(
+    r"напом(?:н|ин)|не дай.{0,30}забыть|запланир|отслежива|монитор|"
+    r"(?:присыла|прислать|присылай|отправля|сообщ|проверя|собира|формиру).{0,180}"
+    r"(?:кажд|регуляр|по утрам|ежеднев|еженедел|ежемесяч|когда|как только)|"
+    r"(?:кажд|ежеднев|еженедел|ежемесяч|по утрам).{0,180}"
+    r"(?:присыл|отправ|сообщ|проверя|собира|формиру|дайджест)|"
+    r"(?:получат|сводк|рассыл).{0,140}(?:по будням|по выходным|утрен|кажд|регуляр)|"
+    r"(?:по будням|по выходным|утренн).{0,140}(?:получат|сводк|рассыл|дайджест)|"
+    r"(?:задач|дайджест).{0,50}(?:мо[ииё]|у меня|расписани)|"
+    r"(?:мо[ииё]|у меня|расписани|отмени|перенеси|приостанов|возобнов|удали|отключи|"
+    r"больше не присылай).{0,50}(?:задач|дайджест|новост)|"
+    r"\b(?:remind\w*|schedule\w*|monitor\w*|track\w*)\b|"
+    r"\b(?:don't let me forget|do not let me forget)\b|"
+    r"\b(?:send|deliver|check|notify|tell|let me know|give me)\b.{0,180}"
+    r"\b(?:every|daily|weekly|monthly|when|as soon as)\b|"
+    r"\b(?:every|daily|weekly|monthly)\b.{0,180}\b(?:send|deliver|check|digest|update)\b|"
+    r"\b(?:my|list|cancel|reschedule|pause|resume|delete|stop sending)\b.{0,60}"
+    r"\b(?:tasks?|digest|news)\b",
+    re.I | re.S,
+)
+
 UNSUPPORTED = re.compile(
     r"^(?:/|напомни\b|запомни\b|забудь\b|помнишь\b|глубокое исследование\b|"
     r"remind\b|remember\b|forget\b|deep research\b|run code\b|выполни код\b)",
@@ -103,7 +123,9 @@ def register_guest(
                             slots.acquire(namespace, sender.id, budget),
                         ):
                             capabilities = ""
-                            if CAPABILITY_QUESTION.search(text) or TASK_CANDIDATE.search(text):
+                            if CAPABILITY_QUESTION.search(text) or _GUEST_SCHEDULING_MENTION.search(
+                                text
+                            ):
                                 capabilities = describe_capabilities(
                                     web_search=settings.enable_web_search
                                     and not contains_private_data([text]),

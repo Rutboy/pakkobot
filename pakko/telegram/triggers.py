@@ -19,6 +19,20 @@ def has_direct_text(message: Message) -> bool:
     )
 
 
+def explicit_reply_id(message: Message) -> int | None:
+    if message.external_reply is not None:
+        return -1  # An external reply cannot refer to this dialog's pending prompt.
+    reply = message.reply_to_message
+    if reply is None or (
+        message.message_thread_id is not None
+        and reply.is_topic_message
+        and reply.forum_topic_created is not None
+        and not (message.quote and message.quote.is_manual)
+    ):
+        return None
+    return reply.message_id
+
+
 def normalize_bot_username(username: str) -> str:
     return username.strip().lstrip("@")
 

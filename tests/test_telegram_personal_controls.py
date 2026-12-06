@@ -16,6 +16,7 @@ from pakko.request import RequestSlots
 from pakko.scheduling import ReminderService, ReminderSpec
 from pakko.summarization.service import SummarizationService
 from pakko.telegram.handlers import build_router
+from pakko.tools.control import ControlPlan
 
 
 async def test_private_controls_ignore_quoted_commands_and_unauthorized_callbacks(tmp_path):
@@ -31,6 +32,7 @@ async def test_private_controls_ignore_quoted_commands_and_unauthorized_callback
     repository = SQLiteMemoryRepository(settings.database_path)
     await repository.init()
     llm = AsyncMock(spec=OpenAIResponsesClient)
+    llm.structured_response.return_value = ControlPlan(actions=[], answer="")
     memory = MemoryService(settings, repository)
     assistant = AssistantService(
         settings, memory, llm, SummarizationService(settings, repository, llm)
@@ -105,26 +107,32 @@ async def test_daily_news_requires_confirmation_and_preserves_intent_after_timez
     repository = SQLiteMemoryRepository(settings.database_path)
     await repository.init()
     llm = AsyncMock(spec=OpenAIResponsesClient)
+    llm.structured_response.return_value = ControlPlan(actions=[], answer="")
 
     def extract(messages, model, **kwargs):
         assert messages[-1]["content"] == "присылай главные новости об ИИ каждый день в 9 утра"
         return model.model_validate(
             {
-                "operation": "create_reminder",
-                "kind": "query",
-                "title": "Главные новости ИИ",
-                "content": "Подготовь дайджест главных новостей об ИИ со ссылками",
-                "condition": "",
-                "target": "",
-                "timezone": "",
-                "rule": "daily",
-                "date": "",
-                "time": "09:00",
-                "weekday": None,
-                "relative_minutes": None,
-                "missing": "",
-                "web_required": True,
-                "interval_minutes": None,
+                "actions": [
+                    {
+                        "operation": "create_reminder",
+                        "kind": "query",
+                        "title": "Главные новости ИИ",
+                        "content": "Подготовь дайджест главных новостей об ИИ со ссылками",
+                        "condition": "",
+                        "target": "",
+                        "timezone": "",
+                        "rule": "daily",
+                        "date": "",
+                        "time": "09:00",
+                        "weekday": None,
+                        "relative_minutes": None,
+                        "missing": "",
+                        "web_required": True,
+                        "interval_minutes": None,
+                    }
+                ],
+                "answer": "",
             }
         )
 
@@ -226,6 +234,7 @@ async def test_settings_home_has_sections_without_flat_options(tmp_path):
     repository = SQLiteMemoryRepository(settings.database_path)
     await repository.init()
     llm = AsyncMock(spec=OpenAIResponsesClient)
+    llm.structured_response.return_value = ControlPlan(actions=[], answer="")
     assistant = AssistantService(
         settings,
         MemoryService(settings, repository),
@@ -372,6 +381,7 @@ async def test_task_selection_handles_direct_text_but_skips_translation(
     await repository.init()
     await repository.set_user_preference(5, "timezone", "UTC")
     llm = AsyncMock(spec=OpenAIResponsesClient)
+    llm.structured_response.return_value = ControlPlan(actions=[], answer="")
     llm.create_response.return_value = LLMResult(
         "Translated text",
         LLMUsage(),
@@ -383,21 +393,26 @@ async def test_task_selection_handles_direct_text_but_skips_translation(
         assert messages[-1]["content"] == normalized
         return model.model_validate(
             {
-                "operation": "create_reminder",
-                "kind": "reminder",
-                "title": "",
-                "content": "check Pakko",
-                "condition": "",
-                "target": "",
-                "timezone": "",
-                "rule": rule,
-                "date": "tomorrow" if rule == "once" else "",
-                "time": value,
-                "weekday": 0 if rule == "weekly" else None,
-                "relative_minutes": None,
-                "missing": "",
-                "web_required": False,
-                "interval_minutes": None,
+                "actions": [
+                    {
+                        "operation": "create_reminder",
+                        "kind": "reminder",
+                        "title": "",
+                        "content": "check Pakko",
+                        "condition": "",
+                        "target": "",
+                        "timezone": "",
+                        "rule": rule,
+                        "date": "tomorrow" if rule == "once" else "",
+                        "time": value,
+                        "weekday": 0 if rule == "weekly" else None,
+                        "relative_minutes": None,
+                        "missing": "",
+                        "web_required": False,
+                        "interval_minutes": None,
+                    }
+                ],
+                "answer": "",
             }
         )
 
@@ -457,6 +472,7 @@ async def test_natural_management_requires_confirmation_before_task_is_changed(t
         now,
     )
     llm = AsyncMock(spec=OpenAIResponsesClient)
+    llm.structured_response.return_value = ControlPlan(actions=[], answer="")
     client_intents = {
         "Какие у меня есть напоминания?": ("list_reminders", ""),
         "Перенеси напоминание про отчёт на завтра": ("update_reminder", "tomorrow"),
@@ -467,21 +483,26 @@ async def test_natural_management_requires_confirmation_before_task_is_changed(t
         operation, date = client_intents[messages[-1]["content"]]
         return model.model_validate(
             {
-                "operation": operation,
-                "kind": "reminder",
-                "title": "",
-                "content": "",
-                "condition": "",
-                "target": "отчёт",
-                "timezone": "",
-                "rule": "once",
-                "date": date,
-                "time": "",
-                "weekday": None,
-                "relative_minutes": None,
-                "missing": "",
-                "web_required": False,
-                "interval_minutes": None,
+                "actions": [
+                    {
+                        "operation": operation,
+                        "kind": "reminder",
+                        "title": "",
+                        "content": "",
+                        "condition": "",
+                        "target": "отчёт",
+                        "timezone": "",
+                        "rule": "once",
+                        "date": date,
+                        "time": "",
+                        "weekday": None,
+                        "relative_minutes": None,
+                        "missing": "",
+                        "web_required": False,
+                        "interval_minutes": None,
+                    }
+                ],
+                "answer": "",
             }
         )
 

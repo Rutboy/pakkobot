@@ -8,11 +8,20 @@ from unittest.mock import AsyncMock, patch
 import pytest
 from aiogram import Bot, Dispatcher
 from aiogram.methods import SendDocument, SendMessage
-from aiogram.types import CallbackQuery, Chat, InlineKeyboardMarkup, Message, Update, User
+from aiogram.types import (
+    CallbackQuery,
+    Chat,
+    ForumTopicCreated,
+    InlineKeyboardMarkup,
+    Message,
+    Update,
+    User,
+)
 
 from pakko.assistant import AssistantService
 from pakko.config import Settings
-from pakko.llm.client import LLMResult, LLMUsage, OpenAIResponsesClient
+from pakko.control import PendingOperationManager
+from pakko.llm.client import LLMResult, LLMUsage, ModelResponseError, OpenAIResponsesClient
 from pakko.memory.repository import AnswerLink, SQLiteMemoryRepository
 from pakko.memory.service import MemoryService
 from pakko.request import RequestSlots
@@ -20,7 +29,7 @@ from pakko.scheduling import ReminderService
 from pakko.search.decision import SearchPolicy
 from pakko.summarization.service import SummarizationService
 from pakko.telegram.handlers import build_router
-from pakko.tools.scheduling import TaskIntent
+from pakko.tools.control import ControlPlan
 
 
 @pytest.fixture
@@ -44,12 +53,18 @@ async def chat(tmp_path, request):
     await repository.init()
     llm = AsyncMock(spec=OpenAIResponsesClient)
     llm.create_response.return_value = LLMResult("Ответ", LLMUsage(), settings.openai_model, [])
+    llm.structured_response.return_value = ControlPlan(actions=[], answer="")
     memory = MemoryService(settings, repository)
     assistant = AssistantService(
         settings, memory, llm, SummarizationService(settings, repository, llm)
     )
     dp = Dispatcher()
-    dp.include_router(build_router(settings, assistant, repository, RequestSlots(settings)))
+    pending = PendingOperationManager()
+    dp.include_router(
+        build_router(
+            settings, assistant, repository, RequestSlots(settings), pending_operations=pending
+        )
+    )
     counter = 0
     sent_counter = 1000
     assistant_user = User(id=123456, first_name="Pakko", is_bot=True, username="pakkobot")
@@ -112,6 +127,7 @@ async def chat(tmp_path, request):
                 await dp.feed_update(bot, Update(update_id=counter, callback_query=query))
 
             say.press = press
+            say.pending = pending
 
             yield say, repository, llm, ReminderService(settings, repository), memory.long_term
 
@@ -160,6 +176,82 @@ async def test_set_timezone_from_direct_request(chat):
     llm.create_response.assert_not_awaited()
 
 
+async def test_personal_timezone_request_needs_no_keyword_match(chat):
+    say, repository, llm, _, _ = chat
+    plan(llm, {"operation": "set_timezone", "scope": "user", "value": "Asia/Vladivostok"})
+    await say("моё время теперь по владивостоку пж")
+    assert await repository.user_preferences(5) == (None, "Asia/Vladivostok")
+
+
+async def test_invalid_control_response_does_not_stop_ordinary_answer(chat):
+    say, repository, llm, _, _ = chat
+    llm.structured_response.side_effect = ModelResponseError("Incomplete control response")
+    assert "Ответ" in (await say("Расскажи о причине приливов."))
+    assert await repository.user_preferences(5) == (None, None)
+
+
+async def test_semantic_timezone_followup_uses_original_reminder(chat):
+    say, _, llm, scheduler, _ = chat
+    await say("Напомни завтра в 9 утра отправить письмо")
+    plan(llm, {"operation": "continue_pending", "field": "timezone", "value": "Asia/Tbilisi"})
+    await say("По времени Тбилиси.")
+    (job,) = await scheduler.list_reminders(5)
+    assert (job.spec.content, job.spec.timezone) == ("отправить письмо", "Asia/Tbilisi")
+
+
+async def test_time_and_timezone_can_be_supplied_in_one_followup(chat):
+    say, _, llm, scheduler, _ = chat
+    plan(
+        llm,
+        task(
+            kind="reminder",
+            rule="once",
+            date="tomorrow",
+            time="",
+            title="Акты",
+            content="Подписать акты",
+            missing="time",
+            web_required=False,
+        ),
+    )
+    await say("Напомни завтра про подписание актов.")
+    plan(
+        llm,
+        {
+            "operation": "continue_pending",
+            "field": "time",
+            "value": {"time": "14:25", "timezone": "Europe/Riga"},
+        },
+    )
+    await say("В 14:25 по Риге.")
+    (job,) = await scheduler.list_reminders(5)
+    assert job.spec.local_start.strftime("%H:%M") == "14:25"
+    assert job.spec.timezone == "Europe/Riga"
+
+
+async def test_bare_offset_after_cancel_does_not_change_personal_timezone(chat):
+    say, repository, llm, scheduler, _ = chat
+    await say("Напомни завтра в 9 утра отправить письмо")
+    await say("Отмена")
+    plan(llm, {"operation": "set_timezone", "scope": "user", "value": "UTC+05:00"})
+    await say("UTC+5.")
+    assert await repository.user_preferences(5) == (None, None)
+    assert not await scheduler.list_reminders(5)
+
+
+async def test_selects_saved_profession_by_subject_and_confirms_deletion(chat):
+    say, _, llm, _, memory = chat
+    await memory.set_mode(5, "explicit")
+    profession = await memory.remember(5, "Я работаю дизайнером")
+    interest = await memory.remember(5, "Я интересуюсь керамикой")
+    plan(llm, {"operation": "memory_delete", "target": "профессия", "value": ""})
+    replies = await say("Удали информацию о моей профессии")
+    assert any("дизайнером" in text for text in replies)
+    assert {row.id for row in await memory.list_records(5)} == {profession.id, interest.id}
+    await say("Да")
+    assert [row.id for row in await memory.list_records(5)] == [interest.id]
+
+
 async def test_compound_request_uses_new_timezone(chat):
     say, repository, llm, scheduler, _ = chat
     plan(
@@ -204,9 +296,7 @@ async def test_plain_language_cancellation_discards_calendar_draft(chat, cancel)
 
 async def test_plain_language_confirmation_saves_only_the_current_preview(chat):
     say, _, llm, scheduler, _ = chat
-    llm.structured_response.side_effect = lambda _, schema, **kwargs: schema.model_validate(
-        task(timezone="Москва")
-    )
+    plan(llm, task(timezone="Москва"))
     await say("Присылай новости ИИ каждый день в 9 по Москве")
     await say("Да, но сначала уточни источники")
     assert not await scheduler.list_reminders(5)
@@ -219,7 +309,8 @@ async def test_creation_consent_does_not_confirm_a_pending_update(chat):
     say, _, llm, scheduler, _ = chat
     await say("Напомни через 25 минут проверить календарь")
     (before,) = await scheduler.list_reminders(5)
-    llm.structured_response.side_effect = lambda _, schema, **kwargs: schema.model_validate(
+    plan(
+        llm,
         task(
             operation="update_reminder",
             kind="reminder",
@@ -229,7 +320,7 @@ async def test_creation_consent_does_not_confirm_a_pending_update(chat):
             time="10:00",
             timezone="UTC",
             web_required=False,
-        )
+        ),
     )
     await say("Перенеси напоминание про календарь на завтра в 10 утра")
     await say("Да, создай.")
@@ -288,6 +379,16 @@ async def test_thread_only_wording_never_applies_a_personal_preference(chat):
     assert (await repository.conversation(5, None, None)).user_detail is None
 
 
+async def test_local_preference_is_allowed_when_changes_elsewhere_are_prohibited(chat):
+    say, repository, llm, _, _ = chat
+    route = await repository.conversation(5, None, None)
+    await repository.set_conversation_preference(route, "search", "off")
+    plan(llm, {"operation": "set_search", "scope": "conversation", "value": "auto"})
+    await say("За пределами этой беседы ничего не меняй. А здесь поиск только по необходимости.")
+    assert (await repository.conversation(5, None, None)).search == "auto"
+    assert (await repository.conversation(5, 15, None)).search == "auto"
+
+
 @pytest.mark.parametrize(
     "phrase",
     [
@@ -304,10 +405,23 @@ async def test_one_turn_search_instruction_does_not_change_default(chat, phrase)
     assert llm.create_response.await_args.kwargs["search_policy"] == SearchPolicy.DISABLED
 
 
+async def test_one_turn_detail_instruction_does_not_change_default(chat):
+    say, repository, llm, _, _ = chat
+    plan(llm, {"operation": "set_detail", "scope": "conversation", "value": "brief"})
+    replies = await say(
+        "Please give a brief answer this once. What is the difference between "
+        "a solar eclipse and a lunar eclipse?"
+    )
+    assert (await repository.conversation(5, None, None)).detail == "auto"
+    assert "Ответ" in replies
+    llm.create_response.assert_awaited_once()
+
+
 async def test_task_uses_local_zone_without_saving_it_and_confirms_by_text(chat):
     say, repository, llm, scheduler, _ = chat
-    llm.structured_response.side_effect = lambda _, schema, **kwargs: schema.model_validate(task())
+    plan(llm, task())
     assert any("часовом поясе" in text for text in await say("Присылай новости ИИ каждый день в 9"))
+    plan(llm)
     await say("Что нового в Python?")
     assert any("09:00" in text for text in await say("По Москве"))
     assert await repository.user_preferences(5) == (None, None)
@@ -360,7 +474,8 @@ async def test_pending_reminder_survives_without_setting_global_zone(chat):
 
 async def test_time_is_requested_first_and_resolved_without_reply_to(chat):
     say, _, llm, scheduler, _ = chat
-    llm.structured_response.side_effect = lambda _, schema, **kwargs: schema.model_validate(
+    plan(
+        llm,
         task(
             kind="reminder",
             rule="once",
@@ -370,7 +485,7 @@ async def test_time_is_requested_first_and_resolved_without_reply_to(chat):
             time="",
             web_required=False,
             missing="time",
-        )
+        ),
     )
     assert any("время" in text for text in await say("Напомни завтра про встречу"))
     assert any("часовом поясе" in text for text in await say("В 10 утра"))
@@ -381,7 +496,7 @@ async def test_time_is_requested_first_and_resolved_without_reply_to(chat):
 
 async def test_revision_invalidates_previous_task_confirmation(chat):
     say, _, llm, scheduler, _ = chat
-    llm.structured_response.side_effect = lambda _, schema, **kwargs: schema.model_validate(task())
+    plan(llm, task())
     await say("Присылай новости ИИ каждый день в 9")
     await say("По Москве")
     assert any("10:00" in text for text in await say("Нет, лучше в 10 утра"))
@@ -391,11 +506,24 @@ async def test_revision_invalidates_previous_task_confirmation(chat):
     assert job.spec.local_start.strftime("%H:%M") == "10:00"
 
 
+async def test_weekday_revision_shows_schedule_before_saving(chat):
+    say, _, llm, scheduler, _ = chat
+    plan(llm, task(timezone="Europe/Moscow"))
+    await say("Присылай новости ИИ каждый день в 9 по Москве")
+    plan(llm, {"operation": "continue_pending", "field": "schedule", "value": "weekdays"})
+    assert any("по будням" in text for text in await say("Пусть будет по будням"))
+    assert not await scheduler.list_reminders(5)
+    await say("Да")
+    (job,) = await scheduler.list_reminders(5)
+    assert job.spec.weekdays == (0, 1, 2, 3, 4)
+
+
 async def test_ambiguity_can_be_resolved_by_selecting_list_position(chat):
     say, _, llm, scheduler, _ = chat
     await say("Напомни через 15 минут подготовить отчёт для маркетинга")
     await say("Напомни через 15 минут подготовить отчёт для продаж")
-    llm.structured_response.side_effect = lambda _, schema, **kwargs: schema.model_validate(
+    plan(
+        llm,
         task(
             operation="update_reminder",
             kind="reminder",
@@ -406,7 +534,7 @@ async def test_ambiguity_can_be_resolved_by_selecting_list_position(chat):
             date="tomorrow",
             time="",
             web_required=False,
-        )
+        ),
     )
     before = {job.id: job.due for job in await scheduler.list_reminders(5)}
     replies = await say("Перенеси напоминание про отчёт на завтра")
@@ -430,7 +558,7 @@ async def test_global_detail_overrides_auto_without_affecting_explicit_current_r
 
 async def test_natural_clear_drops_task_confirmation(chat):
     say, repository, llm, scheduler, _ = chat
-    llm.structured_response.side_effect = lambda _, schema, **kwargs: schema.model_validate(task())
+    plan(llm, task())
     await say("Присылай новости ИИ каждый день в 9")
     await say("По Москве")
     previous = await repository.conversation(5, None, None)
@@ -530,13 +658,15 @@ async def test_bulk_reset_waits_for_confirmation(chat):
 
 async def test_paused_digest_resumes_at_requested_date(chat):
     say, _, llm, scheduler, _ = chat
-    llm.structured_response.side_effect = lambda _, schema, **kwargs: schema.model_validate(
+    plan(
+        llm,
         task(timezone="Europe/Moscow"),
     )
     await say("Присылай новости ИИ каждый день в 9 по Москве")
     await say("Да")
     (original,) = await scheduler.list_reminders(5)
-    llm.structured_response.side_effect = lambda _, schema, **kwargs: schema.model_validate(
+    plan(
+        llm,
         task(operation="pause_reminder", target="Новости ИИ", date="tomorrow", time=""),
     )
     await say("Приостанови Новости ИИ до завтра")
@@ -584,9 +714,7 @@ async def test_compound_request_resumes_after_clarifying_primary_setting(chat):
 
 async def test_context_generation_change_invalidates_confirmation(chat):
     say, repository, llm, scheduler, _ = chat
-    llm.structured_response.side_effect = lambda _, schema, **kwargs: schema.model_validate(
-        task(timezone="Москва")
-    )
+    plan(llm, task(timezone="Москва"))
     await say("Присылай новости ИИ каждый день в 9 по Москве")
     route = await repository.conversation(5, None, None)
     await repository.clear_chat(route.context_id)
@@ -596,9 +724,7 @@ async def test_context_generation_change_invalidates_confirmation(chat):
 
 async def test_reply_to_previous_preview_does_not_confirm_changed_task(chat):
     say, _, llm, scheduler, _ = chat
-    llm.structured_response.side_effect = lambda _, schema, **kwargs: schema.model_validate(
-        task(timezone="Москва")
-    )
+    plan(llm, task(timezone="Москва"))
     await say("Присылай новости ИИ каждый день в 9 по Москве")
     await say("Лучше в 10 утра")
     older_preview = Message(
@@ -613,6 +739,99 @@ async def test_reply_to_previous_preview_does_not_confirm_changed_task(chat):
     await say("Да")
     (job,) = await scheduler.list_reminders(5)
     assert job.spec.local_start.strftime("%H:%M") == "10:00"
+
+
+async def test_reply_to_superseded_timezone_prompt_cannot_complete_new_task(chat):
+    say, _, _, scheduler, _ = chat
+    await say("Напомни завтра в 09:00 отправить письмо")
+    await say("Напомни завтра в 10:00 забрать документы")
+    older_prompt = Message(
+        chat=Chat(id=5, type="private"),
+        date=datetime.now(UTC),
+        message_id=1001,
+        text="В каком часовом поясе выполнять задачу?",
+    )
+    await say("Москва", reply_to=older_prompt)
+    assert not await scheduler.list_reminders(5)
+    await say("Москва")
+    (job,) = await scheduler.list_reminders(5)
+    assert job.spec.content == "забрать документы"
+
+
+async def test_exact_timezone_write_does_not_consume_a_new_button_draft(chat):
+    say, repository, _, scheduler, _ = chat
+    await say("/tasks")
+    await say("Напомни завтра в 09:00 отправить письмо")
+    context_id = (await repository.conversation(5, None, None)).context_id
+    entered, finish = asyncio.Event(), asyncio.Event()
+    create = ReminderService.create_reminder
+
+    async def delayed_create(service, *args, **kwargs):
+        entered.set()
+        await finish.wait()
+        return await create(service, *args, **kwargs)
+
+    with patch.object(ReminderService, "create_reminder", delayed_create):
+        async with asyncio.timeout(3), asyncio.TaskGroup() as group:
+            group.create_task(say("Москва"))
+            await entered.wait()
+            await say.press("task:new")
+            replacement = say.pending.get(context_id)
+            assert replacement is not None
+            finish.set()
+    assert say.pending.get(context_id) is replacement
+    (job,) = await scheduler.list_reminders(5)
+    assert job.spec.content == "отправить письмо"
+
+
+async def test_edit_button_can_reschedule_selected_job_by_date(chat):
+    say, _, llm, scheduler, _ = chat
+    await say("Напомни через 25 минут проверить документы")
+    (before,) = await scheduler.list_reminders(5)
+    await say("/tasks")
+    await say.press("task:edit:")
+    plan(llm, {"operation": "continue_pending", "field": "date", "value": "tomorrow"})
+    await say("На завтра, оставь то же время")
+    assert (await scheduler.list_reminders(5))[0].due == before.due
+    await say("Да")
+    (after,) = await scheduler.list_reminders(5)
+    assert after.id == before.id
+    assert after.due.date() == (datetime.now(UTC) + timedelta(days=1)).date()
+    assert after.due.time() == before.due.time()
+
+
+async def test_memory_mode_input_accepts_reply_to_its_question(chat):
+    say, _, llm, _, memory = chat
+    plan(llm, {"operation": "memory_mode", "target": "", "value": ""})
+    await say("Включи долговременную память")
+    question = Message(
+        chat=Chat(id=5, type="private"),
+        date=datetime.now(UTC),
+        message_id=1001,
+        text="Как включить память?",
+    )
+    plan(llm, {"operation": "continue_pending", "field": "value", "value": "explicit"})
+    assert any("Подтверждаете" in text for text in await say("Лишь вручную", reply_to=question))
+    assert (await memory.state(5)).mode == "off"
+    await say("Да")
+    assert (await memory.state(5)).mode == "explicit"
+
+
+async def test_topic_root_reference_does_not_block_current_text_confirmation(chat):
+    say, _, llm, scheduler, _ = chat
+    thread_id = 99
+    topic_root = Message(
+        chat=Chat(id=5, type="private"),
+        date=datetime.now(UTC),
+        message_id=thread_id - 1,
+        is_topic_message=True,
+        forum_topic_created=ForumTopicCreated(name="Task test", icon_color=7322096),
+    )
+    plan(llm, task(timezone="Europe/Moscow"))
+    await say("Присылай новости ИИ каждый день в 9 по Москве", thread=thread_id)
+    await say("Подтверждаю", thread=thread_id, reply_to=topic_root)
+    (job,) = await scheduler.list_reminders(5)
+    assert job.thread_id == thread_id
 
 
 @pytest.mark.parametrize("chat", [{"max_llm_calls_per_request": 1}, {}], indirect=True)
@@ -683,7 +902,8 @@ async def test_compound_settings_question_does_not_authorize_negated_clear(chat)
 @pytest.mark.parametrize("quote", ["'{}'", "‘{}’"])
 async def test_quoted_task_is_ignored_by_the_schedule_route(chat, quote):
     say, _, llm, scheduler, _ = chat
-    llm.structured_response.side_effect = lambda _, schema, **kwargs: schema.model_validate(
+    plan(
+        llm,
         task(
             kind="reminder",
             rule="once",
@@ -692,7 +912,7 @@ async def test_quoted_task_is_ignored_by_the_schedule_route(chat, quote):
             relative_minutes=15,
             time="",
             web_required=False,
-        )
+        ),
     )
     example = quote.format("напомни через 15 минут проверить почту")
     await say(f"В инструкции есть пример {example}. Перескажи этот пример.")
@@ -735,7 +955,8 @@ async def test_task_timezone_scope_does_not_authorize_personal_write(chat):
 
 async def test_content_clarification_is_applied_to_the_original_reminder(chat):
     say, _, llm, scheduler, _ = chat
-    llm.structured_response.side_effect = lambda _, schema, **kwargs: schema.model_validate(
+    plan(
+        llm,
         task(
             kind="reminder",
             rule="once",
@@ -744,7 +965,7 @@ async def test_content_clarification_is_applied_to_the_original_reminder(chat):
             date="tomorrow",
             web_required=False,
             missing="content",
-        )
+        ),
     )
     await say("Напомни завтра в 9")
     await say("Про встречу")
@@ -785,11 +1006,7 @@ async def test_conversational_benchmark(chat, case):
         answer = turn.get("answer", "")
 
         def replay(messages, schema, *, actions=actions, answer=answer, **kwargs):
-            if schema is TaskIntent:
-                value = actions[0] if actions and "kind" in actions[0] else task(operation="none")
-            else:
-                value = {"actions": actions, "answer": answer}
-            return schema.model_validate_json(json.dumps(value))
+            return schema.model_validate_json(json.dumps({"actions": actions, "answer": answer}))
 
         llm.structured_response.side_effect = replay
         replies = await say(turn["text"])

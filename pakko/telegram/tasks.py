@@ -19,13 +19,18 @@ from aiogram.types import (
     InlineKeyboardMarkup,
     Message,
 )
-from openai import APIError
 
-from pakko.assistant.service import AssistantService
-from pakko.control import PENDING_OPERATION_SECONDS, SELECTIONS, pending_decision
+from pakko.control import (
+    PENDING_OPERATION_SECONDS,
+    SELECTIONS,
+    PendingOperationManager,
+    ResolveTarget,
+    pending_decision,
+)
 from pakko.llm.client import ModelResponseError
+from pakko.memory.long_term import topics
 from pakko.memory.repository import Conversation, SQLiteMemoryRepository
-from pakko.request import RequestBudget, RequestLimitError, SpendLimitError
+from pakko.request import RequestLimitError, SpendLimitError
 from pakko.scheduling import OPEN_STATUSES, Reminder, ReminderService, ReminderSpec, TaskError
 from pakko.search.decision import (
     TRANSFORM,
@@ -38,11 +43,12 @@ from pakko.telegram.actions import inline_button
 from pakko.telegram.localization import profile_language, settings_ui, task_ui, ui
 from pakko.telegram.personal_memory import private_owner
 from pakko.telegram.reminders import KEY, RELATIVE, parse_local_time, parse_natural, parse_spec
-from pakko.telegram.triggers import has_direct_text
+from pakko.telegram.triggers import explicit_reply_id, has_direct_text
 from pakko.timezones import parse_timezone as normalize_timezone
 from pakko.timezones import resolve_timezone
+from pakko.tools.control import PendingInput, ScheduleInput
 from pakko.tools.exact import localize_wall_time
-from pakko.tools.scheduling import TASK_CANDIDATE, TaskIntent, allows_task_operation
+from pakko.tools.scheduling import TaskIntent
 
 logger = logging.getLogger(__name__)
 _LIST_TASKS = re.compile(
@@ -218,6 +224,26 @@ def build_spec(
     )
 
 
+def revision_intent(spec: ReminderSpec) -> TaskIntent:
+    return TaskIntent(
+        operation="update_reminder",
+        kind=spec.kind,
+        title="",
+        content="",
+        condition="",
+        target="",
+        timezone="",
+        rule="keep",
+        date="",
+        time="",
+        weekday=None,
+        relative_minutes=None,
+        interval_minutes=None,
+        missing="",
+        web_required=spec.use_web,
+    )
+
+
 def task_date(value: datetime, zone: str, language: str) -> str:
     local = value.astimezone(resolve_timezone(zone))
     return local.strftime("%Y-%m-%d, %H:%M" if language == "en" else "%d.%m.%Y, %H:%M")
@@ -246,9 +272,12 @@ def schedule_label(spec: ReminderSpec, language: str) -> str:
             f"{task_ui(language, 'interval_rule', minutes=spec.interval_minutes)} · {spec.timezone}"
         )
     rule = task_ui(language, spec.rule)
-    if spec.rule == "weekly":
+    if spec.rule == "weekdays" and spec.weekdays == (0, 1, 2, 3, 4):
+        rule = ui(language, "по будням", "Monday to Friday")
+    elif spec.rule in {"weekly", "weekdays"}:
         days = ui(language, "пн вт ср чт пт сб вс", "Mon Tue Wed Thu Fri Sat Sun").split()
-        rule += f" ({days[spec.local_start.weekday()]})"
+        selected = (spec.local_start.weekday(),) if spec.rule == "weekly" else spec.weekdays
+        rule += f" ({', '.join(days[day] for day in selected)})"
     if spec.rule == "monthly":
         rule += f" ({spec.local_start.day})"
     return f"{rule} · {spec.local_start:%H:%M} · {spec.timezone}"
@@ -259,6 +288,7 @@ class PendingTask:
     context: int
     expires: float
     mode: str
+    owner: int
     intent: TaskIntent | None = None
     spec: ReminderSpec | None = None
     job: Reminder | None = None
@@ -287,6 +317,7 @@ class PendingTask:
             route.context_id,
             monotonic() + PENDING_OPERATION_SECONDS,
             mode,
+            route.telegram_chat_id,
             intent,
             spec,
             job,
@@ -302,18 +333,16 @@ class TaskControls:
         self,
         repository: SQLiteMemoryRepository,
         service: ReminderService,
-        assistant: AssistantService,
+        pending: PendingOperationManager,
         conversation_for: Callable[[Message, int | None], Awaitable[Conversation]],
         callback_allowed: Callable[[CallbackQuery], bool],
     ) -> None:
         self.repository = repository
         self.service = service
         self.settings = service.settings
-        self.assistant = assistant
+        self.pending = pending
         self.conversation_for = conversation_for
         self.callback_allowed = callback_allowed
-        self.pending: dict[int, PendingTask] = {}
-        self.on_pending: Callable[[int], None] | None = None
 
     async def remember(
         self,
@@ -328,22 +357,20 @@ class TaskControls:
             state = replace(
                 state, generation=await self.repository.pending_generation(state.context)
             )
-        now = monotonic()
-        self.pending = {key: value for key, value in self.pending.items() if value.expires > now}
-        if len(self.pending) >= 1024:
-            self.pending.pop(next(iter(self.pending)))
-        if self.on_pending:
-            self.on_pending(state.context)
-        self.pending[state.context] = state
+        self.pending.put(state.context, state)
         return state
 
     def require_pending(self, expected: PendingTask) -> None:
-        current = self.pending.get(expected.context)
+        current = self.pending.get(expected.context, PendingTask)
         if current is None or current.expires <= monotonic() or current.token != expected.token:
             raise TaskError("expired_action")
 
+    def claim_pending(self, expected: PendingTask) -> None:
+        self.require_pending(expected)
+        self.pending.discard(expected.context, PendingTask)
+
     def current(self, route: Conversation) -> PendingTask | None:
-        pending = self.pending.get(route.context_id)
+        pending = self.pending.get(route.context_id, PendingTask)
         return pending if pending and pending.expires > monotonic() else None
 
     async def prompt(
@@ -361,8 +388,8 @@ class TaskControls:
             parse_mode=None,
             reply_markup=ForceReply(),
         )
-        if self.pending.get(state.context) is state and isinstance(sent, Message):
-            self.pending[state.context] = replace(state, prompt_id=sent.message_id)
+        if self.pending.get(state.context, PendingTask) is state and isinstance(sent, Message):
+            self.pending.put(state.context, replace(state, prompt_id=sent.message_id))
 
     async def language(self, route: Conversation, profile: str | None) -> str:
         return route.ui_language or profile_language(profile, self.settings.default_ui_language)
@@ -388,7 +415,7 @@ class TaskControls:
             return
         try:
             self.require(route, owner)
-            self.pending.pop(route.context_id, None)
+            self.pending.discard(route.context_id, PendingTask)
             action, _, args = (command.args or "").partition(" ")
             if command.command == "reminders" and action in {"add", "edit"}:
                 zone = await self.timezone_for(route)
@@ -459,40 +486,69 @@ class TaskControls:
             parse_mode=None,
         )
 
+    async def create_reminder(
+        self,
+        message: Message,
+        route: Conversation,
+        owner: int,
+        spec: ReminderSpec,
+        now: datetime,
+        lang: str,
+        *,
+        expected: PendingTask | None = None,
+    ) -> None:
+        if expected is not None:
+            self.claim_pending(expected)
+        try:
+            saved = await self.service.create_reminder(
+                owner,
+                spec,
+                now,
+                context_id=route.context_id,
+                context_generation=expected.generation if expected else None,
+                creation_key=expected.token if expected else None,
+            )
+        except SQLiteError:
+            if expected and self.pending.get(route.context_id) is None:
+                await self.remember(expected)
+            raise
+        await self.saved(message, saved, lang)
+
     async def handle_text(
         self,
         message: Message,
         text: str,
         route: Conversation,
-        budget: RequestBudget,
         lang: str,
     ) -> bool:
         owner = private_owner(message)
         state = self.current(route) if owner else None
         if state and not await self.repository.pending_is_current(route, state.generation):
-            if self.pending.get(route.context_id) is state:
-                self.pending.pop(route.context_id, None)
+            if self.pending.get(route.context_id, PendingTask) is state:
+                self.pending.discard(route.context_id, PendingTask)
             state = None
         if state and self.current(route) is not state:
             state = None
         decision = text.strip().casefold().rstrip(".! ")
+        reply_id = explicit_reply_id(message)
         pending_reply = None
         if state:
             action: Literal["update", "create"] = "update" if state.job else "create"
             pending_reply = pending_decision(
                 text, action="delete" if state.mode == "delete" else action
             )
+        stale_reply = state is not None and reply_id is not None and reply_id != state.prompt_id
         if state and pending_reply == "cancel":
-            self.pending.pop(route.context_id, None)
+            if stale_reply:
+                await message.answer(task_ui(lang, "expired_action"), parse_mode=None)
+                return True
+            self.pending.discard(route.context_id, PendingTask)
             await message.answer(task_ui(lang, "draft_discarded"), parse_mode=None)
             return True
         if state and state.mode in {"confirm", "delete"} and owner is not None:
             if pending_reply == "confirm":
                 try:
-                    if (
-                        message.reply_to_message
-                        and message.reply_to_message.message_id != state.prompt_id
-                    ):
+                    if stale_reply:
                         raise TaskError("expired_action")
                     self.require(route, owner)
                     await self.confirm(message, route, state, owner, lang, datetime.now(UTC))
@@ -516,6 +572,9 @@ class TaskControls:
                 ]
                 selected = named[0] if len(named) == 1 else None
             if selected is not None:
+                if stale_reply:
+                    await message.answer(task_ui(lang, "expired_action"), parse_mode=None)
+                    return True
                 try:
                     await self.apply_intent(
                         message,
@@ -532,10 +591,7 @@ class TaskControls:
             state = None
         instruction = unquoted_request(text)
         if state and state.mode in {"zone", "exact_zone", "natural_zone", "personal_zone"}:
-            is_reply = (
-                message.reply_to_message is not None
-                and message.reply_to_message.message_id == state.prompt_id
-            )
+            is_reply = reply_id is not None and reply_id == state.prompt_id
             if not is_reply:
                 try:
                     parse_timezone(instruction)
@@ -543,17 +599,12 @@ class TaskControls:
                     state = None
         if state and state.mode in {"edit", "draft_edit", "clarify"}:
             if (
-                not (
-                    message.reply_to_message
-                    and message.reply_to_message.message_id == state.prompt_id
-                )
+                not (reply_id is not None and reply_id == state.prompt_id)
                 and not parse_local_time(text)
                 and not draft_parameter(text, state.intent)
                 and not REVISE_TEXT.match(text)
             ):
                 state = None
-        if not state and not TASK_CANDIDATE.search(instruction):
-            return False
         if TRANSFORM.match(instruction) or re.match(
             r"^(?:перескажи|проанализируй (?:эту фразу|текст)|analy[sz]e this (?:text|sentence))\b",
             instruction,
@@ -571,10 +622,26 @@ class TaskControls:
                 self.require(route, owner)
                 await self.panel(message, owner, lang, page=0, edit=False)
                 return True
+            if state is not None and stale_reply:
+                await message.answer(task_ui(lang, "expired_action"), parse_mode=None)
+                return True
             if state and state.mode == "personal_zone" and owner is not None:
                 value = parse_timezone(text)
-                await self.repository.set_user_preference(owner, "timezone", value)
-                self.pending.pop(route.context_id, None)
+                self.claim_pending(state)
+                try:
+                    changed = await self.repository.set_user_preference(
+                        owner,
+                        "timezone",
+                        value,
+                        context_id=route.context_id,
+                        generation=state.generation,
+                    )
+                except SQLiteError:
+                    if self.pending.get(route.context_id) is None:
+                        await self.remember(state)
+                    raise
+                if not changed:
+                    raise TaskError("expired_action")
                 await message.answer(task_ui(lang, "timezone_set", zone=value), parse_mode=None)
                 if state.on_saved is not None:
                     await state.on_saved()
@@ -598,14 +665,9 @@ class TaskControls:
                     )
                 else:
                     spec = replace(parse_spec(state.original, value), language=lang)
-                    job = await self.service.create_reminder(
-                        owner,
-                        spec,
-                        now,
-                        context_id=route.context_id,
+                    await self.create_reminder(
+                        message, route, owner, spec, now, lang, expected=state
                     )
-                    self.pending.pop(route.context_id, None)
-                    await self.saved(message, job, lang)
                 return True
             if owner is not None and not state:
                 # The exact fast path has no provider cost and still passes the same write checks.
@@ -623,14 +685,12 @@ class TaskControls:
                             "timezone_prompt",
                         )
                     else:
-                        await self.saved(
+                        await self.create_reminder(
                             message,
-                            await self.service.create_reminder(
-                                owner,
-                                replace(spec, language=lang),
-                                now,
-                                context_id=route.context_id,
-                            ),
+                            route,
+                            owner,
+                            replace(spec, language=lang),
+                            now,
                             lang,
                         )
                     return True
@@ -638,14 +698,7 @@ class TaskControls:
                 self.require(route, owner)
                 value = parse_timezone(text)
                 spec = replace(parse_natural(state.original, now, value), language=lang)
-                job = await self.service.create_reminder(
-                    owner,
-                    spec,
-                    now,
-                    context_id=route.context_id,
-                )
-                self.pending.pop(route.context_id, None)
-                await self.saved(message, job, lang)
+                await self.create_reminder(message, route, owner, spec, now, lang, expected=state)
                 return True
 
             if state and owner is not None and (clock := parse_local_time(text)):
@@ -654,23 +707,7 @@ class TaskControls:
                 elif state.spec is not None or state.job is not None:
                     previous = state.spec or (state.job.spec if state.job else None)
                     assert previous is not None
-                    intent = TaskIntent(
-                        operation="update_reminder",
-                        kind=previous.kind,
-                        title="",
-                        content="",
-                        condition="",
-                        target="",
-                        timezone="",
-                        rule=previous.rule,
-                        date="",
-                        time=clock,
-                        weekday=None,
-                        relative_minutes=None,
-                        interval_minutes=None,
-                        missing="",
-                        web_required=previous.use_web,
-                    )
+                    intent = revision_intent(previous).model_copy(update={"time": clock})
                 else:
                     intent = None
                 if intent is not None:
@@ -682,46 +719,84 @@ class TaskControls:
                 intent = state.intent.model_copy(update={field: parameter_value, "missing": ""})
                 await self.apply_intent(message, route, lang, intent, now, text, state=state)
                 return True
-            if (
-                budget.calls_left <= 1
-                and not state
-                and not any(
-                    allows_task_operation(instruction, operation)
-                    for operation in (
-                        "create_reminder",
-                        "update_reminder",
-                        "cancel_reminder",
-                        "pause_reminder",
-                        "resume_reminder",
-                    )
-                )
-            ):
-                return False
-            source = text
-            if state and state.mode == "clarify":
-                source = f"{state.original}\nFollow-up from the user: {text}"
-            elif state and (state.job or state.spec):
-                source = f"Update the selected task according to this new schedule: {text}"
-            intent = await self.assistant.interpret_task(source, now, zone, budget)
-            if intent.operation == "none":
-                return False
-            if state is not None:
-                if self.current(route) is not state:
-                    return True
-                if state.intent is not None and intent.operation != state.intent.operation:
-                    return False
-                if state.mode in {"confirm", "edit", "draft_edit"} and intent.operation not in {
-                    "update_reminder",
-                    "create_reminder",
-                }:
-                    return False
-            elif not allows_task_operation(instruction, intent.operation):
-                return False
-            await self.apply_intent(message, route, lang, intent, now, source, state=state)
-            return True
-        except (ValueError, SQLiteError, APIError, RequestLimitError, ModelResponseError) as exc:
+            return False
+        except (ValueError, SQLiteError, RequestLimitError, ModelResponseError) as exc:
             await self.error(message, lang, exc)
             return True
+
+    async def continue_intent(
+        self,
+        message: Message,
+        route: Conversation,
+        lang: str,
+        state: PendingTask,
+        detail: PendingInput,
+    ) -> bool:
+        self.require_pending(state)
+        value = detail.value
+        field = detail.field
+        if (
+            isinstance(value, str)
+            and field == "timezone"
+            and state.mode
+            in {
+                "zone",
+                "exact_zone",
+                "natural_zone",
+                "personal_zone",
+            }
+        ):
+            return await self.handle_text(message, parse_timezone(value), route, lang)
+        if isinstance(value, str) and field == "choice" and state.mode == "choose":
+            selected = next(
+                (str(i) for i, job in enumerate(state.choices, 1) if value == job.id), value
+            )
+            if selected in {str(i) for i in range(1, len(state.choices) + 1)}:
+                return await self.handle_text(message, selected, route, lang)
+            return False
+
+        previous = state.spec or (state.job.spec if state.job else None)
+        intent = state.intent or (revision_intent(previous) if previous else None)
+        if intent is None:
+            return False
+        editable = state.mode in {"confirm", "edit", "draft_edit"} and previous is not None
+        if not (
+            (
+                editable
+                and field
+                in {"time", "timezone", "date", "schedule", "weekday", "content", "condition"}
+            )
+            or (state.mode == "clarify" and field == intent.missing)
+            or (state.mode == "zone" and field == "time" and isinstance(value, ScheduleInput))
+        ):
+            return False
+
+        changes: dict[str, object] = {"missing": ""}
+        if field == "time":
+            clock = parse_local_time(value.time if isinstance(value, ScheduleInput) else value)
+            if clock is None:
+                changes.update(time="", missing="time")
+            else:
+                changes.update(time=clock, relative_minutes=None)
+                if isinstance(value, ScheduleInput):
+                    changes["timezone"] = parse_timezone(value.timezone)
+        elif not isinstance(value, str) or not value:
+            return False
+        elif field == "schedule":
+            changes.update(rule=value, date="", relative_minutes=None)
+        elif field == "weekday":
+            if value not in {"0", "1", "2", "3", "4", "5", "6"}:
+                return False
+            changes.update(rule="weekly", weekday=int(value), date="", relative_minutes=None)
+        else:
+            changes[field] = value
+            if field == "date":
+                changes["relative_minutes"] = None
+        revised = TaskIntent.model_validate({**intent.model_dump(), **changes}, strict=True)
+        await self.apply_intent(
+            message, route, lang, revised, datetime.now(UTC), state.original, state=state
+        )
+        return True
 
     async def apply_intent(
         self,
@@ -733,6 +808,7 @@ class TaskControls:
         source: str,
         *,
         state: PendingTask | None = None,
+        resolve_target: ResolveTarget | None = None,
     ) -> None:
         owner = private_owner(message)
         if owner is None:
@@ -754,22 +830,45 @@ class TaskControls:
             and not (state and state.spec)
         ):
             target = intent.target.strip().casefold()
-            matches = [
+            words = topics(target)
+            jobs = [
                 item
                 for item in await self.service.list_reminders(owner)
                 if item.status in OPEN_STATUSES
-                and target
-                and target in f"{item.spec.title}\n{item.spec.content}".casefold()
             ]
-            if not matches:
-                await message.answer(
-                    ui(lang, "Какую задачу вы имеете в виду?", "Which task do you mean?")
+            matches = [
+                item
+                for item in jobs
+                if target
+                and (
+                    target in f"{item.spec.title}\n{item.spec.content}".casefold()
+                    or (words and words <= topics(f"{item.spec.title} {item.spec.content}"))
                 )
+            ]
+            if not jobs:
                 await self.panel(message, owner, lang, page=0, edit=False)
                 return
-            if len(matches) > 1:
-                options = tuple(matches[:9])
-                await self.remember(
+            if not matches and target and resolve_target is not None:
+                # Show only a bounded set of owned records to the selector.
+                pool = jobs[:9]
+                resolved = await resolve_target(
+                    target,
+                    [
+                        {
+                            "id": item.id,
+                            "label": item.spec.title or item.spec.content[:100],
+                            "topic": item.spec.content[:120],
+                            "kind": item.spec.kind,
+                            "rule": item.spec.rule,
+                            "time": item.spec.local_start.strftime("%H:%M"),
+                        }
+                        for item in pool
+                    ],
+                )
+                matches = [item for item in pool if item.id == resolved]
+            if len(matches) != 1:
+                options = tuple((matches or jobs)[:9])
+                active = await self.remember(
                     PendingTask.open(
                         route,
                         "choose",
@@ -783,19 +882,27 @@ class TaskControls:
                     name = option.spec.title or option.spec.content[:100]
                     due = task_date(option.due, option.spec.timezone, lang)
                     lines.append(f"{index}. {name} · {due}")
-                await message.answer("\n".join(lines), parse_mode=None)
+                sent = await message.answer("\n".join(lines), parse_mode=None)
+                if self.current(route) is active and isinstance(sent, Message):
+                    self.pending.put(route.context_id, replace(active, prompt_id=sent.message_id))
                 return
             job = matches[0]
         if intent.operation == "cancel_reminder" and job:
-            await self.delete_prompt(message, route, job, lang, edit=False)
+            await self.delete_prompt(message, route, job, lang, edit=False, expected=state)
         elif intent.operation in {"pause_reminder", "resume_reminder"} and job:
             paused = intent.operation == "pause_reminder"
             until = pause_until(intent, job, now) if paused else None
+            if state is not None:
+                self.claim_pending(state)
             if not await self.service.set_paused(
-                job, paused, now, until=until, context_id=route.context_id
+                job,
+                paused,
+                now,
+                until=until,
+                context_id=route.context_id,
+                context_generation=state.generation if state else None,
             ):
                 raise TaskError("changed")
-            self.pending.pop(route.context_id, None)
             text = (
                 ui(lang, "Задача приостановлена до", "Task paused until")
                 + f" {task_date(until, job.spec.timezone, lang)} · {job.spec.timezone}"
@@ -931,25 +1038,19 @@ class TaskControls:
         ):
             raise TaskError("private_or_search")
         if job is None and spec.kind == "reminder":
-            if expected is not None:
-                self.require_pending(expected)
-                self.pending.pop(route.context_id, None)
-            try:
-                saved = await self.service.create_reminder(
-                    owner,
-                    spec,
-                    now,
-                    context_id=route.context_id,
-                    context_generation=expected.generation if expected else None,
-                    creation_key=expected.token if expected else None,
-                )
-            except SQLiteError:
-                if expected and self.pending.get(route.context_id) is None:
-                    await self.remember(expected)
-                raise
-            await self.saved(message, saved, lang)
+            await self.create_reminder(message, route, owner, spec, now, lang, expected=expected)
             return
-        await self.preview(message, route, spec, now, lang, job, expected=expected)
+        await self.preview(
+            message,
+            route,
+            spec,
+            now,
+            lang,
+            job,
+            expected=expected,
+            intent=intent,
+            original=original,
+        )
 
     async def preview(
         self,
@@ -961,6 +1062,8 @@ class TaskControls:
         job: Reminder | None,
         *,
         expected: PendingTask | None = None,
+        intent: TaskIntent | None = None,
+        original: str = "",
     ) -> None:
         due = spec.local_start.replace(tzinfo=resolve_timezone(spec.timezone), fold=spec.fold or 0)
         lines = [
@@ -994,7 +1097,9 @@ class TaskControls:
             lines.append(f"{task_ui(lang, 'limits')} — {limits}")
         token = uuid4().hex[:16]
         state = await self.remember(
-            PendingTask.open(route, "confirm", spec=spec, job=job, token=token),
+            PendingTask.open(
+                route, "confirm", spec=spec, job=job, token=token, intent=intent, original=original
+            ),
             expected=expected,
         )
         sent = await message.answer(
@@ -1016,8 +1121,8 @@ class TaskControls:
                 ]
             ),
         )
-        if self.pending.get(route.context_id) is state and isinstance(sent, Message):
-            self.pending[route.context_id] = replace(state, prompt_id=sent.message_id)
+        if self.pending.get(route.context_id, PendingTask) is state and isinstance(sent, Message):
+            self.pending.put(route.context_id, replace(state, prompt_id=sent.message_id))
 
     async def panel(
         self,
@@ -1114,9 +1219,12 @@ class TaskControls:
         lang: str,
         *,
         edit: bool,
+        expected: PendingTask | None = None,
     ) -> None:
         token = uuid4().hex[:16]
-        state = await self.remember(PendingTask.open(route, "delete", job=job, token=token))
+        state = await self.remember(
+            PendingTask.open(route, "delete", job=job, token=token), expected=expected
+        )
         sent = await self.screen(
             message,
             task_ui(lang, "delete_prompt", title=job.spec.title or job.spec.content[:100]),
@@ -1131,8 +1239,8 @@ class TaskControls:
         prompt_id = (
             message.message_id if edit else (sent.message_id if isinstance(sent, Message) else None)
         )
-        if self.pending.get(route.context_id) is state:
-            self.pending[route.context_id] = replace(state, prompt_id=prompt_id)
+        if self.pending.get(route.context_id, PendingTask) is state:
+            self.pending.put(route.context_id, replace(state, prompt_id=prompt_id))
 
     async def confirm(
         self,
@@ -1145,7 +1253,7 @@ class TaskControls:
     ) -> None:
         if self.current(route) is not state:
             raise TaskError("expired_action")
-        self.pending.pop(route.context_id, None)
+        self.pending.discard(route.context_id, PendingTask)
         try:
             if not await self.repository.pending_is_current(route, state.generation):
                 raise TaskError("expired_action")
@@ -1234,7 +1342,7 @@ class TaskControls:
                     await query.answer()
                     await self.panel(message, owner, lang, page=0, edit=True)
                     return
-                self.pending.pop(route.context_id, None)
+                self.pending.discard(route.context_id, PendingTask)
                 await query.answer()
                 if action == "revise":
                     await self.prompt(
@@ -1244,6 +1352,8 @@ class TaskControls:
                             "edit" if state.job else "draft_edit",
                             job=state.job,
                             spec=state.spec,
+                            intent=state.intent,
+                            original=state.original,
                         ),
                         lang,
                         "edit_prompt",
@@ -1252,7 +1362,7 @@ class TaskControls:
                     await self.panel(message, owner, lang, page=0, edit=True)
                 return
             if action == "list" and re.fullmatch(r"\d{1,2}", key):
-                self.pending.pop(route.context_id, None)
+                self.pending.discard(route.context_id, PendingTask)
                 await query.answer()
                 await self.panel(message, owner, lang, page=int(key), edit=True)
                 return

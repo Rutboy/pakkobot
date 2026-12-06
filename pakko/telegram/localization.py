@@ -317,8 +317,10 @@ MEMORY_TEXT = {
     ),
     "save_failed": ("Не удалось сохранить запись.", "Pakko couldn't save the record."),
     "invalid": (
-        "Проверьте текст или откройте запись в /memory.",
-        "Check the statement or open its record in /memory.",
+        "Память принимает поддерживаемые сведения о вас, проектах и предпочтениях. "
+        "Проверьте формулировку или откройте запись в /memory.",
+        "Memory accepts supported facts about you, projects, and preferences. "
+        "Check the wording or open the record in /memory.",
     ),
     "multiple": (
         "Найдено несколько совпадений. Выберите запись в /memory.",

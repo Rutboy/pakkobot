@@ -540,6 +540,39 @@ class OpenAIResponsesClient:
         fallback.tool_results = tuple(session.successes)
         return fallback
 
+    async def function_candidates(
+        self,
+        messages: list[dict[str, Any]],
+        functions: list[dict[str, Any]],
+        *,
+        budget: RequestBudget,
+        output_limit: int = 1200,
+    ) -> tuple[LLMResult, list[tuple[str, str]]]:
+        """Return one completed batch of proposals; this client never executes them."""
+        effort = supported_effort(
+            self._settings.openai_model,
+            "none" if self._settings.max_reasoning_effort == "none" else "low",
+        )
+        params = {
+            "model": self._settings.openai_model,
+            "input": messages,
+            "store": False,
+            "truncation": "disabled",
+            "tools": functions,
+            "tool_choice": "auto",
+            "parallel_tool_calls": True,
+            **({"reasoning": {"effort": effort}} if effort is not None else {}),
+        }
+        items: list[Any] = []
+        result = await self._request(
+            params, budget, min(output_limit, self._settings.max_output_tokens), output_items=items
+        )
+        if result.status != "completed":
+            raise ModelResponseError("Function proposals did not complete")
+        return result, [
+            (item.name, item.arguments) for item in items if item.type == "function_call"
+        ]
+
     async def structured_response(
         self,
         messages: list[dict[str, Any]],

@@ -504,6 +504,7 @@ class ReminderService:
         *,
         until: datetime | None = None,
         context_id: int | None = None,
+        context_generation: str | None = None,
     ) -> bool:
         if not self.allowed(job.user_id):
             return False
@@ -528,6 +529,7 @@ class ReminderService:
                 db,
                 job.user_id,
                 context_id,
+                generation=context_generation,
                 uses_web=not paused and job.spec.needs_web,
             )
             cursor = await db.execute(

@@ -177,6 +177,7 @@ venv.bak/
 !/docs/guest-mode.md
 !/docs/scheduling.md
 !/docs/conversational-control.md
+!/docs/conversational-control-audit.md
 !/docs/validation.md
 !/docs/release-candidate.md
 

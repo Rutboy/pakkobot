@@ -46,6 +46,7 @@ from pakko.memory.repository import AnswerLink, DeliveryReceipt
 from pakko.request import RequestSlots, Stage
 from pakko.summarization import SummarizationService
 from pakko.telegram.handlers import build_router
+from pakko.tools.control import ControlPlan
 
 
 @pytest.fixture
@@ -71,6 +72,7 @@ async def runtime(tmp_path: Path, request):
     repository = SQLiteMemoryRepository(settings.database_path)
     await repository.init()
     llm = AsyncMock(spec=OpenAIResponsesClient)
+    llm.structured_response.return_value = ControlPlan(actions=[], answer="")
     summary = SummarizationService(settings, repository, llm)
     assistant = AssistantService(settings, MemoryService(settings, repository), llm, summary)
     dispatcher = Dispatcher()

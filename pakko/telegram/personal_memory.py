@@ -17,12 +17,18 @@ from aiogram.types import (
 )
 
 from pakko.analytics import ProductEvent
-from pakko.control import PENDING_OPERATION_SECONDS, SELECTIONS, pending_decision
+from pakko.control import (
+    PENDING_OPERATION_SECONDS,
+    SELECTIONS,
+    PendingOperationManager,
+    ResolveTarget,
+    pending_decision,
+)
 from pakko.memory.long_term import LongTermMemory, MemoryMode, MemoryRecord, parse_claim, topics
 from pakko.memory.repository import Conversation
 from pakko.telegram.actions import inline_button
 from pakko.telegram.localization import memory_ui, profile_language, settings_ui, task_ui, ui
-from pakko.telegram.triggers import has_direct_text
+from pakko.telegram.triggers import explicit_reply_id, has_direct_text
 from pakko.tools.control import MemoryIntent
 
 logger = logging.getLogger(__name__)
@@ -67,13 +73,13 @@ class MemoryPending:
     generation: str | None = None
     prompt_id: int | None = None
     token: str = ""
+    record: MemoryRecord | None = None
 
 
 class MemoryControls:
-    def __init__(self, store: LongTermMemory) -> None:
+    def __init__(self, store: LongTermMemory, pending: PendingOperationManager) -> None:
         self.store = store
-        self.pending: dict[int, MemoryPending] = {}
-        self.on_pending: Callable[[int], None] | None = None
+        self.pending = pending
 
     @staticmethod
     def direct(text: str) -> MemoryIntent | None:
@@ -94,18 +100,12 @@ class MemoryControls:
             pending = replace(
                 pending, generation=await self.store.repository.pending_generation(route.context_id)
             )
-        now = monotonic()
-        self.pending = {key: value for key, value in self.pending.items() if value.expires > now}
-        if len(self.pending) >= 1024:
-            self.pending.pop(next(iter(self.pending)))
-        if self.on_pending:
-            self.on_pending(route.context_id)
-        self.pending[route.context_id] = pending
+        self.pending.put(route.context_id, pending)
         return pending
 
     def _attach_prompt(self, route: Conversation, state: MemoryPending, sent: Message) -> None:
-        if self.pending.get(route.context_id) is state and isinstance(sent, Message):
-            self.pending[route.context_id] = replace(state, prompt_id=sent.message_id)
+        if self.pending.get(route.context_id, MemoryPending) is state and isinstance(sent, Message):
+            self.pending.put(route.context_id, replace(state, prompt_id=sent.message_id))
 
     async def request_purge(
         self,
@@ -151,7 +151,7 @@ class MemoryControls:
         *,
         discard: bool,
     ) -> None:
-        state = self.pending.get(route.context_id)
+        state = self.pending.get(route.context_id, MemoryPending)
         if (
             not state
             or state.owner != owner
@@ -159,12 +159,12 @@ class MemoryControls:
             or state.prompt_id != message.message_id
             or state.expires <= monotonic()
             or not await self.store.repository.pending_is_current(route, state.generation)
-            or self.pending.get(route.context_id) is not state
+            or self.pending.get(route.context_id, MemoryPending) is not state
         ):
             await message.answer(task_ui(lang, "expired_action"), parse_mode=None)
             return
         if discard:
-            self.pending.pop(route.context_id, None)
+            self.pending.discard(route.context_id, MemoryPending)
             await message.answer(task_ui(lang, "draft_discarded"), parse_mode=None)
         else:
             await self._purge(message, route, lang, state)
@@ -176,7 +176,7 @@ class MemoryControls:
         lang: str,
         state: MemoryPending,
     ) -> None:
-        self.pending.pop(route.context_id, None)
+        self.pending.discard(route.context_id, MemoryPending)
         try:
             deleted = await self.store.delete(
                 state.owner,
@@ -185,7 +185,7 @@ class MemoryControls:
                 generation=state.generation,
             )
         except SQLiteError:
-            if route.context_id not in self.pending:
+            if self.pending.get(route.context_id) is None:
                 await self._wait(route, state)
             raise
         await message.answer(memory_ui(lang, "cleared" if deleted else "changed"))
@@ -198,24 +198,34 @@ class MemoryControls:
         text: str,
     ) -> bool:
         owner = private_owner(message)
-        state = self.pending.get(route.context_id)
+        state = self.pending.get(route.context_id, MemoryPending)
         if not state or owner is None or owner != state.owner or route.private:
             return False
         if state.expires <= monotonic() or not await self.store.repository.pending_is_current(
             route,
             state.generation,
         ):
-            if self.pending.get(route.context_id) is state:
-                self.pending.pop(route.context_id, None)
+            if self.pending.get(route.context_id, MemoryPending) is state:
+                self.pending.discard(route.context_id, MemoryPending)
             return False
-        if self.pending.get(route.context_id) is not state:
+        if self.pending.get(route.context_id, MemoryPending) is not state:
             return False
         key = text.casefold().strip().rstrip(".!")
         decision = pending_decision(
-            text, action="memory" if state.intent.operation == "memory_mode" else None
+            text,
+            action="memory"
+            if state.intent.operation == "memory_mode"
+            else "delete"
+            if state.record is not None
+            else None,
         )
+        reply_id = explicit_reply_id(message)
+        stale_reply = reply_id is not None and reply_id != state.prompt_id
         if decision == "cancel":
-            self.pending.pop(route.context_id, None)
+            if stale_reply:
+                await message.answer(task_ui(lang, "expired_action"), parse_mode=None)
+                return True
+            self.pending.discard(route.context_id, MemoryPending)
             await message.answer(task_ui(lang, "draft_discarded"), parse_mode=None)
             return True
         if state.choices:
@@ -224,25 +234,37 @@ class MemoryControls:
                 index = int(key) - 1
             if not 0 <= index < len(state.choices):
                 return False
-            self.pending.pop(route.context_id, None)
-            await self._change_record(message, route, lang, state.intent, state.choices[index])
+            if stale_reply:
+                await message.answer(task_ui(lang, "expired_action"), parse_mode=None)
+                return True
+            self.pending.discard(route.context_id, MemoryPending)
+            await self._select_record(message, route, lang, state, state.choices[index])
             return True
         if state.intent.operation == "memory_mode" and not state.intent.value:
             mode = _MODE_TEXT.get(key)
             if mode is None:
                 return False
-            self.pending.pop(route.context_id, None)
+            if stale_reply:
+                await message.answer(task_ui(lang, "expired_action"), parse_mode=None)
+                return True
+            self.pending.discard(route.context_id, MemoryPending)
             await self.apply(message, route, lang, state.intent.model_copy(update={"value": mode}))
             return True
         if decision != "confirm":
             return False
-        if message.reply_to_message and message.reply_to_message.message_id != state.prompt_id:
+        if stale_reply:
             await message.answer(task_ui(lang, "expired_action"), parse_mode=None)
+            return True
+        if state.record is not None:
+            self.pending.discard(route.context_id, MemoryPending)
+            await self._change_record(
+                message, route, lang, state.intent, state.record, generation=state.generation
+            )
             return True
         if state.intent.operation == "memory_clear":
             await self._purge(message, route, lang, state)
             return True
-        self.pending.pop(route.context_id, None)
+        self.pending.discard(route.context_id, MemoryPending)
         try:
             mode = cast(
                 MemoryMode,
@@ -256,7 +278,7 @@ class MemoryControls:
                 generation=state.generation,
             )
         except SQLiteError:
-            if route.context_id not in self.pending:
+            if self.pending.get(route.context_id) is None:
                 await self._wait(route, state)
             raise
         if not saved:
@@ -274,6 +296,8 @@ class MemoryControls:
         route: Conversation,
         lang: str,
         intent: MemoryIntent,
+        *,
+        resolve_target: ResolveTarget | None = None,
     ) -> None:
         owner = private_owner(message)
         if owner is None or route.private:
@@ -304,13 +328,14 @@ class MemoryControls:
                 if mode:
                     self._attach_prompt(route, active, await self._consent(message, lang, mode))
                 else:
-                    await message.answer(
+                    sent = await message.answer(
                         ui(
                             lang,
                             "Как включить память — только по просьбе или автоматически?",
                             "Which mode should I use, only on request or automatic?",
                         )
                     )
+                    self._attach_prompt(route, active, sent)
         elif intent.operation == "memory_save":
             try:
                 parse_claim(intent.value, self.store.settings.max_memory_record_chars)
@@ -340,20 +365,31 @@ class MemoryControls:
         else:
             records = await self.store.list_records(owner)
             matches = self._find(records, intent.target) if intent.target else records
+            if not matches and intent.target and resolve_target is not None:
+                pool = records[:9]
+                resolved = await resolve_target(
+                    intent.target,
+                    [
+                        {"id": row.id, "subject": row.subject, "label": row.content[:100]}
+                        for row in pool
+                    ],
+                )
+                matches = [row for row in pool if row.id == resolved]
             if intent.operation == "memory_list":
                 selected = matches[:10]
                 text = "\n".join(f"• {item.content}" for item in selected)
                 await message.answer(text or memory_ui(lang, "none"), parse_mode=None)
-            elif not matches:
+            elif not records:
                 await message.answer(memory_ui(lang, "none"))
-            elif not intent.target or len(matches) > 1:
-                choices = tuple(matches[:9])
-                await self._wait(route, replace(pending, choices=choices))
+            elif not intent.target or len(matches) != 1:
+                choices = tuple((matches or records)[:9])
+                active = await self._wait(route, replace(pending, choices=choices))
                 lines = [ui(lang, "Какую запись выбрать?", "Which record should I use?")]
                 lines.extend(f"{i}. {item.content}" for i, item in enumerate(choices, 1))
-                await message.answer("\n".join(lines)[:3900], parse_mode=None)
+                sent = await message.answer("\n".join(lines)[:3900], parse_mode=None)
+                self._attach_prompt(route, active, sent)
             else:
-                await self._change_record(message, route, lang, intent, matches[0])
+                await self._select_record(message, route, lang, pending, matches[0])
 
     @staticmethod
     def _mode_label(lang: str, mode: MemoryMode) -> str:
@@ -368,12 +404,34 @@ class MemoryControls:
 
     @staticmethod
     def _find(records: list[MemoryRecord], target: str) -> list[MemoryRecord]:
-        words = topics(target)
+        key = target.strip().casefold()
+        words = topics(key)
+        subject = "profession" if words & {"професси", "profession"} else key
         return [
             r
             for r in records
-            if target.casefold() in r.content.casefold() or (words and words <= topics(r.content))
+            if r.subject == subject
+            or key in r.content.casefold()
+            or (words and words <= topics(r.content))
         ]
+
+    async def _select_record(
+        self,
+        message: Message,
+        route: Conversation,
+        lang: str,
+        state: MemoryPending,
+        record: MemoryRecord,
+    ) -> None:
+        if state.intent.operation == "memory_delete":
+            active = await self._wait(route, replace(state, choices=(), record=record))
+            question = ui(lang, "Удалить эту запись из памяти?", "Delete this memory record?")
+            sent = await message.answer(f"{question}\n{record.content}", parse_mode=None)
+            self._attach_prompt(route, active, sent)
+        else:
+            await self._change_record(
+                message, route, lang, state.intent, record, generation=state.generation
+            )
 
     async def _change_record(
         self,
@@ -382,9 +440,11 @@ class MemoryControls:
         lang: str,
         intent: MemoryIntent,
         record: MemoryRecord,
+        *,
+        generation: str | None = None,
     ) -> None:
         owner = private_owner(message)
-        if owner is None:
+        if owner is None or record.user_id != owner:
             return
         if intent.operation == "memory_delete":
             deleted = await self.store.delete(
@@ -392,6 +452,7 @@ class MemoryControls:
                 record.id,
                 revision=record.revision,
                 context_id=route.context_id,
+                generation=generation,
             )
             await message.answer(memory_ui(lang, "record_deleted" if deleted else "record_changed"))
         elif intent.operation == "memory_edit":
@@ -402,6 +463,7 @@ class MemoryControls:
                     record_id=record.id,
                     revision=record.revision,
                     context_id=route.context_id,
+                    generation=generation,
                 )
             except ValueError:
                 await message.answer(memory_ui(lang, "record_changed"))

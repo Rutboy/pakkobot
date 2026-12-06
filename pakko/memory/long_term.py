@@ -262,12 +262,13 @@ class LongTermMemory:
         revision: int | None = None,
         context_id: int | None = None,
         message_id: int | None = None,
+        generation: str | None = None,
     ) -> MemoryRecord:
         self._require_enabled(user_id)
         claim = parse_claim(text, self.settings.max_memory_record_chars)
         async with self.repository._transaction() as db:
             if context_id is not None and not await self._route_allows_write(
-                db, user_id, context_id
+                db, user_id, context_id, generation
             ):
                 raise ValueError("Этот диалог больше не разрешает сохранение памяти.")
             if (await self._state(db, user_id)).mode == "off":

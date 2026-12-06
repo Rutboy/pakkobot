@@ -1,5 +1,4 @@
 import re
-from collections.abc import Callable
 from dataclasses import dataclass, replace
 from sqlite3 import Error as SQLiteError
 from time import monotonic
@@ -11,6 +10,7 @@ from aiogram.types import Message
 from pakko.control import (
     PENDING_OPERATION_SECONDS,
     ActionResult,
+    PendingOperationManager,
     PreferenceService,
     pending_decision,
 )
@@ -19,20 +19,22 @@ from pakko.search.decision import TRANSFORM, unquoted_request
 from pakko.telegram.localization import settings_ui, task_ui, ui
 from pakko.telegram.personal_memory import private_owner
 from pakko.telegram.settings_menu import duration
+from pakko.telegram.triggers import explicit_reply_id
 from pakko.timezones import parse_timezone
 from pakko.tools.control import (
     AnswerIntent,
     ControlPlan,
     ConversationIntent,
     MemoryIntent,
+    PendingInput,
     PreferenceIntent,
     SettingsIntent,
 )
-from pakko.tools.scheduling import TaskIntent, allows_task_operation
+from pakko.tools.scheduling import TaskIntent
 
 _INDIRECT = re.compile(
     r"^(?:перескажи|процитируй|представь|что если|если бы|как сказать|как написать|"
-    r"как перевести|проанализируй (?:эту фразу|текст)|"
+    r"как перевести|скажи,? что значит|проанализируй (?:эту фразу|текст)|"
     r"в (?:документе|файле|статье|цитате) (?:сказано|написано|говорится)|"
     r"quote|imagine|what if|how (?:would|do) (?:you|i) say|analy[sz]e this (?:text|sentence)|"
     r"(?:the |this )?(?:document|article|message) says|example)\b",
@@ -53,8 +55,10 @@ _INFORMATION_QUESTION = re.compile(
 )
 _NEGATED_WRITE = re.compile(
     r"\b(?:не\s+(?:(?:надо|нужно)\s+)?(?:включа\w*|выключа\w*|отключа\w*|"
-    r"разреша\w*|запреща\w*|меня\w*|удаля\w*|очища\w*|сбрасыва\w*)|"
-    r"(?:don't|do not)\s+(?:enable|disable|turn (?:on|off)|change|clear|delete|reset))\b",
+    r"разреша\w*|запреща\w*|меня\w*|удаля\w*|очища\w*|сбрасыва\w*|"
+    r"создава\w*|ставить|отменя\w*|переноси\w*)|"
+    r"(?:don't|do not)\s+(?:enable|disable|turn (?:on|off)|change|clear|delete|reset|"
+    r"schedule|create|cancel|reschedule))\b",
     re.I,
 )
 _CLAUSE_BREAK = re.compile(
@@ -76,35 +80,12 @@ _TIMEZONE_READ = re.compile(
     r"what(?: is|'s) my (?:current )?time ?zone)",
     re.I,
 )
-_MEMORY_WRITE = {
-    "memory_mode": r"включ|выключ|отключ|перестань|разрешаю|enable|disable|turn (?:on|off)|stop",
-    "memory_save": r"запомни|сохрани|учитывай|remember|save",
-    "memory_edit": r"исправ|обнови|замени|отредакт|edit|update|correct|replace",
-    "memory_delete": r"забудь|удали|перестань учитывать|forget|delete|remove",
-    "memory_clear": r"очист|удал\w* (?:всю|все)|clear|purge|delete all",
-    "memory_exclude": r"не запоминай|исключи|do not remember|don't remember|exclude",
-}
-_SETTING_WRITE = {
-    "set_timezone": (
-        r"установ|постав|выстав|выбери|измени|поменяй|смени|используй|мой .*пояс|"
-        r"давай.{0,20}по (?:местно\w*|московск\w*) врем|"
-        r"set|use|make|change|switch"
-    ),
-    "set_language": (
-        r"установ|выбери|измени|поменяй|переключ|пусть будет|set|use|change|switch|select"
-    ),
-    "set_detail": r"отвечай|давай|хочу|предпочитаю|удобнее получать|keep|give|answer|make|prefer",
-    "set_address": r"обраща|общай|без выканья|address|call me",
-    "set_search": (
-        r"отключ|выключ|включ|верни|используй|запрет|запрещ|разреш|"
-        r"(?:теперь|давай).{0,25}без (?:интернет|поиск)|stay offline|"
-        r"use|turn|enable|disable|allow|block"
-    ),
-    "set_ttl_seconds": r"храни|сохраняй|запоминай|установ|keep|use|set|retain",
-    "set_private": r"включ|выключ|отключ|не сохраняй|turn|enable|disable|don't keep|do not keep",
-    "set_show_progress": r"убери|покажи|включ|выключ|отключ|show|hide|turn|enable|disable",
-    "set_streaming": r"убери|покажи|включ|выключ|отключ|show|hide|turn|enable|disable",
-    "set_rich": r"убери|покажи|включ|выключ|отключ|show|hide|turn|enable|disable|format",
+_TOGGLE_SUBJECTS = {
+    "set_search": r"поиск|интернет|search|web|internet|offline",
+    "set_show_progress": r"статус|ход выполнени|progress|status",
+    "set_streaming": r"предварительн|черновик|preview|stream",
+    "set_rich": r"форматирован|оформлени|таблиц|формул|formatting|rich|tables|formulas",
+    "set_private": r"приват|истори|private|history",
 }
 _DISABLE = re.compile(
     r"отключ|выключ|запрет|не используй|убери|без (?:интернет|поиск)|"
@@ -115,10 +96,16 @@ _ENABLE = re.compile(r"(?:^|\W)включ|разреш|покажи|turn on|enab
 _LOCAL_SCOPE = re.compile(
     r"в (?:этом|текущем) (?:чате|диалоге)|(?:in|for) this (?:chat|conversation|thread)", re.I
 )
+_OUTSIDE_CONVERSATION = re.compile(
+    r"за пределами (?:этого (?:чата|диалога)|этой беседы)|"
+    r"в других (?:чатах|диалогах)|outside (?:of )?this (?:chat|thread|conversation)|"
+    r"in (?:my )?other (?:chats|threads|conversations)",
+    re.I,
+)
 _SINGLE_RESPONSE = re.compile(
     r"\b(?:на этот раз|один раз|(?:для|в) (?:этого|этом|текущего|текущем) "
     r"(?:ответ[ае]|сообщени[ия]|запрос[ае])|for (?:this|the current) (?:answer|reply|request|"
-    r"response|question)|just this once|this time only)\b",
+    r"response|question)|(?:just )?this once|this time only)\b",
     re.I,
 )
 _TASK_SCOPE = re.compile(
@@ -126,6 +113,7 @@ _TASK_SCOPE = re.compile(
     r"for (?:this|that) (?:reminder|task|digest)",
     re.I,
 )
+_INTERFACE_LANGUAGE = re.compile(r"язык интерфейс|interface language", re.I)
 _ANSWER_REFERENCE = re.compile(
     r"(?:предыдущ|прошл|последн)\w*.{0,26}(?:ответ|отч[её]т)|"
     r"\b(?:previous|earlier|last) (?:answer|reply|report)\b",
@@ -176,7 +164,7 @@ _ON_OFF = {"включить": "on", "выключить": "off", "on": "on", "o
 
 @dataclass(frozen=True, slots=True)
 class PreferencePending:
-    user_id: int
+    owner: int
     intent: PreferenceIntent | SettingsIntent
     mode: Literal["input", "confirm", "retry"]
     expires: float
@@ -188,10 +176,9 @@ class PreferencePending:
 
 
 class PreferenceControls:
-    def __init__(self, service: PreferenceService, on_pending: Callable[[int], None]) -> None:
+    def __init__(self, service: PreferenceService, pending: PendingOperationManager) -> None:
         self.service = service
-        self.on_pending = on_pending
-        self.pending: dict[int, PreferencePending] = {}
+        self.pending = pending
 
     async def apply(
         self,
@@ -232,12 +219,6 @@ class PreferenceControls:
             now = monotonic()
             if generation is None:
                 generation = await self.service.repository.pending_generation(route.context_id)
-            self.pending = {
-                key: value for key, value in self.pending.items() if value.expires > now
-            }
-            if len(self.pending) >= 1024:
-                self.pending.pop(next(iter(self.pending)))
-            self.on_pending(route.context_id)
             state = PreferencePending(
                 sender.id,
                 intent,
@@ -248,13 +229,17 @@ class PreferenceControls:
                 following=following,
                 source=source,
             )
-            self.pending[route.context_id] = state
+            self.pending.put(route.context_id, state)
         if intent.operation == "set_language" and outcome.status == "success" and outcome.fields:
             value = outcome.fields[0][1]
             lang = value if value in {"ru", "en"} and isinstance(value, str) else lang
         sent = await message.answer(render_setting(outcome, intent, lang), parse_mode=None)
-        if state and self.pending.get(route.context_id) is state and isinstance(sent, Message):
-            self.pending[route.context_id] = replace(state, prompt_id=sent.message_id)
+        if (
+            state
+            and self.pending.get(route.context_id, PreferencePending) is state
+            and isinstance(sent, Message)
+        ):
+            self.pending.put(route.context_id, replace(state, prompt_id=sent.message_id))
         return outcome
 
     async def continue_text(
@@ -265,40 +250,46 @@ class PreferenceControls:
         text: str,
         *,
         permitted: bool,
+        resolved: str | None = None,
     ) -> PreferencePending | None:
-        state = self.pending.get(route.context_id)
-        if not state or not message.from_user or state.user_id != message.from_user.id:
+        state = self.pending.get(route.context_id, PreferencePending)
+        if not state or not message.from_user or state.owner != message.from_user.id:
             return None
         if state.expires <= monotonic() or not await self.service.repository.pending_is_current(
             route,
             state.generation,
         ):
-            if self.pending.get(route.context_id) is state:
-                self.pending.pop(route.context_id, None)
+            if self.pending.get(route.context_id, PreferencePending) is state:
+                self.pending.discard(route.context_id, PreferencePending)
             return None
-        if self.pending.get(route.context_id) is not state:
+        if self.pending.get(route.context_id, PreferencePending) is not state:
             return None
         key = text.casefold().strip().rstrip(".!")
         decision = pending_decision(text)
+        reply_id = explicit_reply_id(message)
+        stale_reply = reply_id is not None and reply_id != state.prompt_id
         if decision == "cancel":
-            self.pending.pop(route.context_id, None)
+            if stale_reply:
+                await message.answer(task_ui(lang, "expired_action"), parse_mode=None)
+                return replace(state, following=None)
+            self.pending.discard(route.context_id, PreferencePending)
             await message.answer(task_ui(lang, "draft_discarded"), parse_mode=None)
             return replace(state, following=None)
         confirmed = state.confirmed
         intent = state.intent
         if state.mode == "input" and isinstance(intent, PreferenceIntent):
-            value = self._input_value(intent, key, text)
+            value = resolved if resolved is not None else self._input_value(intent, key, text)
             if value is None:
                 return None
             intent = intent.model_copy(update={"value": value})
         elif state.mode == "confirm" and decision == "confirm":
-            if message.reply_to_message and message.reply_to_message.message_id != state.prompt_id:
-                await message.answer(task_ui(lang, "expired_action"), parse_mode=None)
-                return replace(state, following=None)
             confirmed = True
         elif state.mode != "retry" or key not in _RETRY:
             return None
-        self.pending.pop(route.context_id, None)
+        if stale_reply:
+            await message.answer(task_ui(lang, "expired_action"), parse_mode=None)
+            return replace(state, following=None)
+        self.pending.discard(route.context_id, PreferencePending)
         outcome = await self.apply(
             message,
             route,
@@ -334,6 +325,8 @@ def direct_instruction(text: str) -> str:
     if text.lstrip().startswith(('"', "«", "“", "'", "‘", ">", "`")):
         return ""
     instruction = unquoted_request(text)
+    if instruction != text.strip() and re.search(r"\b(?:пример|example)\b", instruction, re.I):
+        return ""
     if _INDIRECT.match(instruction) or (
         TRANSFORM.match(instruction)
         and not (
@@ -356,18 +349,13 @@ def direct_settings_read(text: str) -> SettingsIntent | None:
     return None
 
 
-def informational_request(text: str) -> bool:
-    return bool(_INFORMATION_QUESTION.match(text))
-
-
-def obvious_control_request(text: str) -> bool:
-    if _READ_ONLY.match(text):
-        return False
+def obvious_information_request(text: str) -> bool:
+    # Preserve the fast path only for standalone explanatory questions.
     return bool(
-        re.match(
-            r"^(?:поставь|установи|выставь|измени|поменяй|отключи|включи|убери|сбрось|очисти|"
-            r"приостанови|возобнови|покажи (?:мои|настройки)|отвечай|запомни|забудь|"
-            r"set|update|change|enable|disable|reset|clear|turn (?:on|off)|show (?:my|settings))\b",
+        _INFORMATION_QUESTION.match(text)
+        and not re.search(
+            r"[,;:\n]|[.!?]\s+\S|"
+            r"\b(?:и|and|also|заодно|пакко|pakko|my|your|our|saved|stored|здесь|сейчас)\b",
             text,
             re.I,
         )
@@ -397,125 +385,97 @@ def cached_answer_intent(text: str) -> AnswerIntent | None:
     return None
 
 
-def allows_intent(
+def operation_refusal(
     text: str,
     action: PreferenceIntent
     | SettingsIntent
     | ConversationIntent
     | MemoryIntent
     | AnswerIntent
-    | TaskIntent,
-) -> bool:
+    | TaskIntent
+    | PendingInput,
+) -> Literal["incompatible", "one_turn"] | None:
+    """Reject explicit contradictions without requiring a trigger for a write."""
     if isinstance(action, AnswerIntent):
-        return action.operation != "research" or bool(
-            re.search(
+        if action.operation == "research" and (
+            _READ_ONLY.match(text)
+            or not re.search(
                 r"исследуй|исследован\w*|deep research|research (?:this|further|in depth)",
                 text,
                 re.I,
             )
-        )
+        ):
+            return "incompatible"
+        return None
     if isinstance(action, SettingsIntent) and action.operation == "get_settings":
-        return True
+        return None
     if isinstance(action, ConversationIntent) and action.operation in {
         "conversation_status",
         "partial_clear",
+        "capabilities",
     }:
-        return True
+        return None
     if isinstance(action, MemoryIntent) and action.operation in {
         "memory_status",
         "memory_list",
         "memory_export",
     }:
-        return True
+        return None
     if isinstance(action, TaskIntent) and action.operation in {"none", "list_reminders"}:
-        return True
-    if _READ_ONLY.match(text):
-        return False
-    if isinstance(action, TaskIntent):
-        return allows_task_operation(text, action.operation)
+        return None
+    if isinstance(action, PendingInput):
+        return "incompatible" if _READ_ONLY.match(text) else None
+    relevant = text
+    if isinstance(action, (PreferenceIntent, SettingsIntent)) and action.scope == "conversation":
+        relevant = " ".join(
+            sentence
+            for sentence in re.split(r"(?<=[.!?])\s+", text)
+            if not (_NEGATED_WRITE.search(sentence) and _OUTSIDE_CONVERSATION.search(sentence))
+        )
+    clauses = _CLAUSE_BREAK.split(relevant)
+    if (
+        not relevant
+        or _READ_ONLY.match(relevant)
+        or any(_NEGATED_WRITE.search(clause) for clause in clauses)
+    ):
+        return "incompatible"
     if (
         isinstance(action, ConversationIntent)
         and action.operation == "clear_context"
         and re.search(
-            r"часть|только последн\w*|only the last|part of|last (?:few|\d+) messages",
-            text,
-            re.I,
+            r"часть|только последн\w*|only the last|part of|last (?:few|\d+) messages", text, re.I
         )
     ):
-        return False
+        return "incompatible"
     if isinstance(action, PreferenceIntent):
         if action.operation in {"set_search", "set_detail"} and _SINGLE_RESPONSE.search(text):
-            return False
-        if (
-            action.operation == "set_timezone"
-            and _TASK_SCOPE.search(text)
-            and not re.search(
-                r"(?:мой|мо[её]|личный|основной).{0,30}часов\w* пояс|my (?:default )?time ?zone",
-                text,
-                re.I,
-            )
-        ):
-            return False
+            return "one_turn"
         if action.scope == "user" and _LOCAL_SCOPE.search(text):
-            return False
-        if not re.search(_SETTING_WRITE[action.operation], text, re.I):
-            return False
-    if isinstance(action, MemoryIntent):
-        evidence = _MEMORY_WRITE.get(action.operation)
-        if not evidence or not re.search(evidence, text, re.I):
-            return False
-    patterns = {
-        "set_timezone": r"часов\w* пояс|местно\w* врем|московск\w* врем|time ?zone|local time",
-        "set_language": r"язык|интерфейс|русск|английск|language|english|russian",
-        "set_address": r"обраща|общай|без выканья|на (?:ты|вы)\b|formal|address me",
-        "set_detail": (
-            r"отвечай|ответы|кратк|подробн|детализац|answers|replies|detail|brief|concise"
-        ),
-        "set_search": r"поиск|интернет|search|web|internet|offline",
-        "set_ttl_seconds": r"контекст|истори|срок|context|retention|history",
-        "set_private": r"приват|сохраняй|private|history",
-        "set_show_progress": r"статус|ход выполнени|progress|status",
-        "set_streaming": r"предварительн|черновик|preview|stream",
-        "set_rich": r"форматирован|оформлени|таблиц|формул|formatting|rich|tables|formulas",
-        "reset_settings": r"сброс|верни|переопределени|по умолчанию|reset|restore|default",
-        "new_conversation": (
-            r"нов\w* (?:диалог|разговор)|начн[её]м заново|(?:new|fresh) (?:chat|conversation)"
-        ),
-        "clear_context": (
-            r"(?:сброс|очист|удал|забуд).*(?:диалог|контекст|разговор)|(?:clear|reset) .*context"
-        ),
-    }
-    domain = patterns.get(action.operation)
-    if domain is None and isinstance(action, MemoryIntent):
-        domain = r"памят|запом|сохран|забуд|запис|remember|memory|record|forget"
-    if domain is None:
-        return False
-    clauses = [clause for clause in _CLAUSE_BREAK.split(text) if re.search(domain, clause, re.I)]
-    if not clauses or any(_NEGATED_WRITE.search(clause) for clause in clauses):
-        return False
-    if isinstance(action, PreferenceIntent) and action.operation in {
-        "set_search",
-        "set_show_progress",
-        "set_streaming",
-        "set_rich",
-        "set_private",
-    }:
-        toggles = [
-            clause
-            for clause in clauses
-            if re.search(_SETTING_WRITE[action.operation], clause, re.I)
-        ]
-        if not toggles:
-            return False
-        if action.value not in {"", "off"} and all(
-            _DISABLE.search(clause) and not _ENABLE.search(clause) for clause in toggles
-        ):
-            return False
-        if action.value == "off" and all(
-            _ENABLE.search(clause) and not _DISABLE.search(clause) for clause in toggles
-        ):
-            return False
-    return True
+            return "incompatible"
+        if action.operation == "set_timezone":
+            if _TASK_SCOPE.search(text):
+                return "incompatible"
+            try:
+                parse_timezone(text)
+            except (ValueError, ZoneInfoNotFoundError):
+                pass
+            else:
+                # A bare field value may complete a draft but cannot authorize a new write.
+                return "incompatible"
+        if domain := _TOGGLE_SUBJECTS.get(action.operation):
+            matching = [clause for clause in clauses if re.search(domain, clause, re.I)]
+            if not matching and _INTERFACE_LANGUAGE.search(text):
+                return "incompatible"
+            if matching:
+                disable, enable = (
+                    any(_DISABLE.search(clause) for clause in matching),
+                    any(_ENABLE.search(clause) for clause in matching),
+                )
+                if disable != enable and action.value and (action.value == "off") != disable:
+                    # Turning private mode on disables retention.
+                    if action.operation != "set_private":
+                        return "incompatible"
+    return None
 
 
 def render_setting(

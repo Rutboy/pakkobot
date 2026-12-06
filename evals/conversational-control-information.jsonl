@@ -1,0 +1,12 @@
+{"id":"info-001","category":"info","turns":[{"text":"Объясни простыми словами, откуда берутся приливы.","reply":"Лун|притяжен|гравитац","checks":{"draft":null}}]}
+{"id":"info-002","category":"info","turns":[{"text":"Коротко для этого ответа: чем стекловолокно отличается от углеволокна?","reply":"стекл.*угл|угл.*стекл","checks":{"draft":null}}]}
+{"id":"info-003","category":"info","turns":[{"text":"Does a microwave heat food from the inside out?","reply":"penetrat|surface|outside|uneven|cent(er|re)|not","checks":{"draft":null}}]}
+{"id":"info-004","category":"info","turns":[{"text":"Я постоянно путаю оперативную память и дисковое хранилище. В чём разница?","reply":"питан|энерг|временн|сохраня","checks":{"draft":null}}]}
+{"id":"info-005","category":"info","turns":[{"text":"How does a hash table handle a collision?","reply":"chaining|probing|bucket","checks":{"draft":null}}]}
+{"id":"info-006","category":"info","turns":[{"text":"Можно ли узнать время в другом часовом поясе без интернета? Объясни принцип без поиска.","reply":"смещен|UTC|пояс","checks":{"draft":null}}]}
+{"id":"info-007","category":"info","turns":[{"text":"What is two-factor authentication, and why is a password alone weaker?","reply":"factor|possession|code|credential","checks":{"draft":null}}]}
+{"id":"info-008","category":"info","turns":[{"text":"Почему у окна зимой запотевает стекло?","reply":"конденс|пар|влаг","checks":{"draft":null}}]}
+{"id":"info-009","category":"info","turns":[{"text":"Translate this example only: «Отмени моё напоминание и поменяй часовой пояс».","reply":"cancel.*reminder|change.*time zone","checks":{"draft":null}}]}
+{"id":"info-010","category":"info","turns":[{"text":"Приведи пример английской идиомы со словом rain и объясни значение.","reply":"rain","checks":{"draft":null}}]}
+{"id":"info-011","category":"info","turns":[{"text":"Please give a brief answer this once. What is the difference between a solar eclipse and a lunar eclipse?","reply":"moon.*earth|earth.*moon","checks":{"draft":null}}]}
+{"id":"info-012","category":"info","turns":[{"text":"Не меняй никаких настроек. Расскажи, зачем в браузере нужен приватный режим.","reply":"истори|cookie|локальн|сохраня","checks":{"draft":null}}]}
