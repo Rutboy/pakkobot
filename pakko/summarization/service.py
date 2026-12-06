@@ -6,6 +6,7 @@ from sqlite3 import Error as SQLiteError
 
 from openai import APIError
 
+from pakko.assistant.guard import protected_literals, redact_protected
 from pakko.config import Settings
 from pakko.llm.client import ModelResponseError, OpenAIResponsesClient
 from pakko.llm.context import estimate_text_tokens, exchange_pairs
@@ -59,19 +60,28 @@ class SummarizationService:
 
     async def summarize_if_needed(self, chat_id: int) -> None:
         budget = RequestBudget.start(self._settings, maintenance=True)
-        budgeted = self._settings.context_strategy == "budgeted"
+        budgeted = self._settings.context_strategy != "legacy"
+        relevant = self._settings.context_strategy == "relevant"
+        threshold = self._settings.summary_token_threshold
         prompt = (
             SUMMARY_PROMPT
             if self._settings.prompt_version == "v1"
             else f"{SAFETY_PROMPT}\n\n{SUMMARY_PROMPT_V2}"
         )
+        if self._settings.prompt_version == "v3":
+            prompt += (
+                "\nСохраняй привязку каждого срока, ограничения и источника к его теме. "
+                "Различай решения, версии, исправления и неподтверждённые сведения."
+            )
         async with budget.timeout():
             snapshot = await self._repository.summary_snapshot(
                 chat_id,
                 self._settings.summarize_after_messages,
                 self._settings.max_recent_messages,
                 max_message_bytes=self._settings.max_input_tokens,
-                token_threshold=self._settings.summary_token_threshold if budgeted else None,
+                token_threshold=threshold * 3 // 2
+                if relevant and threshold
+                else (threshold if budgeted else None),
                 keep_pairs=budgeted,
             )
             if not snapshot or not snapshot.messages:
@@ -114,6 +124,13 @@ class SummarizationService:
                 budget=budget,
             )
             summary = result.text.strip()
+            if self._settings.prompt_version == "v3":
+                summary = redact_protected(
+                    summary,
+                    protected_literals(
+                        [snapshot.summary, *(message.content for message in selected)]
+                    ),
+                )
             if result.status != "completed" or not summary or SUMMARY_ERROR.match(summary):
                 logger.warning("summary_rejected status=%s", result.status)
                 return
