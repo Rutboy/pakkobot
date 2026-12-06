@@ -1,0 +1,185 @@
+import asyncio
+from collections.abc import AsyncIterator, Iterator
+from contextlib import asynccontextmanager, contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
+from time import monotonic
+
+from pakko.config import Settings
+
+request_id: ContextVar[str] = ContextVar("request_id", default="-")
+operation_deadline: ContextVar[float | None] = ContextVar("operation_deadline", default=None)
+
+
+class RequestLimitError(Exception):
+    """The request has exhausted a configured application limit."""
+
+
+class SpendLimitError(RequestLimitError):
+    """The ledger could not reserve funds for a new attempt."""
+
+
+class BusyError(RequestLimitError):
+    """The queue is full or the request waited too long."""
+
+
+class RateLimitError(RequestLimitError):
+    """The caller exceeded an application request quota."""
+
+
+@dataclass(slots=True)
+class RequestBudget:
+    deadline: float
+    calls_left: int
+    retries_left: int
+    input_left: int
+    output_left: int
+    tools_left: int
+    user_id: int | None = None
+
+    @classmethod
+    def start(
+        cls, settings: Settings, *, user_id: int | None = None, maintenance: bool = False
+    ) -> "RequestBudget":
+        return cls(
+            deadline=monotonic()
+            + (settings.summary_timeout_seconds if maintenance else settings.max_answer_seconds),
+            calls_left=1 if maintenance else settings.max_llm_calls_per_request,
+            retries_left=min(1, settings.openai_request_retries)
+            if maintenance
+            else settings.openai_request_retries,
+            input_left=settings.max_input_tokens * 2
+            if maintenance
+            else settings.max_total_input_tokens,
+            output_left=settings.summary_max_output_tokens * 2
+            if maintenance
+            else settings.max_total_output_tokens,
+            tools_left=0 if maintenance else settings.max_tool_calls,
+            user_id=user_id,
+        )
+
+    def remaining(self) -> float:
+        return max(0.0, self.deadline - monotonic())
+
+    @asynccontextmanager
+    async def timeout(self, *, reserve: float = 0, cap: float | None = None) -> AsyncIterator[None]:
+        now = monotonic()
+        deadline = self.deadline - reserve
+        enclosing = operation_deadline.get()
+        if enclosing is not None:
+            deadline = min(deadline, enclosing)
+        if cap is not None:
+            deadline = min(deadline, now + cap)
+        if deadline <= now:
+            raise TimeoutError("Request deadline exceeded")
+
+        token = operation_deadline.set(deadline)
+        try:
+            async with asyncio.timeout(deadline - now):
+                yield
+        finally:
+            operation_deadline.reset(token)
+
+    def require_time(self, *, reserve: float = 0) -> float:
+        duration = self.remaining() - reserve
+        if duration <= 0:
+            raise TimeoutError("Request deadline exceeded")
+        return duration
+
+    def begin_call(self) -> None:
+        self.require_time()
+        if self.calls_left <= 0:
+            raise RequestLimitError("LLM call limit reached")
+        self.calls_left -= 1
+
+
+@dataclass(eq=False, slots=True)
+class _Ticket:
+    chat_id: int
+    user_id: int
+
+
+class RequestSlots:
+    """One event loop owns the bounded queue and the currently running requests."""
+
+    def __init__(self, settings: Settings) -> None:
+        self._settings = settings
+        self._active: dict[int, int] = {}
+        self._queue: list[_Ticket] = []
+        self._changed = asyncio.Event()
+        self._stopping = False
+        self._maintenance = False
+
+    @property
+    def active_chats(self) -> tuple[int, ...]:
+        return tuple(self._active)
+
+    def stop(self) -> None:
+        self._stopping = True
+        self._notify()
+
+    @contextmanager
+    def pause_admission(self) -> Iterator[tuple[int, ...]]:
+        self._maintenance = True
+        try:
+            yield self.active_chats
+        finally:
+            self._maintenance = False
+            self._notify()
+
+    def _notify(self) -> None:
+        self._changed.set()
+        self._changed = asyncio.Event()
+
+    def _can_enter(self, ticket: _Ticket) -> bool:
+        if (
+            self._stopping
+            or self._maintenance
+            or len(self._active) >= self._settings.max_concurrent_requests
+        ):
+            return False
+        if (
+            ticket.chat_id in self._active
+            or list(self._active.values()).count(ticket.user_id)
+            >= self._settings.max_concurrent_requests_per_user
+        ):
+            return False
+        for earlier in self._queue:
+            if earlier is ticket:
+                break
+            if earlier.chat_id == ticket.chat_id:
+                return False
+        return True
+
+    @asynccontextmanager
+    async def acquire(
+        self, chat_id: int, user_id: int, budget: RequestBudget
+    ) -> AsyncIterator[None]:
+        budget.require_time()
+        ticket = _Ticket(chat_id, user_id)
+        if not self._can_enter(ticket):
+            user_pending = sum(item.user_id == user_id for item in self._queue)
+            if (
+                self._stopping
+                or len(self._queue) >= self._settings.max_pending_requests
+                or user_pending >= self._settings.max_pending_requests_per_user
+            ):
+                raise BusyError()
+            self._queue.append(ticket)
+            try:
+                async with budget.timeout(cap=self._settings.max_queue_wait_seconds):
+                    while not self._can_enter(ticket):
+                        if self._stopping:
+                            raise BusyError()
+                        await self._changed.wait()
+            except TimeoutError:
+                raise BusyError() from None
+            finally:
+                self._queue.remove(ticket)
+                self._notify()
+        self._active[chat_id] = user_id
+        try:
+            yield
+        finally:
+            del self._active[chat_id]
+            self._notify()

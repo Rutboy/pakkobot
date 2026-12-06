@@ -1,11 +1,15 @@
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+from aiogram.enums import ChatMemberStatus
 
 from pakko.telegram.handlers import (
     _attachment_too_large,
+    _can_clear,
     _format_last_activity,
     _has_supported_input,
-    _is_not_ignored_user,
+    _is_allowed,
     _is_reply_to_bot,
     _message_text,
     _reply_context_text,
@@ -87,28 +91,51 @@ def test_reply_context_ignores_blank_text() -> None:
     assert _reply_context_text(message) is None
 
 
-def test_ignored_user_is_filtered_out() -> None:
-    message = SimpleNamespace(from_user=SimpleNamespace(id=0, is_bot=False))
+def test_blocked_user_is_filtered_out() -> None:
+    message = SimpleNamespace(from_user=SimpleNamespace(id=100, is_bot=False))
 
-    assert not _is_not_ignored_user(message)
+    assert not _is_allowed(message, SimpleNamespace(access_mode="public", blocked_user_ids={100}))
 
 
 def test_bot_user_is_filtered_out() -> None:
     message = SimpleNamespace(from_user=SimpleNamespace(id=100, is_bot=True))
 
-    assert not _is_not_ignored_user(message)
+    assert not _is_allowed(message, SimpleNamespace(access_mode="public", blocked_user_ids=set()))
 
 
 def test_other_user_is_not_filtered_out() -> None:
     message = SimpleNamespace(from_user=SimpleNamespace(id=100, is_bot=False))
 
-    assert _is_not_ignored_user(message)
+    assert _is_allowed(message, SimpleNamespace(access_mode="public", blocked_user_ids=set()))
 
 
 def test_message_without_user_is_not_filtered_out() -> None:
     message = SimpleNamespace(from_user=None)
 
-    assert _is_not_ignored_user(message)
+    assert _is_allowed(message, SimpleNamespace(access_mode="public", blocked_user_ids=set()))
+
+
+def test_user_outside_allowlist_is_filtered_out() -> None:
+    message = SimpleNamespace(from_user=SimpleNamespace(id=100, is_bot=False))
+    settings = SimpleNamespace(access_mode="users", blocked_user_ids=set(), allowed_user_ids={200})
+    assert not _is_allowed(message, settings)
+
+
+async def test_group_clear_requires_admin() -> None:
+    message = SimpleNamespace(
+        chat=SimpleNamespace(id=-1, type="group"),
+        from_user=SimpleNamespace(id=100),
+        bot=SimpleNamespace(
+            get_chat_member=AsyncMock(
+                side_effect=[
+                    SimpleNamespace(status=ChatMemberStatus.MEMBER),
+                    SimpleNamespace(status=ChatMemberStatus.ADMINISTRATOR),
+                ]
+            )
+        ),
+    )
+    assert not await _can_clear(message)
+    assert await _can_clear(message)
 
 
 def test_format_last_activity_uses_human_readable_relative_time() -> None:

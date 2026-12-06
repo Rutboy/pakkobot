@@ -49,8 +49,7 @@ def assess_confidence(text: str) -> ConfidenceAssessment:
         )
 
     fields = DEFAULT_ASSESSMENT | {
-        key.lower(): value.lower()
-        for key, value in MARKER_FIELD_RE.findall(marker.group(1))
+        key.lower(): value.lower() for key, value in MARKER_FIELD_RE.findall(marker.group(1))
     }
     return ConfidenceAssessment(
         level=fields["level"],  # type: ignore[arg-type]

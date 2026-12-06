@@ -53,8 +53,7 @@ def test_apply_inline_citations_limits_inline_links() -> None:
 
 def test_apply_inline_citations_flattens_existing_markdown_link() -> None:
     text = (
-        "Use ([platform.openai.com](https://platform.openai.com/docs?utm_source=openai)) "
-        "for docs."
+        "Use ([platform.openai.com](https://platform.openai.com/docs?utm_source=openai)) for docs."
     )
     end_index = text.index(" for docs.")
     annotations = [
@@ -69,6 +68,7 @@ def test_apply_inline_citations_flattens_existing_markdown_link() -> None:
         "Use [platform.openai.com](https://platform.openai.com/docs?api-mode=responses) for docs."
     )
 
+
 def test_input_attachment_builds_image_content_item() -> None:
     attachment = LLMInputAttachment(
         filename="photo.jpg",
@@ -79,6 +79,7 @@ def test_input_attachment_builds_image_content_item() -> None:
     assert attachment.to_content_item() == {
         "type": "input_image",
         "image_url": "data:image/jpeg;base64,aW1hZ2UtYnl0ZXM=",
+        "detail": "low",
     }
 
 

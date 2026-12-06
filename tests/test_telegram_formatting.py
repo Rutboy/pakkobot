@@ -52,3 +52,20 @@ def test_markdown_to_telegram_html_leaves_broken_link_as_plain_text() -> None:
         markdown_to_telegram_html("Источник: [страница](https://example.com/broken link)")
         == "Источник: [страница](https://example.com/broken link)"
     )
+
+
+def test_long_markdown_url_near_boundary_keeps_the_complete_anchor() -> None:
+    url = "https://example.test/" + "q" * 4000
+    result = list(split_markdown_as_telegram_html("a" * 3890 + f"\n[Источник]({url})"))
+    assert sum(chunk.count(f'<a href="{url}">Источник</a>') for chunk in result) == 1
+
+
+def test_long_code_block_reopens_pre_and_keeps_unicode_and_entities() -> None:
+    code = "🔍 <x> & value\n" * 500
+    result = list(split_markdown_as_telegram_html(f"```text\n{code}```"))
+    assert len(result) > 1
+    assert all(
+        chunk.startswith("<pre><code>") and chunk.endswith("</code></pre>") for chunk in result
+    )
+    assert "".join(result).count("🔍") == 500
+    assert "".join(result).count("&lt;x&gt;") == 500

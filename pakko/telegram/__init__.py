@@ -1,1 +1,1 @@
-﻿"""Telegram integration package."""
+"""Telegram integration package."""

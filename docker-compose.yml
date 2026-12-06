@@ -1,8 +1,13 @@
 services:
   pakko:
     build: .
+    init: true
     env_file:
       - .env
     volumes:
       - ./data:/app/data
     restart: unless-stopped
+    stop_grace_period: ${DOCKER_STOP_GRACE_PERIOD:-25s}
+    cpus: 2.0
+    mem_limit: 2g
+    pids_limit: 128

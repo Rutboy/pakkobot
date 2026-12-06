@@ -166,7 +166,8 @@ venv.bak/
 
 # mkdocs documentation
 /site
-/docs
+/docs/*
+!/docs/stabilization.md
 
 # mypy
 .mypy_cache/

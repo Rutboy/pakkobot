@@ -23,7 +23,7 @@ class MemoryService:
         context = await self._repository.get_context(chat_id, self._settings.max_recent_messages)
         age_seconds = (datetime.now(UTC) - context.last_activity_at).total_seconds()
         if age_seconds >= self._settings.context_ttl_seconds:
-            await self._repository.clear_chat(chat_id)
+            await self._repository.clear_chat(chat_id, context.generation)
             return LoadedContext(
                 context=await self._repository.get_context(
                     chat_id,
@@ -33,9 +33,15 @@ class MemoryService:
             )
         return LoadedContext(context=context)
 
-    async def append_exchange(self, chat_id: int, user_text: str, assistant_text: str) -> None:
-        await self._repository.append_message(chat_id, "user", user_text)
-        await self._repository.append_message(chat_id, "assistant", assistant_text)
+    async def append_exchange(
+        self, chat_id: int, user_text: str, assistant_text: str, generation: str | None = None
+    ) -> bool:
+        return await self._repository.append_exchange(
+            chat_id, user_text, assistant_text, generation
+        )
+
+    async def is_current(self, chat_id: int, generation: str) -> bool:
+        return await self._repository.is_current(chat_id, generation)
 
     async def clear_chat(self, chat_id: int) -> None:
         await self._repository.clear_chat(chat_id)

@@ -1,11 +1,13 @@
 import asyncio
+import json
 from datetime import UTC, datetime
-from types import SimpleNamespace
 
-from pakko.assistant.service import AssistantService
-from pakko.llm.client import LLMInputAttachment, LLMResult, LLMUsage
+from pakko.assistant.service import SEARCH_NOTICE, AssistantService
+from pakko.config import Settings
+from pakko.llm.client import LLMInputAttachment, LLMResult, LLMUsage, WebSearchUnavailable
 from pakko.memory.repository import ChatContext
 from pakko.memory.service import LoadedContext
+from pakko.request import RequestBudget
 
 
 class FakeMemory:
@@ -35,8 +37,11 @@ class FakeMemory:
             reset_due_to_inactivity=self.reset_due_to_inactivity,
         )
 
-    async def append_exchange(self, chat_id: int, user_text: str, assistant_text: str) -> None:
+    async def append_exchange(
+        self, chat_id: int, user_text: str, assistant_text: str, generation: str | None = None
+    ) -> bool:
         self.exchanges.append((chat_id, user_text, assistant_text))
+        return True
 
 
 class FakeLLM:
@@ -50,6 +55,7 @@ class FakeLLM:
         messages: list[dict[str, object]],
         *,
         use_web_search: bool,
+        budget: RequestBudget,
     ) -> LLMResult:
         self.calls.append((messages, use_web_search))
         if self.delay_seconds:
@@ -64,7 +70,7 @@ class FakeSummarization:
     def __init__(self) -> None:
         self.calls: list[int] = []
 
-    async def summarize_if_needed(self, chat_id: int) -> None:
+    def schedule(self, chat_id: int) -> None:
         self.calls.append(chat_id)
 
 
@@ -72,11 +78,13 @@ def make_settings(
     *,
     enable_web_search: bool = True,
     max_answer_seconds: float = 30.0,
-) -> SimpleNamespace:
-    return SimpleNamespace(
+) -> Settings:
+    return Settings(
+        _env_file=None,
+        telegram_bot_token="123456:placeholder",
+        openai_api_key="placeholder",
         enable_web_search=enable_web_search,
         max_answer_seconds=max_answer_seconds,
-        max_response_chars=3500,
     )
 
 
@@ -137,9 +145,9 @@ async def test_answer_uses_web_search_first_when_answer_is_confident() -> None:
 
 async def test_answer_does_not_retry_for_medium_confidence_with_reliable_source() -> None:
     memory = FakeMemory()
-    llm = FakeLLM([
-        make_result("Most likely X.", level="medium", source="reliable", web_needed="no")
-    ])
+    llm = FakeLLM(
+        [make_result("Most likely X.", level="medium", source="reliable", web_needed="no")]
+    )
     assistant = AssistantService(make_settings(), memory, llm, FakeSummarization())  # type: ignore[arg-type]
 
     answer = await assistant.answer(123, "explain rare term frobnicator")
@@ -161,9 +169,9 @@ async def test_answer_does_not_retry_when_marker_requests_web_check_after_search
 
 async def test_answer_uses_web_search_for_current_data() -> None:
     memory = FakeMemory()
-    llm = FakeLLM([
-        make_result("Sources disagree.", level="low", source="mixed", web_search_used=True)
-    ])
+    llm = FakeLLM(
+        [make_result("Sources disagree.", level="low", source="mixed", web_search_used=True)]
+    )
     assistant = AssistantService(make_settings(), memory, llm, FakeSummarization())  # type: ignore[arg-type]
 
     answer = await assistant.answer(123, "find fresh data")
@@ -181,7 +189,6 @@ async def test_answer_does_not_retry_when_marker_is_missing_after_search_first()
 
     assert answer == "Answer without marker."
     assert [use_web_search for _, use_web_search in llm.calls] == [True]
-
 
 
 async def test_answer_respects_disabled_web_search_setting() -> None:
@@ -210,9 +217,10 @@ async def test_answer_includes_reply_context_in_current_prompt() -> None:
     assert answer == "Answer"
     assert [use_web_search for _, use_web_search in llm.calls] == [True]
     current_prompt = llm.calls[0][0][-1]["content"]
-    assert "Context from the Telegram message this request replies to:" in current_prompt
-    assert "quoted detail" in current_prompt
-    assert "Current user request:\nwhat does this mean?" in current_prompt
+    assert json.loads(current_prompt) == {
+        "quoted_telegram_reply": "quoted detail",
+        "current_request": "what does this mean?",
+    }
     assert memory.exchanges == [(123, "what does this mean?", "Answer")]
 
 
@@ -248,32 +256,33 @@ async def test_answer_passes_attachments_to_last_user_message_without_storing_by
     assert content[1] == {
         "type": "input_image",
         "image_url": "data:image/jpeg;base64,aW1hZ2UtYnl0ZXM=",
+        "detail": "low",
     }
     assert memory.exchanges == [(123, "what is shown?\n\n[Attachments: photo.jpg]", "Image answer")]
 
 
 async def test_answer_falls_back_without_web_search_when_initial_search_fails() -> None:
     memory = FakeMemory()
-    llm = FakeLLM([
-        RuntimeError("search failed"),
-        make_result(
-            "Best available offline answer.",
-            level="medium",
-            source="none",
-            web_needed="yes",
-        ),
-    ])
+    llm = FakeLLM(
+        [
+            WebSearchUnavailable(),
+            make_result(
+                "Best available offline answer.",
+                level="medium",
+                source="none",
+                web_needed="yes",
+            ),
+        ]
+    )
     assistant = AssistantService(make_settings(), memory, llm, FakeSummarization())  # type: ignore[arg-type]
 
     answer = await assistant.answer(123, "explain rare term frobnicator")
 
-    assert answer == "Best available offline answer."
+    assert answer == f"{SEARCH_NOTICE}\n\nBest available offline answer."
     assert [use_web_search for _, use_web_search in llm.calls] == [True, False]
     fallback_messages = llm.calls[1][0]
     assert "Веб-поиск недоступен" in fallback_messages[-2]["content"]
-    assert memory.exchanges == [
-        (123, "explain rare term frobnicator", "Best available offline answer.")
-    ]
+    assert memory.exchanges == [(123, "explain rare term frobnicator", answer)]
 
 
 async def test_answer_returns_non_empty_fallback_when_model_text_is_empty() -> None:
@@ -285,4 +294,12 @@ async def test_answer_returns_non_empty_fallback_when_model_text_is_empty() -> N
 
     assert answer
     assert "не получил содержательный ответ" in answer
-    assert memory.exchanges == [(123, "explain rare term frobnicator", answer)]
+    assert memory.exchanges == []
+
+
+async def test_long_completed_answer_is_returned_in_full() -> None:
+    memory = FakeMemory()
+    text = "Ответ 🧪 " * 1200 + "Последняя строка."
+    llm = FakeLLM([make_result(text)])
+    assistant = AssistantService(make_settings(), memory, llm, FakeSummarization())  # type: ignore[arg-type]
+    assert await assistant.answer(123, "подробный ответ") == text

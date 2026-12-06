@@ -1,14 +1,20 @@
 import asyncio
 import logging
+import math
+import random
 import re
 from base64 import b64encode
 from dataclasses import dataclass
-from typing import Any
+from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
+from sqlite3 import Error as SQLiteError
+from typing import Any, Protocol
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
-from openai import APIConnectionError, APIStatusError, APITimeoutError, AsyncOpenAI, RateLimitError
+from openai import APIConnectionError, APIStatusError, AsyncOpenAI
 
 from pakko.config import Settings
+from pakko.request import RequestBudget, RequestLimitError
 
 logger = logging.getLogger(__name__)
 
@@ -17,6 +23,25 @@ TRACKING_QUERY_KEYS = {"fbclid", "gclid", "yclid", "mc_cid", "mc_eid", "igshid",
 MAX_INLINE_CITATIONS = 5
 MARKDOWN_LINK_RE = re.compile(r"\[([^\]]+)]\((https?://[^\s)]+)\)")
 RETRYABLE_STATUS_CODES = {408, 409, 429}
+QUOTA_ERROR_CODES = {"insufficient_quota", "billing_hard_limit_reached", "billing_not_active"}
+SEARCH_ERROR_CODES = {"web_search_error", "web_search_failed", "web_search_unavailable"}
+RETRY_MINIMUM_SECONDS = 1.0
+
+
+class WebSearchUnavailable(Exception):
+    """The provider reported a failure specific to the hosted search tool."""
+
+
+class ModelResponseError(Exception):
+    """The provider returned an unusable response status."""
+
+
+class CostLedger(Protocol):
+    async def reserve_cost(
+        self, user_id: int | None, estimate_usd: float, settings: Settings
+    ) -> int: ...
+
+    async def settle_cost(self, reservation: int, usage: "LLMUsage") -> None: ...
 
 
 @dataclass(slots=True)
@@ -25,6 +50,12 @@ class LLMUsage:
     output_tokens: int = 0
     total_tokens: int = 0
     estimated_cost_usd: float = 0.0
+    cached_input_tokens: int = 0
+    cache_write_tokens: int = 0
+    reasoning_tokens: int = 0
+    web_search_calls: int = 0
+    billable_web_searches: int | None = None
+    reported: bool = True
 
 
 @dataclass(slots=True)
@@ -34,6 +65,8 @@ class LLMResult:
     model: str
     sources: list[str]
     web_search_used: bool = False
+    status: str = "completed"
+    incomplete_reason: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -50,7 +83,7 @@ class LLMInputAttachment:
         encoded = b64encode(self.data).decode("ascii")
         data_url = f"data:{self.mime_type};base64,{encoded}"
         if self.is_image:
-            return {"type": "input_image", "image_url": data_url}
+            return {"type": "input_image", "image_url": data_url, "detail": "low"}
         return {
             "type": "input_file",
             "filename": self.filename,
@@ -59,25 +92,34 @@ class LLMInputAttachment:
 
 
 class OpenAIResponsesClient:
-    def __init__(self, settings: Settings) -> None:
+    def __init__(self, settings: Settings, ledger: CostLedger | None = None) -> None:
         self._settings = settings
+        self._ledger = ledger
         self._client = AsyncOpenAI(
             api_key=settings.openai_api_key.get_secret_value(),
             timeout=settings.openai_timeout_seconds,
+            max_retries=0,
         )
+
+    async def close(self) -> None:
+        await self._client.close()
 
     async def create_response(
         self,
         messages: list[dict[str, Any]],
         *,
         use_web_search: bool,
+        budget: RequestBudget | None = None,
     ) -> LLMResult:
         params: dict[str, Any] = {
             "model": self._settings.openai_model,
             "input": messages,
+            "store": False,
+            "truncation": "disabled",
         }
-        if self._settings.openai_reasoning_effort != "none":
-            params["reasoning"] = {"effort": self._settings.openai_reasoning_effort}
+        effort = self._settings.openai_reasoning_effort
+        if effort != "none" or self._settings.openai_model == "gpt-6-luna":
+            params["reasoning"] = {"effort": effort}
         if use_web_search:
             params["tools"] = [
                 {
@@ -87,75 +129,272 @@ class OpenAIResponsesClient:
             ]
             params["tool_choice"] = "required"
 
-        response = await self._create_with_retries(params)
-        text = self._extract_text(response)
-        usage = self._extract_usage(response)
-        sources = self._extract_sources(response)
-        model = str(getattr(response, "model", self._settings.openai_model))
-        return LLMResult(
-            text=text,
-            usage=usage,
-            model=model,
-            sources=sources,
-            web_search_used=self._has_web_search_call(response),
+        return await self._request(
+            params, budget or RequestBudget.start(self._settings), self._settings.max_output_tokens
         )
 
-    async def summarize(self, messages: list[dict[str, str]]) -> LLMResult:
+    async def summarize(
+        self, messages: list[dict[str, str]], *, budget: RequestBudget | None = None
+    ) -> LLMResult:
         params: dict[str, Any] = {
             "model": self._settings.openai_model,
             "input": messages,
+            "store": False,
+            "truncation": "disabled",
         }
         if self._settings.openai_reasoning_effort != "none":
             params["reasoning"] = {"effort": "low"}
+        elif self._settings.openai_model == "gpt-6-luna":
+            params["reasoning"] = {"effort": "none"}
 
-        response = await self._create_with_retries(params)
-        return LLMResult(
-            text=self._extract_text(response),
-            usage=self._extract_usage(response),
-            model=str(getattr(response, "model", self._settings.openai_model)),
-            sources=[],
-            web_search_used=False,
+        return await self._request(
+            params,
+            budget or RequestBudget.start(self._settings, maintenance=True),
+            self._settings.summary_max_output_tokens,
         )
 
-    async def _create_with_retries(self, params: dict[str, Any]) -> Any:
-        max_attempts = self._settings.openai_request_retries + 1
-        for attempt in range(max_attempts):
+    async def _request(
+        self, params: dict[str, Any], budget: RequestBudget, output_limit: int
+    ) -> LLMResult:
+        budget.begin_call()
+        input_size = self._check_text_size(params["input"])
+        if any(isinstance(message["content"], list) for message in params["input"]):
+            input_size = max(input_size, await self._check_attachment_tokens(params, budget))
+        response, usage = await self._create_with_retries(params, budget, output_limit, input_size)
+        search_requested = "tools" in params
+        search_completed = self._has_web_search_call(response)
+        status = getattr(response, "status", None)
+        reason = getattr(getattr(response, "incomplete_details", None), "reason", None)
+        code = getattr(getattr(response, "error", None), "code", None)
+        search_failed = any(
+            getattr(item, "type", None) == "web_search_call"
+            and getattr(item, "status", None) == "failed"
+            for item in getattr(response, "output", []) or []
+        )
+        if search_requested and (
+            code in SEARCH_ERROR_CODES or (search_failed and status == "failed")
+        ):
+            raise WebSearchUnavailable()
+        if status not in {"completed", "incomplete"}:
+            raise ModelResponseError(f"Unexpected response status: {status}")
+        if self._has_refusal(response):
+            status = "refused"
+        text = self._extract_text(response)
+        if search_requested and not search_completed and status == "completed":
+            if not text:
+                raise WebSearchUnavailable()
+            status = "search_unavailable"
+        return LLMResult(
+            text=text,
+            usage=usage,
+            model=str(getattr(response, "model", self._settings.openai_model)),
+            sources=self._extract_sources(response),
+            web_search_used=search_completed,
+            status=status,
+            incomplete_reason=reason,
+        )
+
+    def _check_text_size(self, messages: list[dict[str, Any]]) -> int:
+        # UTF-8 bytes conservatively bound ordinary text tokens. Leave space for message metadata.
+        size = 0
+        for message in messages:
+            content = message["content"]
+            if isinstance(content, list):
+                content = "".join(item.get("text", "") for item in content)
+            size += 32 + len(content.encode("utf-8"))
+        if size > self._settings.max_input_tokens:
+            raise RequestLimitError("Input context exceeds the configured token budget")
+        return size
+
+    async def _check_attachment_tokens(self, params: dict[str, Any], budget: RequestBudget) -> int:
+        count_params = {
+            key: value
+            for key, value in params.items()
+            if key in {"model", "input", "tools", "tool_choice", "reasoning", "truncation"}
+        }
+        duration = min(budget.require_time(), self._settings.openai_timeout_seconds)
+        async with asyncio.timeout(duration):
+            counted = await self._client.responses.input_tokens.count(
+                **count_params, timeout=duration
+            )
+        if counted.input_tokens > self._settings.max_input_tokens:
+            raise RequestLimitError("Attachment exceeds the input token budget")
+        return int(counted.input_tokens)
+
+    async def _create_with_retries(
+        self, params: dict[str, Any], budget: RequestBudget, output_limit: int, input_size: int
+    ) -> tuple[Any, LLMUsage]:
+        for attempt in range(self._settings.openai_request_retries + 1):
+            max_output = min(output_limit, budget.output_left)
+            max_tools = min(budget.tools_left, self._settings.max_tool_calls_per_attempt)
+            search_requested = "tools" in params
+            if input_size > budget.input_left:
+                raise RequestLimitError("Provider input budget exhausted")
+            if max_output < 16 or (search_requested and max_tools == 0):
+                raise RequestLimitError("Provider output or tool budget exhausted")
+            options = {**params, "max_output_tokens": max_output}
+            if search_requested:
+                options["max_tool_calls"] = max_tools
+            else:
+                max_tools = 0
+            reservation = await self._reserve_attempt(budget, max_output, max_tools)
             try:
-                return await self._client.responses.create(**params)
-            except Exception as exc:
-                if attempt >= max_attempts - 1 or not self._is_retryable_error(exc):
-                    raise
-                logger.warning(
-                    "openai_response_retry attempt=%s max_attempts=%s error=%s",
-                    attempt + 1,
-                    max_attempts,
-                    exc.__class__.__name__,
+                duration = min(budget.require_time(), self._settings.openai_timeout_seconds)
+                budget.input_left -= input_size
+                async with asyncio.timeout(duration):
+                    response = await self._client.responses.create(**options, timeout=duration)
+            except asyncio.CancelledError:
+                logger.info("openai_attempt attempt=%s status=cancelled usage=unknown", attempt + 1)
+                raise
+            except (TimeoutError, APIConnectionError, APIStatusError) as exc:
+                if self._may_have_run(exc):
+                    budget.output_left -= max_output
+                    budget.tools_left -= max_tools
+                reason = (
+                    f"http_{exc.status_code}"
+                    if isinstance(exc, APIStatusError)
+                    else type(exc).__name__
                 )
-                await asyncio.sleep(min(2.0, 0.25 * (2**attempt)))
+                if search_requested and getattr(exc, "code", None) in SEARCH_ERROR_CODES:
+                    logger.warning("openai_attempt attempt=%s status=search_failed", attempt + 1)
+                    raise WebSearchUnavailable() from None
+                if not self._is_retryable_error(exc) or budget.retries_left <= 0:
+                    logger.warning(
+                        "openai_attempt attempt=%s status=failed reason=%s usage=unknown",
+                        attempt + 1,
+                        reason,
+                    )
+                    raise
+                delay = max(self._retry_after(exc), random.uniform(0, min(4.0, 0.5 * 2**attempt)))
+                if (
+                    budget.remaining() <= delay + RETRY_MINIMUM_SECONDS
+                    or input_size > budget.input_left
+                    or budget.output_left < 16
+                    or (search_requested and budget.tools_left <= 0)
+                ):
+                    logger.warning(
+                        "openai_attempt attempt=%s status=retry_skipped reason=%s",
+                        attempt + 1,
+                        reason,
+                    )
+                    raise
+                budget.retries_left -= 1
+                logger.warning(
+                    "openai_attempt attempt=%s status=retry reason=%s delay=%.2f usage=unknown",
+                    attempt + 1,
+                    reason,
+                    delay,
+                )
+                await asyncio.sleep(delay)
+                continue
+            usage = self._extract_usage(response)
+            budget.output_left -= usage.output_tokens if usage.reported else max_output
+            budget.tools_left -= usage.web_search_calls if usage.reported else max_tools
+            if usage.reported and self._ledger is not None and reservation is not None:
+                try:
+                    async with budget.timeout(cap=min(0.5, budget.remaining() / 4)):
+                        await self._ledger.settle_cost(reservation, usage)
+                except (SQLiteError, TimeoutError) as exc:
+                    logger.warning("openai_spend_settlement_failed error=%s", type(exc).__name__)
+            logger.info(
+                "openai_attempt attempt=%s status=received usage=%s", attempt + 1, usage.reported
+            )
+            return response, usage
         raise RuntimeError("OpenAI response retry loop exhausted")
+
+    async def _reserve_attempt(
+        self, budget: RequestBudget, max_output: int, max_tools: int
+    ) -> int | None:
+        if self._ledger is None:
+            return None
+        settings = self._settings
+        estimated_input = (
+            settings.max_input_tokens + max_tools * settings.search_tokens_per_call_reserve
+        )
+        estimate = (
+            estimated_input
+            * max(
+                settings.openai_input_price_usd_per_million,
+                settings.openai_cache_write_price_usd_per_million,
+            )
+            + max_output * settings.openai_output_price_usd_per_million
+        ) / 1_000_000 + max_tools * settings.openai_web_search_price_usd_per_call
+        return await self._ledger.reserve_cost(budget.user_id, estimate, settings)
 
     @staticmethod
     def _is_retryable_error(exc: Exception) -> bool:
-        if isinstance(exc, (APIConnectionError, APITimeoutError, RateLimitError)):
+        if isinstance(exc, (APIConnectionError, TimeoutError)):
             return True
         if isinstance(exc, APIStatusError):
-            return exc.status_code in RETRYABLE_STATUS_CODES or exc.status_code >= 500
+            if (
+                exc.code in QUOTA_ERROR_CODES
+                or exc.response.headers.get("x-should-retry") == "false"
+            ):
+                return False
+            return exc.status_code in RETRYABLE_STATUS_CODES or 500 <= exc.status_code < 600
         return False
+
+    @staticmethod
+    def _may_have_run(exc: Exception) -> bool:
+        return not isinstance(exc, APIStatusError) or (
+            exc.status_code == 408 or exc.status_code >= 500
+        )
+
+    @staticmethod
+    def _retry_after(exc: Exception) -> float:
+        if not isinstance(exc, APIStatusError):
+            return 0
+        headers = exc.response.headers
+        for header, divisor in (("retry-after-ms", 1000), ("retry-after", 1)):
+            try:
+                delay = float(headers.get(header, "")) / divisor
+                if math.isfinite(delay):
+                    return max(0, delay)
+            except ValueError:
+                continue
+        try:
+            stamp = parsedate_to_datetime(headers.get("retry-after", ""))
+            return max(0, (stamp.astimezone(UTC) - datetime.now(UTC)).total_seconds())
+        except (ValueError, TypeError, OverflowError):
+            return 0
 
     def _extract_usage(self, response: Any) -> LLMUsage:
         raw_usage = getattr(response, "usage", None)
         input_tokens = int(getattr(raw_usage, "input_tokens", 0) or 0)
         output_tokens = int(getattr(raw_usage, "output_tokens", 0) or 0)
         total_tokens = int(getattr(raw_usage, "total_tokens", input_tokens + output_tokens) or 0)
+        input_details = getattr(raw_usage, "input_tokens_details", None)
+        output_details = getattr(raw_usage, "output_tokens_details", None)
+        cached = min(input_tokens, int(getattr(input_details, "cached_tokens", 0) or 0))
+        cache_writes = min(
+            input_tokens - cached, int(getattr(input_details, "cache_write_tokens", 0) or 0)
+        )
+        reasoning = int(getattr(output_details, "reasoning_tokens", 0) or 0)
+        search_calls = sum(
+            getattr(item, "type", None) == "web_search_call"
+            for item in getattr(response, "output", []) or []
+        )
+        tools = getattr(response, "tool_usage", None)
+        billable = getattr(getattr(tools, "web_search", None), "num_requests", None)
+        priced_searches = search_calls if billable is None else int(billable)
         cost = (
-            input_tokens * self._settings.openai_input_price_usd_per_million
+            (input_tokens - cached - cache_writes)
+            * self._settings.openai_input_price_usd_per_million
+            + cached * self._settings.openai_cached_input_price_usd_per_million
+            + cache_writes * self._settings.openai_cache_write_price_usd_per_million
             + output_tokens * self._settings.openai_output_price_usd_per_million
-        ) / 1_000_000
+        ) / 1_000_000 + priced_searches * self._settings.openai_web_search_price_usd_per_call
         return LLMUsage(
             input_tokens=input_tokens,
             output_tokens=output_tokens,
             total_tokens=total_tokens,
             estimated_cost_usd=cost,
+            cached_input_tokens=cached,
+            cache_write_tokens=cache_writes,
+            reasoning_tokens=reasoning,
+            web_search_calls=search_calls,
+            billable_web_searches=billable,
+            reported=raw_usage is not None,
         )
 
     @staticmethod
@@ -229,14 +468,28 @@ class OpenAIResponsesClient:
     def _has_web_search_call(response: Any) -> bool:
         return any(
             getattr(item, "type", None) == "web_search_call"
+            and getattr(item, "status", "completed") == "completed"
             for item in getattr(response, "output", []) or []
+        )
+
+    @staticmethod
+    def _has_refusal(response: Any) -> bool:
+        return any(
+            getattr(part, "type", None) == "refusal"
+            for item in getattr(response, "output", []) or []
+            for part in getattr(item, "content", []) or []
         )
 
 
 def normalize_source_url(url: str) -> str:
     if not url:
         return ""
-    split = urlsplit(url)
+    try:
+        split = urlsplit(url)
+    except ValueError:
+        return ""
+    if split.scheme not in {"http", "https"} or not split.hostname or split.username:
+        return ""
     query = urlencode(
         [
             (key, value)

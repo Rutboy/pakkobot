@@ -1,16 +1,32 @@
-FROM python:3.15-slim
+FROM ghcr.io/astral-sh/uv:0.11.24@sha256:99ea34acedc870ba4ad11a1f540a1c04267c9f30aadc465a94406f52dfda2c36 AS uv
+FROM python:3.14.10-slim-bookworm@sha256:e60ad028afdcdd14772a3d46decf0eaf616720f9102aeb4397a2045ff6718c3d AS dependencies
+
+COPY --from=uv /uv /usr/local/bin/uv
+ENV UV_PYTHON_DOWNLOADS=never UV_LINK_MODE=copy UV_NO_CACHE=1
+WORKDIR /app
+COPY pyproject.toml uv.lock ./
+RUN uv sync --locked --no-dev --no-install-project
+
+FROM python:3.14.10-slim-bookworm@sha256:e60ad028afdcdd14772a3d46decf0eaf616720f9102aeb4397a2045ff6718c3d
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
-    PIP_NO_CACHE_DIR=1
+    PATH="/app/.venv/bin:${PATH}" \
+    HEALTHCHECK_PATH="/tmp/pakko-polling"
 
 WORKDIR /app
 
-COPY pyproject.toml README.md ./
+COPY --from=dependencies /app/.venv /app/.venv
 COPY pakko ./pakko
 
-RUN pip install --upgrade pip && pip install .
+RUN groupadd --gid 10001 pakko \
+    && useradd --uid 10001 --gid 10001 --no-create-home pakko \
+    && install -d -o pakko -g pakko /app/data
 
 VOLUME ["/app/data"]
+
+USER 10001:10001
+HEALTHCHECK --interval=15s --timeout=3s --start-period=30s --retries=3 \
+    CMD ["python", "-m", "pakko.healthcheck"]
 
 CMD ["python", "-m", "pakko.main"]
