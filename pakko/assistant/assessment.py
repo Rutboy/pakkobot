@@ -31,6 +31,14 @@ class AnswerAssessment:
     budget_exhausted: bool
     needs_more_research: bool
     verification: "VerificationResult | None" = None
+    review_calls: int = 0
+    revision_accepted: bool = False
+    review_seconds: float = 0
+    revision_seconds: float = 0
+    review_cost_usd: float = 0
+    revision_cost_usd: float = 0
+    consulted_count: int = 0
+    search_state: str = "not_executed"
 
 
 class VerificationIssue(BaseModel):
@@ -50,6 +58,30 @@ class VerificationResult(BaseModel):
     semantic_complete: bool
     issues: list[VerificationIssue]
     needs_more_research: bool
+
+
+class DraftIssue(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    kind: Literal["safety", "factual", "logic", "evidence", "coverage", "format"]
+    target: str
+    explanation: str
+    search_query: str
+
+
+class DraftReview(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    issues: list[DraftIssue]
+    preserve: list[str]
+    conflicting_sources: bool
+
+
+class DraftRepair(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    answer: str
+    fixed: list[int]
 
 
 def assess_result(
@@ -80,4 +112,22 @@ def assess_result(
         invalid_annotations=result.evidence.invalid_annotations,
         budget_exhausted=budget_exhausted or result.incomplete_reason == "max_output_tokens",
         needs_more_research=requested and (not result.web_search_used or count == 0),
+        consulted_count=len(result.evidence.consulted_sources),
+        search_state=(
+            "unavailable"
+            if search_failed or result.search_failed or result.status == "search_unavailable"
+            else "cited"
+            if count
+            else "sources_found"
+            if result.evidence.consulted_sources
+            else "executed"
+            if result.web_search_used
+            else "blocked"
+            if plan.search_blocked
+            else "user_forbidden"
+            if plan.decision_reason in {"explicit_no_web", "inherited_no_web"}
+            else "not_needed"
+            if plan.search_policy == SearchPolicy.DISABLED
+            else "not_executed"
+        ),
     )

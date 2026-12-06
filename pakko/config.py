@@ -45,15 +45,16 @@ class Settings(BaseSettings):
     log_level: str = Field(default="INFO", alias="LOG_LEVEL")
 
     enable_web_search: bool = Field(default=True, alias="ENABLE_WEB_SEARCH")
-    search_strategy: Literal["adaptive", "always"] = "adaptive"
-    reasoning_strategy: Literal["adaptive", "fixed"] = "adaptive"
+    search_strategy: Literal["adaptive", "adaptive_v3", "always"] = "adaptive"
+    reasoning_strategy: Literal["adaptive", "adaptive_v3", "fixed"] = "adaptive"
     max_reasoning_effort: ReasoningEffort = "high"
-    prompt_version: Literal["v1", "v2"] = "v2"
+    prompt_version: Literal["v1", "v2", "v3"] = "v2"
     citation_strategy: Literal["legacy", "structured"] = "structured"
-    answer_verification: Literal["off", "selective", "always"] = "selective"
+    answer_verification: Literal["off", "selective", "selective_v3", "always"] = "selective"
     max_answer_revisions: int = Field(default=1, ge=0, le=2)
     verification_min_seconds: float = Field(default=8, gt=0)
-    context_strategy: Literal["legacy", "budgeted"] = "budgeted"
+    context_strategy: Literal["legacy", "budgeted", "relevant"] = "budgeted"
+    image_detail: Literal["low", "adaptive"] = "low"
     context_token_budget: int | None = Field(default=None, ge=6_000, le=272_000)
     summary_token_threshold: int | None = Field(default=12_000, ge=256)
     web_search_context_size: SearchContextSize = Field(

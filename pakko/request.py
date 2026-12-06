@@ -39,6 +39,7 @@ class RequestBudget:
     estimated_cost_usd: float = 0.0
     reserved_unknown_cost_usd: float = 0.0
     provider_attempts: int = 0
+    token_count_attempts: int = 0
 
     @classmethod
     def start(

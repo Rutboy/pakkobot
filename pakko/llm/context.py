@@ -1,5 +1,6 @@
 import json
 import logging
+import re
 from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import Any
@@ -16,6 +17,19 @@ def estimate_text_tokens(text: str) -> int:
     # The model has no locally installed, documented tokenizer. UTF-8 bytes
     # provide a conservative bound for ordinary text, not an exact token count.
     return len(text.encode("utf-8", errors="replace"))
+
+
+PROSE = re.compile(r"[\u0400-\u04ffA-Za-z0-9\s,.!?;:—–()«»\-\"/]+")
+TOPIC_WORDS = re.compile(r"[^\W\d_]{4,}|\d{3,}")
+
+
+def estimate_context_tokens(text: str) -> int:
+    """Approximate prose for allocation. The API client enforces the hard limit."""
+    strict = estimate_text_tokens(text)
+    if not PROSE.fullmatch(text):
+        return strict
+    cyrillic = sum("\u0400" <= char <= "\u04ff" for char in text)
+    return strict - cyrillic // 2
 
 
 def estimate_messages(messages: list[dict[str, Any]]) -> int:
@@ -46,16 +60,20 @@ class BudgetedContext:
     estimate: int
 
 
-def _fit(text: str, capacity: int) -> str:
-    if estimate_text_tokens(text) <= capacity:
+def _fit(text: str, capacity: int, estimate=estimate_text_tokens) -> str:
+    if estimate(text) <= capacity:
         return text
     marker = " [сокращено]"
-    if capacity < estimate_text_tokens(marker):
+    if capacity < estimate(marker):
         return ""
-    buffer = text.encode("utf-8", errors="replace")
-    return (
-        buffer[: capacity - estimate_text_tokens(marker)].decode("utf-8", errors="ignore") + marker
-    )
+    left, right = 0, len(text)
+    while left < right:
+        middle = (left + right + 1) // 2
+        if estimate(text[:middle] + marker) <= capacity:
+            left = middle
+        else:
+            right = middle - 1
+    return text[:left] + marker
 
 
 def build_context(
@@ -67,9 +85,17 @@ def build_context(
     *,
     limit: int,
     attachment_reserve: int = 0,
+    relevant: bool = False,
 ) -> BudgetedContext:
+    estimate = estimate_context_tokens if relevant else estimate_text_tokens
+    if relevant and estimate_text_tokens(instructions) + estimate_text_tokens(current) <= (
+        limit - attachment_reserve
+    ):
+        base_estimate = estimate_text_tokens
+    else:
+        base_estimate = estimate
     messages = [{"role": "developer", "content": instructions}]
-    base = estimate_text_tokens(instructions) + estimate_text_tokens(current) + 2 * MESSAGE_OVERHEAD
+    base = base_estimate(instructions) + base_estimate(current) + 2 * MESSAGE_OVERHEAD
     if base > limit - attachment_reserve:
         raise RequestLimitError("Required context exceeds the configured token budget")
     extra_reserve = min(FOLLOWUP_RESERVE, (limit - attachment_reserve - base) // 2)
@@ -77,7 +103,7 @@ def build_context(
 
     def pack(key: str, text: str, capacity: int, **extra: str) -> str | None:
         empty = json.dumps({key: "", **extra}, ensure_ascii=False)
-        fitted = _fit(text, capacity - estimate_text_tokens(empty))
+        fitted = _fit(text, capacity - estimate_text_tokens(empty), estimate)
         while fitted:
             output = json.dumps({key: fitted, **extra}, ensure_ascii=False)
             spill = estimate_text_tokens(output) - capacity
@@ -114,24 +140,37 @@ def build_context(
             summary_tokens = MESSAGE_OVERHEAD + estimate_text_tokens(packed)
             remaining -= summary_tokens
 
+    pairs = list(enumerate(exchange_pairs(history)))
     selected = []
-    for pair in reversed(list(exchange_pairs(history))):
-        size = sum(MESSAGE_OVERHEAD + estimate_text_tokens(message.content) for message in pair)
+    topic = set(TOPIC_WORDS.findall(f"{current} {reply or ''}".casefold()))
+    if relevant:
+        pairs.sort(
+            key=lambda item: (
+                item[0] == len(pairs) - 1,
+                len(topic.intersection(TOPIC_WORDS.findall(item[1][0].content.casefold()))),
+                item[0],
+            ),
+            reverse=True,
+        )
+    else:
+        pairs.reverse()
+    for index, pair in pairs:
+        size = sum(MESSAGE_OVERHEAD + estimate(message.content) for message in pair)
         if size > remaining:
             continue
         remaining -= size
-        selected.append(pair)
+        selected.append((index, pair))
     messages.extend(
         {"role": message.role, "content": message.content}
-        for pair in reversed(selected)
+        for _, pair in sorted(selected)
         for message in pair
     )
-    estimate = limit - attachment_reserve - remaining - extra_reserve
+    estimated_tokens = limit - attachment_reserve - remaining - extra_reserve
     logger.info(
         "context_budget input_limit=%s estimate=%s instructions=%s current=%s reply=%s "
         "summary=%s history=%s selected_pairs=%s attachment_reserve=%s",
         limit,
-        estimate,
+        estimated_tokens,
         estimate_text_tokens(instructions),
         estimate_text_tokens(original),
         estimate_text_tokens(current) - estimate_text_tokens(original),
@@ -140,4 +179,4 @@ def build_context(
         len(selected),
         attachment_reserve,
     )
-    return BudgetedContext(messages, current, estimate)
+    return BudgetedContext(messages, current, estimated_tokens)

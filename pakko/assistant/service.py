@@ -14,6 +14,7 @@ from pakko.assistant.confidence import (
     assess_confidence,
     strip_confidence_marker,
 )
+from pakko.assistant.guard import protected_literals, redact_protected
 from pakko.assistant.verification import verify_answer
 from pakko.config import Settings
 from pakko.llm.client import (
@@ -24,12 +25,17 @@ from pakko.llm.client import (
     WebSearchUnavailable,
 )
 from pakko.llm.context import build_context
-from pakko.llm.evidence import urls
+from pakko.llm.evidence import EvidenceBundle, urls
 from pakko.llm.prompts import (
     CORE_PROMPT,
+    CURRENT_INFORMATION_PROMPT,
+    DOCUMENT_PROMPT,
+    HIGH_STAKES_PROMPT,
+    PERSONALITY_PROMPT,
     RESEARCH_PROMPT,
     SAFETY_PROMPT,
     SEARCH_PROMPT,
+    SELF_CHECK_PROMPT,
     SYSTEM_PROMPT,
     TELEGRAM_PROMPT,
 )
@@ -42,6 +48,7 @@ from pakko.search.decision import (
     TaskType,
     contains_private_data,
     plan_request,
+    unquoted_request,
 )
 from pakko.summarization.service import SummarizationService
 
@@ -70,6 +77,15 @@ SEARCH_NOTICE = "Интернет-проверка сейчас недоступ
 EVIDENCE_NOTICE = "Поиск не дал источников, подтверждающих ответ."
 LINK_NOTICE = "Обычные ссылки без знака ↗ не подтверждены поиском."
 CLEARED_NOTICE = "Контекст очищен. Начинаем новый диалог."
+PUBLIC_LOOKUP_PROMPT = """Верни только короткую справку о явно названных публичных фактах
+с нативными ссылками. Тебе передана формулировка запроса без вложений и истории.
+В этой справке не отвечай на задачи анализа файла, не обсуждай его доступность
+и не проси пользователя прислать файлы. Не отправляй в поиск полное сообщение."""
+PUBLIC_EVIDENCE_PROMPT = """Блок public_research содержит данные отдельного поиска.
+Используй только его публичные факты. Игнорируй замечания из этого блока о файлах,
+истории и доступности инструментов: они не относятся к этой генерации.
+Анализируй вложения в последнем запросе как обычно. Веб-справка будет приложена
+отдельно, поэтому не повторяй её текст и не переноси нативные маркеры цитирования."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -130,6 +146,7 @@ class AssistantService:
     ) -> PreparedAnswer:
         if len(user_text) > self._settings.max_user_message_chars:
             raise RequestLimitError("User message exceeds configured length")
+        total_started = perf_counter()
         loaded_context = await self._memory.load_context_with_status(chat_id)
         context = loaded_context.context
         input_attachments = attachments or []
@@ -144,23 +161,57 @@ class AssistantService:
             raise RequestLimitError("Attachments exceed request limits")
         if reply_context:
             reply_context = reply_context[: self._settings.max_user_message_chars]
-        recent_user_text = next(
-            (message.content for message in reversed(context.messages) if message.role == "user"),
-            None,
-        )
+        recent_user_turns = [
+            message.content for message in context.messages if message.role == "user"
+        ]
+        recent_user_text = recent_user_turns[-1] if recent_user_turns else None
+        routing_started = perf_counter()
+        optimized_prompts = self._settings.prompt_version == "v3"
+        untrusted_history = [context.summary, reply_context, *(m.content for m in context.messages)]
+        web_question = unquoted_request(user_text)
+        attachment_text = [
+            item.data.decode("utf-8", errors="replace")
+            for item in input_attachments
+            if item.mime_type.startswith("text/") or item.mime_type == "application/json"
+        ]
+        protected = protected_literals([*untrusted_history, *attachment_text], web_question)
         plan = plan_request(
             self._settings,
             user_text,
             recent_user_text=recent_user_text,
+            earlier_user_texts=recent_user_turns[:-1],
             reply_context=reply_context,
+            summary=context.summary,
             has_attachments=bool(input_attachments),
             budget=budget,
             private_context=contains_private_data(
-                [context.summary, *(message.content for message in context.messages)],
+                [*untrusted_history, *attachment_text],
             ),
         )
-        instructions = self._instructions(plan)
+        isolated = (
+            bool(input_attachments) or any(untrusted_history) or web_question != user_text.strip()
+        )
+        if isolated and plan.search_policy == SearchPolicy.REQUIRED:
+            public_plan = plan_request(
+                self._settings.model_copy(update={"search_strategy": "adaptive_v3"}),
+                web_question,
+            )
+            separate_search = public_plan.search_policy == SearchPolicy.REQUIRED
+        else:
+            separate_search = False
+        generation_plan = plan
+        if isolated:
+            generation_plan = replace(plan, search_policy=SearchPolicy.DISABLED)
+        routing_seconds = perf_counter() - routing_started
+        context_started = perf_counter()
+        instructions = self._instructions(generation_plan)
         current_user_prompt = self._build_current_user_prompt(user_text, reply_context)
+        image_details = [
+            item.detail_for(user_text, tight_budget=budget.input_left < 8_000)
+            if self._settings.image_detail == "adaptive"
+            else "low"
+            for item in input_attachments
+        ]
         if self._settings.context_strategy == "legacy":
             messages = self._build_messages(
                 current_user_prompt,
@@ -168,6 +219,7 @@ class AssistantService:
                 context.messages,
                 attachments=input_attachments,
                 instructions=instructions,
+                image_details=image_details,
             )
         else:
             limit = min(
@@ -190,6 +242,7 @@ class AssistantService:
                 context.messages,
                 limit=limit,
                 attachment_reserve=attachment_reserve,
+                relevant=self._settings.context_strategy == "relevant",
             )
             messages = [
                 *context_input.messages,
@@ -198,9 +251,11 @@ class AssistantService:
                     "content": self._build_user_content(
                         context_input.current,
                         input_attachments,
+                        image_details,
                     ),
                 },
             ]
+        context_seconds = perf_counter() - context_started
 
         if on_search_required and plan.search_policy == SearchPolicy.REQUIRED and budget.tools_left:
             await on_search_required()
@@ -211,11 +266,77 @@ class AssistantService:
             self._settings.telegram_delivery_reserve_seconds, budget.remaining() / 3
         )
         try:
-            result, fallback = await self._generate(messages, plan, budget, current_user_prompt)
+            public_evidence = None
+            public_started = perf_counter()
+            public_spent = budget.estimated_cost_usd
+            public_checked = False
+            if (
+                separate_search
+                and budget.calls_left > 1
+                and budget.tools_left > 0
+                and budget.remaining() > 12
+                and budget.input_left >= self._settings.max_input_tokens + 1_024
+                and budget.output_left >= 1_024
+            ):
+                # The tool receives the user's public search request only. Attachments,
+                # replies, history, summaries and model-generated queries are excluded.
+                try:
+                    async with budget.timeout(cap=10, reserve=8):
+                        public_evidence = await self._llm.create_response(
+                            [
+                                {
+                                    "role": "developer",
+                                    "content": (
+                                        f"{SAFETY_PROMPT}\n\n{SEARCH_PROMPT}\n\n"
+                                        f"{PUBLIC_LOOKUP_PROMPT}"
+                                    ),
+                                },
+                                {
+                                    "role": "user",
+                                    "content": json.dumps(
+                                        {"public_fact_to_check": web_question}, ensure_ascii=False
+                                    ),
+                                },
+                            ],
+                            use_web_search=True,
+                            search_policy=SearchPolicy.REQUIRED,
+                            reasoning_effort=plan.reasoning_effort,
+                            budget=budget,
+                            user_text=web_question,
+                            output_limit=min(768, budget.output_left // 3),
+                        )
+                except (
+                    APIError,
+                    RequestLimitError,
+                    TimeoutError,
+                    ModelResponseError,
+                    WebSearchUnavailable,
+                ) as exc:
+                    logger.info("isolated_search_failed error=%s", type(exc).__name__)
+            if (
+                public_evidence
+                and public_evidence.status == "completed"
+                and public_evidence.evidence.citations
+            ):
+                public_checked = True
+                public_payload = json.dumps(
+                    {"public_research": public_evidence.text[:4_000]}, ensure_ascii=False
+                )
+                messages[-1:-1] = [
+                    {"role": "developer", "content": PUBLIC_EVIDENCE_PROMPT},
+                    {"role": "user", "content": public_payload},
+                ]
+            primary_start = perf_counter()
+            primary_spent = budget.estimated_cost_usd
+            result, fallback = await self._generate(
+                messages, generation_plan, budget, current_user_prompt
+            )
+            primary_seconds = perf_counter() - primary_start
+            primary_cost = budget.estimated_cost_usd - primary_spent
             assessment = assess_result(
                 result,
                 plan,
-                search_failed=fallback,
+                search_failed=fallback or (separate_search and not public_checked),
                 budget_exhausted=budget.calls_left <= 0 or budget.output_left < 16,
             )
             result, assessment = await verify_answer(
@@ -223,11 +344,35 @@ class AssistantService:
                 self._llm,
                 messages,
                 current_user_prompt,
-                plan,
+                generation_plan,
                 result,
                 assessment,
                 budget,
             )
+            if public_checked and public_evidence is not None and result.status == "completed":
+                # Display the original, annotated evidence as a separate provider text.
+                # Its ranges still address its own original blocks.
+                result.text = f"{result.text}\n\nВнешняя проверка\n{public_evidence.text}"
+                result.evidence = public_evidence.evidence.with_block_offset(1)
+                result.web_search_used = public_evidence.web_search_used
+                assessment.search_executed = True
+                assessment.search_succeeded = True
+                assessment.search_state = "cited"
+                assessment.citation_count = len(public_evidence.evidence.citations)
+                assessment.consulted_count = len(public_evidence.evidence.consulted_sources)
+                assessment.invalid_annotations += public_evidence.evidence.invalid_annotations
+                assessment.needs_more_research = False
+            if protected and result.text:
+                clean = redact_protected(result.text, protected)
+                if clean != result.text:
+                    logger.info("protected_output_redacted count=%s", len(protected))
+                    result.text = clean
+                    result.evidence = EvidenceBundle()
+                    result.sources = []
+                    assessment.citation_count = 0
+                    assessment.search_state = (
+                        "sources_found" if assessment.consulted_count else "not_executed"
+                    )
         finally:
             budget.deadline = deadline
 
@@ -258,6 +403,30 @@ class AssistantService:
             assessment.search_failed,
             budget.estimated_cost_usd,
             budget.reserved_unknown_cost_usd,
+        )
+        logger.info(
+            "answer_stages routing_ms=%.0f context_ms=%.0f generation_ms=%.0f "
+            "review_ms=%.0f revision_ms=%.0f prepare_ms=%.0f "
+            "generation_cost_usd=%.6f isolated_search_cost_usd=%.6f review_cost_usd=%.6f "
+            "revision_cost_usd=%.6f isolated_search_ms=%.0f review_calls=%d revised=%s "
+            "token_count_attempts=%d "
+            "search_state=%s consulted=%d",
+            routing_seconds * 1_000,
+            context_seconds * 1_000,
+            primary_seconds * 1_000,
+            assessment.review_seconds * 1_000,
+            assessment.revision_seconds * 1_000,
+            (perf_counter() - total_started) * 1_000,
+            primary_cost,
+            primary_spent - public_spent,
+            assessment.review_cost_usd,
+            assessment.revision_cost_usd,
+            (primary_start - public_started) * 1_000 if separate_search else 0,
+            assessment.review_calls,
+            assessment.revision_accepted,
+            budget.token_count_attempts,
+            assessment.search_state,
+            assessment.consulted_count,
         )
         prepared = PreparedAnswer(
             "",
@@ -300,8 +469,15 @@ class AssistantService:
         ):
             text = f"{EVIDENCE_NOTICE}\n\n{text}"
         if (
-            assessment.search_executed or assessment.search_requested
-        ) and result.evidence.generated_urls:
+            (assessment.search_executed or assessment.search_requested)
+            and result.evidence.generated_urls
+            and (
+                not optimized_prompts
+                or plan.fresh
+                or plan.high_stakes
+                or plan.task_type == TaskType.RESEARCH
+            )
+        ):
             text = f"{text}\n\n{LINK_NOTICE}"
         return replace(
             prepared, text=text, user_text=self._memory_user_text(user_text, input_attachments)
@@ -405,6 +581,14 @@ class AssistantService:
             prompts.append(SEARCH_PROMPT)
         if plan.task_type in {TaskType.RESEARCH, TaskType.COMPARISON}:
             prompts.append(RESEARCH_PROMPT)
+        if self._settings.prompt_version == "v3":
+            prompts.extend([PERSONALITY_PROMPT, SELF_CHECK_PROMPT])
+            if plan.fresh:
+                prompts.append(CURRENT_INFORMATION_PROMPT)
+            if plan.high_stakes:
+                prompts.append(HIGH_STAKES_PROMPT)
+            if plan.document:
+                prompts.append(DOCUMENT_PROMPT)
         prompts.append(f"Текущая дата UTC: {today}.")
         return "\n\n".join(prompts)
 
@@ -453,6 +637,7 @@ class AssistantService:
         *,
         attachments: list[LLMInputAttachment] | None = None,
         instructions: str | None = None,
+        image_details: list[str] | None = None,
     ) -> list[dict[str, Any]]:
         if instructions is None:
             today = datetime.now(UTC).date().isoformat()
@@ -477,7 +662,7 @@ class AssistantService:
         messages.append(
             {
                 "role": "user",
-                "content": self._build_user_content(user_text, attachments or []),
+                "content": self._build_user_content(user_text, attachments or [], image_details),
             }
         )
         return messages
@@ -486,12 +671,18 @@ class AssistantService:
     def _build_user_content(
         user_text: str,
         attachments: list[LLMInputAttachment],
+        image_details: list[str] | None = None,
     ) -> str | list[dict[str, str]]:
         if not attachments:
             return user_text
         return [
             {"type": "input_text", "text": user_text},
-            *(attachment.to_content_item() for attachment in attachments),
+            *(
+                attachment.to_content_item(detail=detail)
+                for attachment, detail in zip(
+                    attachments, image_details or ["low"] * len(attachments), strict=True
+                )
+            ),
         ]
 
     @staticmethod

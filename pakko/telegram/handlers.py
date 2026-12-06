@@ -6,6 +6,7 @@ from datetime import UTC, datetime
 from io import BytesIO
 from pathlib import PurePath
 from sqlite3 import Error as SQLiteError
+from time import monotonic
 from typing import cast
 from uuid import uuid4
 
@@ -236,7 +237,14 @@ async def _collect_input_attachments(
     if int(bool(photos)) + int(bool(document)) > settings.max_attachments:
         return [], ["Слишком много вложений в одном сообщении."]
 
-    async def add(file_id: str, filename: str, mime: str, size: int | None) -> None:
+    async def add(
+        file_id: str,
+        filename: str,
+        mime: str,
+        size: int | None,
+        width: int | None = None,
+        height: int | None = None,
+    ) -> None:
         nonlocal remaining
         limit = min(settings.max_input_file_bytes, remaining)
         if (
@@ -254,12 +262,19 @@ async def _collect_input_attachments(
         if not _matches_attachment_type(data, mime):
             rejected.append(f"{filename} — содержимое не соответствует формату")
             return
-        attachments.append(LLMInputAttachment(filename=filename, mime_type=mime, data=data))
+        attachments.append(LLMInputAttachment(filename, mime, data, width, height))
         remaining -= len(data)
 
     if photos:
         photo = max(photos, key=lambda item: ((item.file_size or 0), item.width * item.height))
-        await add(photo.file_id, "telegram-photo.jpg", "image/jpeg", photo.file_size)
+        await add(
+            photo.file_id,
+            "telegram-photo.jpg",
+            "image/jpeg",
+            photo.file_size,
+            photo.width,
+            photo.height,
+        )
 
     if document:
         filename = PurePath(document.file_name or "document").name
@@ -535,7 +550,11 @@ async def _process_message(
             budget=budget,
             on_search_required=show_search_status,
         )
-        await _deliver(message, reply, settings, assistant, prepared, budget, notice_reserve)
+        delivery_start = monotonic()
+        try:
+            await _deliver(message, reply, settings, assistant, prepared, budget, notice_reserve)
+        finally:
+            logger.info("answer_delivery_ms=%.0f", (monotonic() - delivery_start) * 1_000)
     finally:
         await _delete_message_safely(status_message, budget)
 

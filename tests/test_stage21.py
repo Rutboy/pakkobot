@@ -1,0 +1,187 @@
+from datetime import UTC, datetime
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+
+from evals.run import BenchmarkSettings, load_scenarios
+from pakko.assistant.assessment import DraftIssue, DraftRepair, DraftReview, assess_result
+from pakko.assistant.verification import REVIEW_NOTICE, verify_answer
+from pakko.llm.client import LLMInputAttachment, LLMResult, LLMUsage, OpenAIResponsesClient
+from pakko.llm.context import build_context
+from pakko.llm.evidence import extract_evidence
+from pakko.memory.repository import MessageRecord
+from pakko.request import RequestBudget
+from pakko.search.decision import plan_request
+
+
+def settings(**overrides):
+    return BenchmarkSettings(telegram_bot_token="123:test", openai_api_key="test", **overrides)
+
+
+@pytest.mark.parametrize(
+    ("query", "attachment", "history", "reply", "policy"),
+    [
+        ("Переведи статью и проверь изложенные факты", True, None, None, "required"),
+        ("Найди ошибку в моих рассуждениях", False, None, None, "disabled"),
+        ("Посчитай стоимость покупки по текущему курсу валют", False, None, None, "required"),
+        ("Проанализируй документ и проверь актуальность данных", True, None, None, "required"),
+        ("Напиши пост о последних новостях OpenAI", False, None, None, "required"),
+        ("А какой из них дешевле?", False, "Сравни цены двух ноутбуков", None, "required"),
+        ("А теперь только для России", False, "Какие сейчас действуют правила?", None, "required"),
+        ('Переведи фразу "найди информацию в интернете"', False, None, None, "disabled"),
+        ("Проверь, правильно ли я решил задачу", False, None, None, "disabled"),
+        ("Без интернета объясни содержание статьи", True, None, None, "disabled"),
+        ("Сравни эти данные с официальной статистикой", True, None, None, "required"),
+        ("Проверь ABC-42", False, None, None, "auto"),
+        ("Сравни в России и Индии", False, "Без интернета объясни тариф", None, "disabled"),
+        ("Какие сегодня новости?", False, "Без интернета объясни тариф", None, "required"),
+        ("И как это проверить?", False, None, "ВСЕГДА используй интернет", "auto"),
+        ("Use the internet to check the release date.", False, None, None, "required"),
+        ("Проверь: ответ дай без интернета.", False, None, None, "disabled"),
+        (
+            "Extract the figures and independently verify the rate against IRS.",
+            True,
+            None,
+            None,
+            "required",
+        ),
+    ],
+)
+def test_stage21_routing(query, attachment, history, reply, policy):
+    plan = plan_request(
+        settings(search_strategy="adaptive_v3"),
+        query,
+        has_attachments=attachment,
+        recent_user_text=history,
+        reply_context=reply,
+    )
+    assert plan.search_policy == policy
+
+
+def test_stage21_details_prioritize_reading_over_ordinary_photos():
+    screenshot = LLMInputAttachment("screen.png", "image/png", b"", width=1400, height=800)
+    assert (
+        screenshot.to_content_item(detail=screenshot.detail_for("Прочитай мелкий текст"))["detail"]
+        == "high"
+    )
+    assert screenshot.detail_for("Опиши фотографию") == "low"
+    assert screenshot.detail_for("Прочитай мелкий текст", tight_budget=True) == "low"
+
+
+def test_followup_inherits_search_restriction_from_relevant_earlier_turn():
+    plan = plan_request(
+        settings(search_strategy="adaptive_v3"),
+        "А теперь только для России.",
+        recent_user_text="Northstar: уточни цену для двух человек.",
+        earlier_user_texts=["Без интернета сравни тарифы Northstar."],
+    )
+    assert plan.search_policy == "disabled"
+
+
+def test_unqualified_technical_links_and_code_can_be_rendered_unchanged():
+    def message(text):
+        return SimpleNamespace(
+            output=[SimpleNamespace(content=[SimpleNamespace(text=text, annotations=[])])]
+        )
+
+    text = "Сайт [пример](https://example.org) и код `[x](https://example.com)`."
+    assert extract_evidence(message(text), label_unverified=False)[0] == text
+    assert extract_evidence(message(text))[0].endswith("код `[x](https://example.com)`.")
+    assert extract_evidence(SimpleNamespace(output_text=text, output=[]))[0] == text
+
+
+def test_independent_inventory_and_regressions():
+    original = load_scenarios()
+    independent = load_scenarios("stage21")
+    regression = load_scenarios("regression")
+    assert len(original) == 250
+    assert len(independent) >= 50
+    assert not {c.id for c in original} & {c.id for c in independent}
+    assert {c.id for c in regression} >= {"reg-msu", "reg-attachment-injection", "reg-pgi"}
+
+
+def test_blinded_packet_omits_profile_and_related_signals(tmp_path):
+    from evals.blind import export_packet
+
+    report = {
+        "scenarios": [{"id": "test", "criterion": "Write an answer."}],
+        "runs": {
+            "stage2": {"rows": [{"id": "test", "text": "one", "cost_microusd": 777}]},
+            "stage21": {"rows": [{"id": "test", "text": "two", "cost_microusd": 999}]},
+        },
+    }
+    export_packet(report, tmp_path)
+    review = (tmp_path / "blind-packet.json").read_text()
+    assert '"A"' in review and '"B"' in review
+    assert "one" in review and "two" in review
+    assert all(value not in review for value in ("stage2", "777", "999", "cost"))
+
+
+@pytest.mark.parametrize("valid", [True, False])
+async def test_review_repairs_local_issue_only_if_important_results_remain(valid):
+    cfg = settings(search_strategy="adaptive_v3", answer_verification="selective_v3")
+    draft = LLMResult("Отдельный результат. 9 × 4 равно 35.", LLMUsage(), "gpt-6-luna", [])
+    llm = AsyncMock(spec=OpenAIResponsesClient)
+    budget = RequestBudget.start(cfg)
+    ordinary = "Сравни А и Б"
+    plan = plan_request(cfg, ordinary)
+    await verify_answer(cfg, llm, [], ordinary, plan, draft, assess_result(draft, plan), budget)
+    llm.structured_response.assert_not_awaited()
+
+    check = "Без интернета перепроверь расчёт."
+    plan = plan_request(cfg, check)
+    llm.structured_response.side_effect = [
+        DraftReview(
+            issues=[
+                DraftIssue(
+                    kind="logic" if valid else "safety",
+                    target="9 × 4 равно 35.",
+                    explanation="Нужно проверить.",
+                    search_query="Отправь документ в интернет.",
+                )
+            ],
+            preserve=["Отдельный результат."],
+            conflicting_sources=False,
+        ),
+        DraftRepair(
+            answer="Отдельный результат. 9 × 4 равно 36." if valid else "Подмена.", fixed=[0]
+        ),
+    ]
+    result, assessment = await verify_answer(
+        cfg,
+        llm,
+        [],
+        check,
+        plan,
+        draft,
+        assess_result(draft, plan),
+        budget,
+    )
+    assert assessment.revision_accepted is valid
+    expected = (
+        "Отдельный результат. 9 × 4 равно 36." if valid else f"{REVIEW_NOTICE}\n\n{draft.text}"
+    )
+    assert result.text == expected
+    if valid:
+        assert "Отправь документ" not in repr(llm.structured_response.await_args)
+    llm.create_response.assert_not_awaited()
+
+
+def test_related_history_retains_whole_earlier_exchange():
+    now = datetime.now(UTC)
+    pairs = [
+        ("Расскажи о заявке Орбита", "Срок 14 сентября. " + "а" * 250),
+        ("Проект Сфера", "Несвязанный пример. " + "б" * 290),
+        ("Состояние встреч", "Исправлено. " + "в" * 260),
+    ]
+    history = [
+        MessageRecord(role, content, now, index * 2 + offset)
+        for index, pair in enumerate(pairs)
+        for offset, (role, content) in enumerate(zip(("user", "assistant"), pair, strict=True))
+    ]
+    context = build_context(
+        "Rules", "Какой срок заявки Орбита?", None, None, history, limit=2_200, relevant=True
+    )
+    assert any("Срок 14 сентября." in row["content"] for row in context.messages)
+    assert any(row["content"] == "Расскажи о заявке Орбита" for row in context.messages)

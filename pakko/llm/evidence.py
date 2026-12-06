@@ -1,6 +1,6 @@
 import re
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import Any
 from urllib.parse import quote, unquote_plus, urlsplit, urlunsplit
@@ -39,6 +39,15 @@ class EvidenceBundle:
     user_urls: tuple[str, ...] = ()
     generated_urls: tuple[str, ...] = ()
     invalid_annotations: int = 0
+
+    def with_block_offset(self, preceding_blocks: int) -> "EvidenceBundle":
+        return replace(
+            self,
+            citations=tuple(
+                replace(citation, block_index=citation.block_index + preceding_blocks)
+                for citation in self.citations
+            ),
+        )
 
 
 def source_url(value: object) -> str:
@@ -82,7 +91,14 @@ def _qualify_links(
     valid: list[tuple[int, int, Any]],
     supplied: tuple[str, ...],
 ) -> str:
+    code = [match.span() for match in FENCED_CODE.finditer(segment)]
+    code.extend(
+        match.span() for match in FORMATTED_SPAN.finditer(segment) if match[0].startswith("`")
+    )
+
     def qualify(match: re.Match[str]) -> str:
+        if any(left <= match.start() < right for left, right in code):
+            return match[0]
         url = source_url(match[2])
         if not url:
             return match[1]
@@ -106,6 +122,7 @@ def extract_evidence(
     user_text: str = "",
     *,
     search_available: bool = True,
+    label_unverified: bool = True,
 ) -> tuple[str, EvidenceBundle]:
     seen: dict[str, Source] = {}
     cited: dict[str, Source] = {}
@@ -154,6 +171,19 @@ def extract_evidence(
                 if not source_url(getattr(annotation, "url", None)):
                     invalid += 1
                     continue
+                if any(
+                    start < right and left < end
+                    for left, right in (
+                        *(match.span() for match in FENCED_CODE.finditer(text)),
+                        *(
+                            match.span()
+                            for match in FORMATTED_SPAN.finditer(text)
+                            if match[0].startswith("`")
+                        ),
+                    )
+                ):
+                    invalid += 1
+                    continue
                 valid.append((start, end, annotation))
             seen_ranges = set()
             placements: dict[int, dict[int, Source]] = defaultdict(dict)
@@ -188,7 +218,7 @@ def extract_evidence(
             rendered = []
             for end, links in sorted(placements.items()):
                 segment = text[cursor:end]
-                if search_available:
+                if search_available and label_unverified:
                     segment = _qualify_links(segment, cursor, valid, supplied)
                 rendered.append(segment)
                 if end in fence_ends:
@@ -199,7 +229,9 @@ def extract_evidence(
                 cursor = end
             segment = text[cursor:]
             rendered.append(
-                _qualify_links(segment, cursor, valid, supplied) if search_available else segment
+                _qualify_links(segment, cursor, valid, supplied)
+                if search_available and label_unverified
+                else segment
             )
             rendered_blocks.append("".join(rendered))
     for item in getattr(response, "output", None) or []:

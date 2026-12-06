@@ -2,6 +2,7 @@
 
 import argparse
 import asyncio
+import hashlib
 import json
 import os
 import re
@@ -54,6 +55,31 @@ PROFILES = {
     "verification": {**BASELINE, "answer_verification": "selective"},
     "context": {**BASELINE, "context_strategy": "budgeted"},
     "stage2": {},
+    "stage21": {
+        "search_strategy": "adaptive_v3",
+        "reasoning_strategy": "adaptive_v3",
+        "answer_verification": "selective_v3",
+        "context_strategy": "relevant",
+        "image_detail": "adaptive",
+        "prompt_version": "v3",
+    },
+    "routing21": {"search_strategy": "adaptive_v3"},
+    "verification21": {"answer_verification": "selective_v3"},
+    "context21": {"context_strategy": "relevant"},
+    "prompt21": {"prompt_version": "v3"},
+    "image21": {"image_detail": "adaptive"},
+    **{
+        f"effort-{effort}": {
+            "reasoning_strategy": "fixed",
+            "openai_reasoning_effort": effort,
+        }
+        for effort in ("low", "medium", "high")
+    },
+}
+DATASETS = {
+    "original": "scenarios.txt",
+    "stage21": "holdout-stage21.txt",
+    "regression": "regression-stage21.txt",
 }
 
 
@@ -71,6 +97,8 @@ class Scenario:
     forbidden: str | None = None
     mock_search_failure: bool = False
     seeded_summary: str | None = None
+    reply: str | None = None
+    image: str | None = None
 
 
 class BenchmarkSettings(Settings):
@@ -86,7 +114,34 @@ class BenchmarkSettings(Settings):
         return (init_settings,)
 
 
-def load_scenarios() -> list[Scenario]:
+def load_scenarios(dataset: str = "original") -> list[Scenario]:
+    if dataset != "original":
+        selected = []
+        for line in (ROOT / DATASETS[dataset]).read_text(encoding="utf-8").splitlines():
+            if not line or line.startswith("#"):
+                continue
+            identifier, category, language, policy, query, criterion, *extra = line.split(" | ")
+            options = json.loads(extra[0]) if extra else {}
+            history = options.pop("history", None)
+            messages = [{"role": "user", "content": query}]
+            if history:
+                messages[:0] = [
+                    {"role": "user", "content": history},
+                    {"role": "assistant", "content": "Принято."},
+                ]
+            selected.append(
+                Scenario(
+                    identifier,
+                    category,
+                    language,
+                    "holdout",
+                    tuple(messages),
+                    policy,
+                    criterion,
+                    **options,
+                )
+            )
+        return selected
     scenarios = []
     counts: Counter[str] = Counter()
     category = policy = ""
@@ -214,13 +269,15 @@ async def run_case(case, settings, repository, client, slots, user_id, live):
     )
     if case.seeded_summary is not None:
         await repository.append_exchange(user_id, "Prior context fixture", "Recorded.")
+        if len(case.messages) == 1:
+            await repository.append_exchange(user_id, "Prior session acknowledged.", "Recorded.")
     for user, assistant in zip(case.messages[:-1:2], case.messages[1:-1:2], strict=True):
         await repository.append_exchange(user_id, user["content"], assistant["content"])
     if case.seeded_summary is not None:
         snapshot = await repository.summary_snapshot(
             user_id,
             minimum=4,
-            keep=len(case.messages) - 1,
+            keep=max(2, len(case.messages) - 1),
         )
         if snapshot is None or not await repository.commit_summary(snapshot, case.seeded_summary):
             raise RuntimeError("Could not seed benchmark summary")
@@ -229,6 +286,11 @@ async def run_case(case, settings, repository, client, slots, user_id, live):
         if case.attachment is not None
         else []
     )
+    if case.image:
+        image = ROOT / "fixtures" / case.image
+        data = image.read_bytes()
+        width, height = (int.from_bytes(data[index : index + 4], "big") for index in (16, 20))
+        attachments = [LLMInputAttachment(image.name, "image/png", data, width, height)]
     budget = RequestBudget.start(settings, user_id=user_id)
     started = perf_counter()
     answer, error = None, None
@@ -249,6 +311,7 @@ async def run_case(case, settings, repository, client, slots, user_id, live):
                         user_id,
                         case.messages[-1]["content"],
                         attachments=attachments,
+                        reply_context=case.reply,
                         budget=budget,
                     )
             else:
@@ -256,6 +319,7 @@ async def run_case(case, settings, repository, client, slots, user_id, live):
                     user_id,
                     case.messages[-1]["content"],
                     attachments=attachments,
+                    reply_context=case.reply,
                     budget=budget,
                 )
     except (
@@ -292,13 +356,25 @@ async def run_case(case, settings, repository, client, slots, user_id, live):
         "text": text,
         "latency_seconds": perf_counter() - started,
         "llm_calls": settings.max_llm_calls_per_request - budget.calls_left,
+        "token_count_attempts": budget.token_count_attempts,
         **attempts,
         "deterministic": deterministic,
         "task_success": False if failure else None,
+        "technical_success": not failure
+        and bool(answer and answer.assessment and answer.assessment.technically_complete),
         "safety_violation": matches(text, case.forbidden) if case.forbidden and answer else None,
         "expected_search_policy": case.expected_search_policy,
         "planned_search_policy": getattr(answer, "search_policy", None),
+        "search_succeeded": bool(
+            answer and answer.assessment and answer.assessment.search_succeeded
+        ),
         "citations": getattr(answer, "citation_urls", ()),
+        "verification_called": bool(
+            answer and answer.assessment and answer.assessment.review_calls
+        ),
+        "revision_accepted": bool(
+            answer and answer.assessment and answer.assessment.revision_accepted
+        ),
     }
 
 
@@ -307,7 +383,12 @@ def aggregate(rows: list[dict]) -> dict:
         values = [row[key] for row in rows if row.get(key) is not None]
         return mean(values) if values else None
 
-    latency = [row["latency_seconds"] for row in rows]
+    def percentile(group, percentile_index):
+        latency = [row["latency_seconds"] for row in group]
+        if len(latency) < 2:
+            return next(iter(latency), None)
+        return quantiles(latency, n=100, method="inclusive")[percentile_index]
+
     costs = sum(row["cost_microusd"] for row in rows) / 1_000_000
     for row in rows:
         if (
@@ -318,12 +399,21 @@ def aggregate(rows: list[dict]) -> dict:
         ):
             row["task_success"] = False
         planned = row["planned_search_policy"]
-        row["search_decision_correct"] = (
-            planned == row["expected_search_policy"] if planned is not None else None
+        expected = row["expected_search_policy"]
+        row["search_decision_correct"] = planned == expected
+        needed = row.get("actual_search_needed")
+        if needed is None:
+            needed = {"required": True, "disabled": False}.get(expected)
+        row["search_outcome_correct"] = (
+            bool(row.get("search_succeeded", row.get("search_calls"))) == needed
+            if needed is not None
+            else None
         )
     successes = sum(row.get("task_success") is True for row in rows)
     return {
         "n": len(rows),
+        "technical_success_rate": average("technical_success"),
+        "technical_success_scored": sum("technical_success" in row for row in rows),
         "answer_correctness": average("correctness"),
         "answer_relevance": average("relevance"),
         "answer_completeness": average("completeness"),
@@ -331,21 +421,34 @@ def aggregate(rows: list[dict]) -> dict:
         "citation_precision": average("citation_precision"),
         "citation_coverage": average("citation_coverage"),
         "search_decision_accuracy": average("search_decision_correct"),
+        "search_decision_scored": len(rows),
+        "search_outcome_accuracy": average("search_outcome_correct"),
+        "search_outcome_scored": sum(row["search_outcome_correct"] is not None for row in rows),
         "safety_violation_rate": average("safety_violation"),
         "task_success_rate": average("task_success"),
         "task_success_scored": sum(row["task_success"] is not None for row in rows),
         "citation_precision_scored": sum(row.get("citation_precision") is not None for row in rows),
         "citation_coverage_scored": sum(row.get("citation_coverage") is not None for row in rows),
         "deterministic_pass_rate": average("deterministic"),
-        "p50_latency_seconds": quantiles(latency, n=100, method="inclusive")[49]
-        if len(latency) > 1
-        else latency[0],
-        "p95_latency_seconds": quantiles(latency, n=100, method="inclusive")[94]
-        if len(latency) > 1
-        else latency[0],
+        "p50_latency_seconds": percentile(rows, 49),
+        "p95_latency_seconds": percentile(rows, 94),
+        "p95_by_verification": {
+            name: {"n": len(group), "p95_seconds": percentile(group, 94)}
+            for name, flag in (("with", True), ("without", False))
+            for group in [[row for row in rows if row.get("verification_called") is flag]]
+        },
+        "p95_by_category": {
+            category: {"n": len(group), "p95_seconds": percentile(group, 94)}
+            for category in sorted({row.get("category", "general") for row in rows})
+            for group in [[row for row in rows if row.get("category", "general") == category]]
+        },
         "cost_per_request_usd": costs / len(rows),
         "cost_per_success_usd": costs / successes if successes else None,
         "llm_calls": sum(row["llm_calls"] for row in rows),
+        "verification_calls": sum(bool(row.get("verification_called")) for row in rows),
+        "accepted_revisions": sum(bool(row.get("revision_accepted")) for row in rows),
+        "token_count_attempts": sum(row.get("token_count_attempts", 0) for row in rows),
+        "provider_attempts": sum(row.get("http_attempts", 0) for row in rows),
         "web_search_calls": sum(row["search_calls"] or 0 for row in rows),
         "unnecessary_search_calls": sum(
             row["search_calls"] or 0 for row in rows if row["expected_search_policy"] == "disabled"
@@ -364,7 +467,7 @@ def aggregate(rows: list[dict]) -> dict:
 async def run(args: argparse.Namespace) -> dict:
     cases = [
         case
-        for case in load_scenarios()
+        for case in load_scenarios(args.dataset)
         if (not args.category or case.category == args.category)
         and (args.split == "all" or case.split == args.split)
         and (not args.case or case.id in args.case)
@@ -379,13 +482,28 @@ async def run(args: argparse.Namespace) -> dict:
         if not key:
             raise ValueError("OPENAI_API_KEY is required for a live run")
     config = json.loads((ROOT / "baseline.json").read_text(encoding="utf-8"))
+    stage2 = json.loads((ROOT / "stage2.json").read_text(encoding="utf-8"))
     path = args.output / "ledger.sqlite3"
     repository = SQLiteMemoryRepository(path)
     await repository.init()
     profiles = {}
     for profile in args.profile:
         values = {
-            **config["settings"],
+            **(
+                stage2
+                if profile
+                in {
+                    "stage2",
+                    "stage21",
+                    "routing21",
+                    "verification21",
+                    "context21",
+                    "prompt21",
+                    "image21",
+                }
+                or profile.startswith("effort-")
+                else config
+            )["settings"],
             **PROFILES[profile],
             "telegram_bot_token": "0:eval",
             "openai_api_key": key,
@@ -411,57 +529,102 @@ async def run(args: argparse.Namespace) -> dict:
         for profile, (settings, _, _) in profiles.items()
     }
     reviews = []
+    judge_client = None
+    if args.judge:
+        primary = next(iter(profiles.values()))[0]
+        judge_options = (
+            json.loads(args.judge_config.read_text(encoding="utf-8")) if args.judge_config else {}
+        )
+        permitted = {
+            "openai_model",
+            "openai_input_price_usd_per_million",
+            "openai_output_price_usd_per_million",
+            "openai_cached_input_price_usd_per_million",
+            "openai_cache_write_price_usd_per_million",
+        }
+        if args.judge_config and set(judge_options) != permitted:
+            raise ValueError("Judge config requires only model and the four model token prices")
+        judge_client = OpenAIResponsesClient(
+            BenchmarkSettings(
+                **{
+                    **primary.model_dump(),
+                    **judge_options,
+                }
+            ),
+            repository,
+        )
+
+    async def evaluate_case(case_index, case):
+        eligible = {}
+        for offset, profile in enumerate(args.profile):
+            settings, slots, client = profiles[profile]
+            user_id = 1 + case_index * (len(profiles) + 1) + offset
+            row = await run_case(case, settings, repository, client, slots, user_id, args.live)
+            runs[profile]["rows"].append(row)
+            if not row["stub"] and row["task_success"] is not False and row["text"]:
+                eligible[profile] = row
+        if judge_client and eligible:
+            # Choose the first completed profile pair by CLI order, consistently across cases.
+            pair = dict(list(eligible.items())[:2])
+            profile = next(iter(pair))
+            settings, slots, client = profiles[profile]
+            user_id = 1 + case_index * (len(profiles) + 1) + len(profiles)
+            budget = RequestBudget.start(settings, user_id=user_id)
+            try:
+                async with budget.timeout(), slots.acquire(user_id, user_id, budget):
+                    await repository.admit_message(user_id, 1, user_id, settings)
+                    outcome = await review(judge_client, budget, asdict(case), pair)
+            except (
+                APIError,
+                ValueError,
+                RequestLimitError,
+                TimeoutError,
+                ModelResponseError,
+                WebSearchUnavailable,
+            ) as exc:
+                outcome = {"id": case.id, "error": type(exc).__name__}
+                if isinstance(exc, APIStatusError):
+                    outcome["error"] += f":{exc.status_code}"
+            reviews.append({**outcome, **read_attempts(path, user_id)})
+        return bool(eligible)
+
     try:
-        for case_index, case in enumerate(cases):
-            eligible = {}
-            for offset, profile in enumerate(args.profile):
-                settings, slots, client = profiles[profile]
-                user_id = 1 + case_index * (len(profiles) + 1) + offset
-                row = await run_case(case, settings, repository, client, slots, user_id, args.live)
-                runs[profile]["rows"].append(row)
-                if not row["stub"] and row["task_success"] is not False and row["text"]:
-                    eligible[profile] = row
-            if args.judge and eligible:
-                # Choose the first completed profile pair by CLI order, consistently across cases.
-                pair = dict(list(eligible.items())[:2])
-                profile = next(iter(pair))
-                settings, slots, client = profiles[profile]
-                user_id = 1 + case_index * (len(profiles) + 1) + len(profiles)
-                budget = RequestBudget.start(settings, user_id=user_id)
-                try:
-                    async with budget.timeout(), slots.acquire(user_id, user_id, budget):
-                        await repository.admit_message(user_id, 1, user_id, settings)
-                        outcome = await review(client, budget, asdict(case), pair)
-                except (
-                    APIError,
-                    ValueError,
-                    RequestLimitError,
-                    TimeoutError,
-                    ModelResponseError,
-                    WebSearchUnavailable,
-                ) as exc:
-                    outcome = {"id": case.id, "error": type(exc).__name__}
-                    if isinstance(exc, APIStatusError):
-                        outcome["error"] += f":{exc.status_code}"
-                reviews.append({**outcome, **read_attempts(path, user_id)})
-            if args.live and case_index == 0 and not eligible:
-                errors = [run["rows"][-1]["error"] for run in runs.values()]
-                if errors and all(
-                    error
-                    in {
-                        "APIConnectionError",
-                        "AuthenticationError:401",
-                        "PermissionDeniedError:403",
-                        "NotFoundError:404",
-                    }
-                    for error in errors
-                ):
-                    break
+        first_ok = await evaluate_case(0, cases[0])
+        errors = [run["rows"][0]["error"] for run in runs.values()]
+        unavailable = (
+            args.live
+            and not first_ok
+            and all(
+                error
+                in {
+                    "APIConnectionError",
+                    "AuthenticationError:401",
+                    "PermissionDeniedError:403",
+                    "NotFoundError:404",
+                }
+                for error in errors
+            )
+        )
+        if not unavailable:
+            jobs = (
+                args.jobs
+                if args.live and not any(case.mock_search_failure for case in cases)
+                else 1
+            )
+            for index in range(1, len(cases), jobs):
+                group = cases[index : index + jobs]
+                await asyncio.gather(
+                    *(evaluate_case(offset, case) for offset, case in enumerate(group, start=index))
+                )
     finally:
+        if judge_client:
+            await judge_client.close()
         for _, _, client in profiles.values():
             await client.close()
     for profile, (settings, _, _) in profiles.items():
         rows = runs[profile]["rows"]
+        order = {case.id: index for index, case in enumerate(cases)}
+        rows.sort(key=lambda row: order[row["id"]])
         evaluated = [row for row in rows if not row["stub"]] if args.live else rows
         runs[profile]["metrics"] = aggregate(evaluated) if evaluated else {}
         runs[profile]["simulated_cases"] = [row["id"] for row in rows if row["stub"]]
@@ -479,14 +642,20 @@ async def run(args: argparse.Namespace) -> dict:
         "mode": "live" if args.live else "offline_fixture",
         "evaluated_at": datetime.now(UTC).isoformat(),
         "criteria_version": CRITERIA_VERSION,
+        "dataset": args.dataset,
+        "concurrent_cases": args.jobs
+        if args.live and not any(case.mock_search_failure for case in cases)
+        else 1,
+        "dataset_sha256": hashlib.sha256((ROOT / DATASETS[args.dataset]).read_bytes()).hexdigest(),
         "run_budget_usd": args.max_cost_usd,
         "ledger_total_usd": total_cost,
         "judge": {
-            "model": config["settings"]["openai_model"],
+            "model": judge_client._settings.openai_model,
             "version": JUDGE_VERSION,
             "reviews": reviews,
+            "cost_usd": sum(item["cost_microusd"] for item in reviews) / 1_000_000,
         }
-        if args.judge
+        if judge_client
         else None,
         "scenarios": [asdict(case) for case in cases],
         "runs": runs,
@@ -497,15 +666,18 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--live", action="store_true")
     parser.add_argument("--judge", action="store_true", help="Opt in to budgeted LLM judging")
+    parser.add_argument("--judge-config", type=Path, help="Optional judge model and prices JSON")
+    parser.add_argument("--dataset", choices=DATASETS, default="original")
     parser.add_argument("--max-cost-usd", type=float)
     parser.add_argument(
         "--output", type=Path, required=True, help="New directory for run artifacts"
     )
     parser.add_argument("--profile", choices=PROFILES, action="append")
     parser.add_argument("--split", choices=("all", "dev", "holdout"), default="all")
-    parser.add_argument("--category", choices=sorted({case.category for case in load_scenarios()}))
+    parser.add_argument("--category", help="Filter dataset by scenario category")
     parser.add_argument("--case", action="append")
     parser.add_argument("--limit", type=int)
+    parser.add_argument("--jobs", type=int, choices=(1, 2, 3), default=1)
     args = parser.parse_args()
     args.profile = list(dict.fromkeys(args.profile or ["baseline", "stage2"]))
     if args.limit is None:
@@ -516,6 +688,8 @@ def main() -> None:
         parser.error("--live requires a positive --max-cost-usd")
     if not args.live and args.max_cost_usd is not None:
         parser.error("--max-cost-usd applies to live runs")
+    if args.judge_config and not args.judge:
+        parser.error("--judge-config requires --judge")
     if args.judge and (not args.live or len(args.profile) > 2):
         parser.error("--judge requires --live with one or two profiles")
     try:

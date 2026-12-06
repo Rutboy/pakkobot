@@ -81,16 +81,31 @@ class LLMInputAttachment:
     filename: str
     mime_type: str
     data: bytes
+    width: int | None = None
+    height: int | None = None
 
     @property
     def is_image(self) -> bool:
         return self.mime_type.startswith("image/")
 
-    def to_content_item(self) -> dict[str, str]:
+    def detail_for(self, request: str, *, tight_budget: bool = False) -> str:
+        if tight_budget or not self.is_image:
+            return "low"
+        reading = re.search(
+            r"мелк|прочитай|распознай|скриншот|таблиц|диаграмм|график|интерфейс|"
+            r"transcrib|read|small text|table|chart|screenshot|interface|axis",
+            request,
+            re.I,
+        )
+        if not reading:
+            return "low"
+        return "high" if max(self.width or 0, self.height or 0) >= 900 else "auto"
+
+    def to_content_item(self, *, detail: str = "low") -> dict[str, str]:
         encoded = b64encode(self.data).decode("ascii")
         data_url = f"data:{self.mime_type};base64,{encoded}"
         if self.is_image:
-            return {"type": "input_image", "image_url": data_url, "detail": "low"}
+            return {"type": "input_image", "image_url": data_url, "detail": detail}
         return {
             "type": "input_file",
             "filename": self.filename,
@@ -120,6 +135,7 @@ class OpenAIResponsesClient:
         search_policy: SearchPolicy | None = None,
         reasoning_effort: ReasoningEffort | None = None,
         user_text: str = "",
+        output_limit: int | None = None,
     ) -> LLMResult:
         policy = search_policy or (
             SearchPolicy.REQUIRED if use_web_search else SearchPolicy.DISABLED
@@ -149,10 +165,10 @@ class OpenAIResponsesClient:
         return await self._request(
             params,
             budget or RequestBudget.start(self._settings),
-            self._settings.max_output_tokens,
+            min(output_limit or self._settings.max_output_tokens, self._settings.max_output_tokens),
             user_text=user_text,
             input_limit=self._settings.context_token_budget
-            if self._settings.context_strategy == "budgeted"
+            if self._settings.context_strategy != "legacy"
             else None,
         )
 
@@ -233,9 +249,21 @@ class OpenAIResponsesClient:
     ) -> LLMResult:
         budget.begin_call()
         limit = min(input_limit or self._settings.max_input_tokens, budget.input_left)
-        input_size = self._check_text_size(params["input"], limit=limit)
-        if any(isinstance(message["content"], list) for message in params["input"]):
-            input_size = max(input_size, await self._check_attachment_tokens(params, budget, limit))
+        input_size = estimate_messages(params["input"])
+        attachments = any(isinstance(message["content"], list) for message in params["input"])
+        count_large = self._settings.context_strategy == "relevant" and input_size >= limit * 0.8
+        if attachments or count_large:
+            try:
+                counted = await self._check_attachment_tokens(params, budget, limit)
+            except (APIConnectionError, APIStatusError, TimeoutError):
+                if attachments or input_size > limit:
+                    raise
+                logger.info("input_count_fallback local_bound=%s", input_size)
+            else:
+                logger.info("input_count local_bound=%s provider_input=%s", input_size, counted)
+                input_size = counted if count_large else max(input_size, counted)
+        if input_size > limit:
+            raise RequestLimitError("Input context exceeds the configured token budget")
         response, usage = await self._create_with_retries(params, budget, output_limit, input_size)
         search_requested = "tools" in params
         search_completed = self._has_web_search_call(response)
@@ -259,7 +287,12 @@ class OpenAIResponsesClient:
             self._settings.citation_strategy == "structured" and "text" not in params
         )
         text, evidence = (
-            extract_evidence(response, user_text, search_available=search_requested)
+            extract_evidence(
+                response,
+                user_text,
+                search_available=search_requested,
+                label_unverified=self._settings.prompt_version != "v3",
+            )
             if structured_citations
             else (
                 self._extract_text(response, render_citations="text" not in params),
@@ -287,12 +320,6 @@ class OpenAIResponsesClient:
             search_failed=search_failed or code in SEARCH_ERROR_CODES,
         )
 
-    def _check_text_size(self, messages: list[dict[str, Any]], *, limit: int) -> int:
-        size = estimate_messages(messages)
-        if size > limit:
-            raise RequestLimitError("Input context exceeds the configured token budget")
-        return size
-
     async def _check_attachment_tokens(
         self,
         params: dict[str, Any],
@@ -304,7 +331,11 @@ class OpenAIResponsesClient:
             for key, value in params.items()
             if key in {"model", "input", "tools", "tool_choice", "reasoning", "truncation"}
         }
-        duration = min(budget.require_time(), self._settings.openai_timeout_seconds)
+        document = any(isinstance(message["content"], list) for message in params["input"])
+        duration = min(
+            budget.require_time(), self._settings.openai_timeout_seconds if document else 2
+        )
+        budget.token_count_attempts += 1
         async with asyncio.timeout(duration):
             counted = await self._client.responses.input_tokens.count(
                 **count_params, timeout=duration
