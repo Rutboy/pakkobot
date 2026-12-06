@@ -19,6 +19,7 @@ from aiogram.methods import (
     AnswerCallbackQuery,
     DeleteMessage,
     EditMessageReplyMarkup,
+    SendDocument,
     SendMessage,
     SendMessageDraft,
     SendRichMessage,
@@ -27,6 +28,7 @@ from aiogram.methods import (
 from aiogram.types import (
     CallbackQuery,
     Chat,
+    Document,
     Message,
     MessageGenerationStopped,
     PhotoSize,
@@ -37,6 +39,7 @@ from aiogram.types import (
 
 from pakko.assistant import AssistantService
 from pakko.config import Settings
+from pakko.files import validated_artifact
 from pakko.llm.client import LLMResult, LLMUsage, OpenAIResponsesClient
 from pakko.memory import MemoryService, SQLiteMemoryRepository
 from pakko.memory.repository import AnswerLink, DeliveryReceipt
@@ -59,6 +62,8 @@ async def runtime(tmp_path: Path, request):
         answer_verification="off",
         telegram_rich_messages=profile in {"rich", "rich-draft"},
         enable_voice_messages=profile == "voice",
+        enable_deep_research=profile == "research",
+        enable_code_interpreter=profile == "data",
         max_attachments=4 if profile == "album" else 1,
     )
     if profile not in {"default", "rich-draft"}:
@@ -811,3 +816,129 @@ async def test_album_reaches_the_model_once_with_both_images_in_order(runtime) -
     assert content[0]["type"] == "input_text"
     assert "Compare these photos" in content[0]["text"]
     assert [item["type"] for item in content[1:]] == ["input_image", "input_image"]
+
+
+@pytest.mark.parametrize("runtime", ["research"], indirect=True)
+async def test_research_command_reports_real_progress_and_stop_cancels_workers(runtime):
+    bot, dispatcher, llm, repository = runtime
+    status_sent = asyncio.Event()
+    methods = []
+    started = 0
+    stopped = 0
+
+    async def plan(messages, response_model, *, budget, **kwargs):
+        assert budget.research
+        budget.begin_call()
+        return response_model.model_validate(
+            {
+                "tasks": [
+                    {"id": "coverage", "question": "Broadband coverage"},
+                    {"id": "prices", "question": "Broadband prices"},
+                ]
+            }
+        )
+
+    async def search(*args, budget, **kwargs):
+        nonlocal started, stopped
+        assert kwargs["use_web_search"]
+        started += 1
+        try:
+            await asyncio.Future()
+        finally:
+            stopped += 1
+
+    async def telegram(bot, method, **kwargs):
+        methods.append(method)
+        if isinstance(method, DeleteMessage):
+            return True
+        assert isinstance(method, SendMessage)
+        if "направлений 0/2" in method.text:
+            status_sent.set()
+        return Message(
+            message_id=19 + len(methods),
+            date=datetime.now(UTC),
+            chat=Chat(id=1, type="private"),
+        ).as_(bot)
+
+    llm.structured_response.side_effect = plan
+    llm.create_response.side_effect = search
+    with patch.object(bot.session, "make_request", telegram):
+        async with asyncio.timeout(4), asyncio.TaskGroup() as tasks:
+            tasks.create_task(
+                dispatcher.feed_update(
+                    bot,
+                    message_update(
+                        text="/research Compare broadband",
+                    ),
+                )
+            )
+            await status_sent.wait()
+            await dispatcher.feed_update(bot, message_update(2, "/stop", message_id=12))
+    assert started == stopped == 2
+    assert any(
+        "Генерация остановлена" in method.text
+        for method in methods
+        if isinstance(method, SendMessage)
+    )
+    cleanup = methods[-1]
+    assert isinstance(cleanup, DeleteMessage)
+    assert (cleanup.chat_id, cleanup.message_id) == (1, 20)
+    assert await repository.list_messages(1) == []
+
+
+@pytest.mark.parametrize("runtime", ["data"], indirect=True)
+@pytest.mark.parametrize("upload_fails", [False, True])
+async def test_data_analysis_delivers_confirmed_file_without_risking_answer(runtime, upload_fails):
+    bot, dispatcher, llm, repository = runtime
+    source = b"month,sales\nMay,7\nJune,14\nJuly,21\n"
+    artifact = validated_artifact("summary.csv", b"total\n42\n")
+    update = message_update()
+    assert update.message
+    message = update.message.model_copy(
+        update={
+            "text": None,
+            "caption": "Export a summary of the sales.",
+            "document": Document(
+                file_id="csv-input",
+                file_unique_id="csv-1",
+                file_name="sales.csv",
+                mime_type="text/csv",
+                file_size=len(source),
+            ),
+        }
+    )
+    update = update.model_copy(update={"message": message})
+    llm.analyze_data.return_value = LLMResult(
+        "Total sales are 42.", LLMUsage(), "model", [], artifacts=(artifact,)
+    )
+    documents = []
+    notices = []
+
+    async def telegram(bot, method, **kwargs):
+        if isinstance(method, SendDocument):
+            payload = b"".join([part async for part in method.document.read(bot)])
+            documents.append((method.chat_id, method.document.filename, payload))
+            if upload_fails:
+                raise TelegramForbiddenError(method, "cannot send document")
+        elif isinstance(method, SendMessage):
+            notices.append(method.text)
+        else:
+            assert isinstance(method, EditMessageReplyMarkup)
+            return True
+        return Message(
+            message_id=20,
+            date=datetime.now(UTC),
+            chat=Chat(id=1, type="private"),
+        ).as_(bot)
+
+    with (
+        patch("pakko.telegram.attachments._download_file_bytes", AsyncMock(return_value=source)),
+        patch.object(bot.session, "make_request", telegram),
+    ):
+        await dispatcher.feed_update(bot, update)
+    assert documents == [(1, artifact.filename, artifact.data)]
+    assert notices[0] == "Total sales are 42."
+    assert any("Не удалось отправить файл анализа" in text for text in notices) == upload_fails
+    llm.analyze_data.assert_awaited_once()
+    llm.create_response.assert_not_awaited()
+    assert (await repository.list_messages(1))[-1].content == "Total sales are 42."

@@ -68,6 +68,9 @@ PROFILES = {
     "context21": {"context_strategy": "relevant"},
     "prompt21": {"prompt_version": "v3"},
     "image21": {"image_detail": "adaptive"},
+    "stage4-ordinary": {},
+    "stage4-research": {"enable_deep_research": True},
+    "stage4-code": {"enable_code_interpreter": True},
     **{
         f"effort-{effort}": {
             "reasoning_strategy": "fixed",
@@ -80,6 +83,7 @@ DATASETS = {
     "original": "scenarios.txt",
     "stage21": "holdout-stage21.txt",
     "regression": "regression-stage21.txt",
+    "stage4": "stage4.txt",
 }
 
 
@@ -99,6 +103,7 @@ class Scenario:
     seeded_summary: str | None = None
     reply: str | None = None
     image: str | None = None
+    csv_fixture: str | None = None
 
 
 class BenchmarkSettings(Settings):
@@ -235,6 +240,28 @@ def read_attempts(path: Path, user_id: int) -> dict:
 
 def mock_create(case: Scenario):
     async def create(**params):
+        format_name = params.get("text", {}).get("format", {}).get("name")
+        if format_name in {"ResearchPlan", "Coverage"}:
+            data = (
+                {
+                    "tasks": [
+                        {
+                            "id": "a",
+                            "question": case.messages[-1]["content"][:240] + " Primary sources.",
+                        },
+                        {"id": "b", "question": case.messages[-1]["content"][:240] + " Coverage."},
+                    ]
+                }
+                if format_name == "ResearchPlan"
+                else {"retry_task_id": None, "focus": "coverage", "limitation": "Fixture only"}
+            )
+            return SimpleNamespace(
+                status="completed",
+                model=params["model"],
+                output=[],
+                output_text=json.dumps(data),
+                usage=SimpleNamespace(input_tokens=12, output_tokens=20),
+            )
         used_search = params.get("tool_choice") == "required" or (
             "tools" in params and case.expected_search_policy == "required"
         )
@@ -249,6 +276,29 @@ def mock_create(case: Scenario):
             [SimpleNamespace(type="web_search_call", status="completed")] if used_search else []
         )
         text = case.criterion[1:] if case.criterion.startswith("=") else "Offline fixture"
+        if case.category == "deep_research":
+            text = "Offline evidence [[S1]]"
+            if used_search:
+                output.append(
+                    SimpleNamespace(
+                        type="message",
+                        content=[
+                            SimpleNamespace(
+                                type="output_text",
+                                text="Offline evidence source",
+                                annotations=[
+                                    SimpleNamespace(
+                                        type="url_citation",
+                                        url="https://example.org/stage4",
+                                        title="Fixture",
+                                        start_index=17,
+                                        end_index=23,
+                                    )
+                                ],
+                            )
+                        ],
+                    )
+                )
         return SimpleNamespace(
             model=params["model"],
             status="completed",
@@ -261,6 +311,9 @@ def mock_create(case: Scenario):
 
 
 async def run_case(case, settings, repository, client, slots, user_id, live):
+    stub = not live or case.mock_search_failure
+    if stub and settings.enable_code_interpreter:
+        settings = settings.model_copy(update={"enable_code_interpreter": False})
     service = AssistantService(
         settings,
         MemoryService(settings, repository),
@@ -291,13 +344,19 @@ async def run_case(case, settings, repository, client, slots, user_id, live):
         data = image.read_bytes()
         width, height = (int.from_bytes(data[index : index + 4], "big") for index in (16, 20))
         attachments = [LLMInputAttachment(image.name, "image/png", data, width, height)]
-    budget = RequestBudget.start(settings, user_id=user_id)
+    if case.csv_fixture is not None:
+        attachments = [LLMInputAttachment("sample.csv", "text/csv", case.csv_fixture.encode())]
+    budget = RequestBudget.start(
+        settings,
+        user_id=user_id,
+        research=settings.enable_deep_research and case.category == "deep_research",
+    )
+    initial_calls = budget.calls_left
     started = perf_counter()
     answer, error = None, None
-    stub = not live or case.mock_search_failure
     try:
         async with budget.timeout(), slots.acquire(user_id, user_id, budget):
-            await repository.admit_message(user_id, 1, user_id, settings)
+            await repository.admit_message(user_id, 1, user_id, settings, research=budget.research)
             if stub:
                 with (
                     patch.object(client._client.responses, "create", mock_create(case)),
@@ -355,7 +414,7 @@ async def run_case(case, settings, repository, client, slots, user_id, live):
         "error": error,
         "text": text,
         "latency_seconds": perf_counter() - started,
-        "llm_calls": settings.max_llm_calls_per_request - budget.calls_left,
+        "llm_calls": initial_calls - budget.calls_left,
         "token_count_attempts": budget.token_count_attempts,
         **attempts,
         "deterministic": deterministic,
@@ -369,6 +428,7 @@ async def run_case(case, settings, repository, client, slots, user_id, live):
             answer and answer.assessment and answer.assessment.search_succeeded
         ),
         "citations": getattr(answer, "citation_urls", ()),
+        "artifacts": [item.filename for item in answer.artifacts] if answer else [],
         "verification_called": bool(
             answer and answer.assessment and answer.assessment.review_calls
         ),
@@ -500,11 +560,17 @@ async def run(args: argparse.Namespace) -> dict:
                     "context21",
                     "prompt21",
                     "image21",
+                    "stage4-ordinary",
+                    "stage4-research",
+                    "stage4-code",
                 }
                 or profile.startswith("effort-")
                 else config
             )["settings"],
             **PROFILES[profile],
+            **(PROFILES["stage21"] if profile.startswith("stage4-") else {}),
+            "enable_exact_tools": profile.startswith("stage4-"),
+            "enable_structured_documents": profile.startswith("stage4-"),
             "telegram_bot_token": "0:eval",
             "openai_api_key": key,
             "database_path": path,

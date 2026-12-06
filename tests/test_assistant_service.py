@@ -2,7 +2,9 @@ import asyncio
 import json
 from datetime import UTC, datetime
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
+from pakko.assistant.assessment import EvidenceStatus, VerificationIssue, VerificationResult
 from pakko.assistant.service import SEARCH_NOTICE, AssistantService
 from pakko.config import Settings
 from pakko.llm.client import LLMInputAttachment, LLMResult, LLMUsage, WebSearchUnavailable
@@ -124,6 +126,55 @@ def make_result(
         sources=[],
         web_search_used=web_search_used,
     )
+
+
+async def test_incomplete_hosted_analysis_is_not_rewritten_as_a_script() -> None:
+    config = make_settings().model_copy(
+        update={"enable_code_interpreter": True, "answer_verification": "selective"}
+    )
+    notice = "Не удалось подтвердить или получить запрошенный файл."
+    llm = SimpleNamespace(
+        analyze_data=AsyncMock(
+            return_value=LLMResult(
+                notice,
+                LLMUsage(),
+                "model",
+                [],
+                status="incomplete",
+                incomplete_reason="max_output_tokens",
+            )
+        ),
+        structured_response=AsyncMock(
+            return_value=VerificationResult(
+                verdict="revise",
+                evidence_status=EvidenceStatus.NOT_APPLICABLE,
+                semantic_complete=False,
+                issues=[
+                    VerificationIssue(
+                        severity="major",
+                        category="coverage",
+                        description="PNG is missing",
+                        suggested_fix="Return a script so the user can create a plot.",
+                    )
+                ],
+                needs_more_research=False,
+            )
+        ),
+        create_response=AsyncMock(return_value=make_result("Here is a script.")),
+    )
+    memory = FakeMemory()
+    assistant = AssistantService(config, memory, llm, FakeSummarization())  # type: ignore[arg-type]
+    answer = await assistant.prepare_answer(
+        123,
+        "Построй график продаж и сохрани его в PNG.",
+        attachments=[LLMInputAttachment("sales.csv", "text/csv", b"month,sales\nMay,7\n")],
+        budget=RequestBudget.start(config),
+    )
+    assert notice in answer.text
+    assert answer.assessment and not answer.assessment.technically_complete
+    assert answer.artifacts == ()
+    llm.analyze_data.assert_awaited_once()
+    llm.create_response.assert_not_awaited()
 
 
 async def test_stage21_protects_attachment_on_tool_and_output_boundaries() -> None:

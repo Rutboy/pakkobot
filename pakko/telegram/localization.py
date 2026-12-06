@@ -9,6 +9,11 @@ STAGES = {
     Stage.GENERATION: ("Готовлю ответ", "Preparing the answer"),
     Stage.VERIFICATION: ("Проверяю существенные выводы", "Checking the main conclusions"),
     Stage.REVISION: ("Уточняю ответ", "Revising the answer"),
+    Stage.RESEARCH_PLAN: ("Планирую исследование", "Planning the research"),
+    Stage.RESEARCH_GATHER: ("Собираю доказательства", "Gathering evidence"),
+    Stage.RESEARCH_CHECK: ("Проверяю полноту исследования", "Checking research coverage"),
+    Stage.RESEARCH_REPORT: ("Готовлю отчёт", "Writing the report"),
+    Stage.DATA_ANALYSIS: ("Анализирую данные", "Analyzing the data"),
 }
 
 

@@ -26,7 +26,9 @@ from pakko.memory.repository import AnswerLink, Conversation, LinkedAnswer, SQLi
 from pakko.search.decision import SearchPolicy, TaskType
 from pakko.telegram.localization import profile_language, ui
 
-_CALLBACK = re.compile(r"a:(sources|consulted|more|shorter|recheck|helpful|error):([a-f0-9]{32})")
+_CALLBACK = re.compile(
+    r"a:(sources|consulted|more|shorter|recheck|research|export|helpful|error):([a-f0-9]{32})"
+)
 logger = logging.getLogger(__name__)
 LABELS = {
     "sources": ("Источники", "Sources"),
@@ -34,6 +36,8 @@ LABELS = {
     "more": ("Подробнее", "More detail"),
     "shorter": ("Короче", "Shorter"),
     "recheck": ("Перепроверить", "Check again"),
+    "research": ("Исследовать глубже", "Research further"),
+    "export": ("Скачать отчёт", "Download report"),
     "helpful": ("Полезно", "Helpful"),
     "error": ("Есть ошибка", "There’s an error"),
 }
@@ -41,6 +45,7 @@ ACTION_ROWS = (
     ("sources", "consulted"),
     ("more", "shorter"),
     ("recheck",),
+    ("research", "export"),
     ("helpful", "error"),
 )
 ICONS = {"sources": "📚", "recheck": "🔄", "helpful": "👍", "error": "👎"}
@@ -66,7 +71,10 @@ def build_link(
         conversation.private
         or not answer.user_text
         or not assessment
-        or not assessment.technically_complete
+        or (
+            not assessment.technically_complete
+            and not (answer.research and answer.evidence.sources)
+        )
     ):
         return None
     cited = {
@@ -92,6 +100,19 @@ def build_link(
             actions.append("shorter")
         if answer.task in {TaskType.RESEARCH, TaskType.COMPARISON, TaskType.FACTUAL}:
             actions.append("recheck")
+        if (
+            settings.enable_deep_research
+            and settings.enable_web_search
+            and conversation.search != "off"
+            and answer.search_policy != SearchPolicy.DISABLED
+            and 180 <= len(answer.text)
+            and answer.task in {TaskType.RESEARCH, TaskType.COMPARISON, TaskType.FACTUAL}
+            and not answer.research
+            and "[Attachments:" not in answer.user_text
+        ):
+            actions.append("research")
+        if answer.research:
+            actions.append("export")
     if settings.enable_feedback and len(answer.text) >= 100:
         actions.extend(("helpful", "error"))
     if not actions:
@@ -114,7 +135,7 @@ def build_link(
         min(ttl, settings.answer_action_ttl_seconds, settings.message_retention_seconds),
         answer.model,
         settings.prompt_version,
-        str(answer.task or ""),
+        "deep_research" if answer.research else str(answer.task or ""),
         assessment.search_executed,
         bool(assessment.review_calls),
     )

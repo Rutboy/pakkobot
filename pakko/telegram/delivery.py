@@ -5,10 +5,11 @@ from sqlite3 import Error as SQLiteError
 
 from aiogram.enums import ParseMode
 from aiogram.exceptions import TelegramAPIError, TelegramBadRequest, TelegramRetryAfter
-from aiogram.types import InputRichMessage, Message, ReplyParameters
+from aiogram.types import BufferedInputFile, InputRichMessage, Message, ReplyParameters
 
 from pakko.assistant.service import AssistantService, PreparedAnswer
 from pakko.config import Settings
+from pakko.files import Artifact
 from pakko.memory.repository import Conversation, DeliveryReceipt, SQLiteMemoryRepository
 from pakko.request import RequestBudget
 from pakko.telegram.actions import action_keyboard, build_link
@@ -18,6 +19,23 @@ from pakko.telegram.rich import rich_html
 from pakko.telegram.status import RequestStatus
 
 logger = logging.getLogger(__name__)
+
+
+async def send_artifact(
+    message: Message,
+    artifact: Artifact,
+    reply: ReplyParameters | None = None,
+) -> None:
+    await message.answer_document(
+        BufferedInputFile(artifact.data, filename=artifact.filename),
+        reply_parameters=reply,
+        disable_content_type_detection=True,
+    )
+    logger.info(
+        "artifact_delivered format=%s bytes=%d",
+        artifact.filename.rsplit(".", 1)[-1],
+        len(artifact.data),
+    )
 
 
 async def _answer_chunk_safely(
@@ -213,6 +231,26 @@ async def _deliver(
                 logger.warning("answer_history_write_failed error=%s", type(exc).__name__)
             except TelegramAPIError as exc:
                 logger.info("answer_keyboard_failed error=%s", type(exc).__name__)
+    if completed and answer.artifacts:
+        for artifact in answer.artifacts:
+            try:
+                async with budget.timeout(reserve=notice_reserve, cap=6):
+                    if not await assistant.is_current(chat_id, answer):
+                        break
+                    await send_artifact(message, artifact, reply)
+            except (TimeoutError, TelegramAPIError) as exc:
+                logger.info("artifact_delivery_failed error=%s", type(exc).__name__)
+                await _notify(
+                    message,
+                    ui(
+                        language,
+                        "Не удалось отправить файл анализа.",
+                        "Could not send an analysis file.",
+                    ),
+                    budget,
+                    reply,
+                )
+                break
     if failed:
         await _notify(
             message,

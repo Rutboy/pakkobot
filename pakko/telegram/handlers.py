@@ -6,13 +6,14 @@ from sqlite3 import Error as SQLiteError
 from time import monotonic
 from typing import cast
 from uuid import uuid4
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from aiogram import Bot, Router
 from aiogram.enums import ChatMemberStatus
 from aiogram.exceptions import (
     TelegramAPIError,
 )
-from aiogram.filters import Command
+from aiogram.filters import Command, CommandObject
 from aiogram.types import (
     CallbackQuery,
     InlineKeyboardButton,
@@ -29,6 +30,7 @@ from openai import APIConnectionError, APIError, APIStatusError
 from pakko.assistant import AssistantService
 from pakko.assistant.service import CLEARED_NOTICE
 from pakko.config import Settings
+from pakko.files import validated_artifact
 from pakko.llm.client import (
     QUOTA_ERROR_CODES,
     LLMInputAttachment,
@@ -47,6 +49,7 @@ from pakko.request import (
     Stage,
     request_id,
 )
+from pakko.research import RESEARCH_INTENT
 from pakko.search.decision import contains_private_data, unquoted_request
 from pakko.telegram.actions import FOLLOW_UP, register_actions
 from pakko.telegram.albums import Albums
@@ -56,7 +59,7 @@ from pakko.telegram.attachments import (
     _download_file_bytes,
 )
 from pakko.telegram.commands import register_commands
-from pakko.telegram.delivery import _deliver, _notify
+from pakko.telegram.delivery import _deliver, _notify, send_artifact
 from pakko.telegram.localization import profile_language, ui
 from pakko.telegram.status import ActiveRequests, RequestStatus, StatusThrottle
 from pakko.telegram.triggers import (
@@ -257,6 +260,39 @@ def build_router(
     register_commands(router, settings, repository, conversation_for, can_manage, callback_allowed)
 
     async def follow_up(message: Message, user_id: int, name: str, link: LinkedAnswer) -> None:
+        if name == "export":
+            conversation = await conversation_for(message, user_id)
+            lang = language_for(message, conversation)
+            try:
+                async with asyncio.timeout(6):
+                    if (
+                        await repository.answer_link(
+                            conversation.context_id,
+                            user_id,
+                            link_id=link.link_id,
+                            message_id=message.message_id,
+                            profile="deep_research",
+                        )
+                        is not None
+                    ):
+                        await send_artifact(
+                            message,
+                            validated_artifact("pakko-research.md", link.assistant_text.encode()),
+                            ReplyParameters(
+                                message_id=message.message_id, allow_sending_without_reply=True
+                            ),
+                        )
+            except (TelegramAPIError, TimeoutError, ValueError) as exc:
+                logger.info("research_export_failed error=%s", type(exc).__name__)
+                await message.answer(
+                    ui(lang, "Не удалось отправить отчёт.", "Could not send the report.")
+                )
+            return
+        if name == "research":
+            await run_request(
+                message, user_id, link.user_text, (), None, action=(name, link), research=True
+            )
+            return
         instruction = FOLLOW_UP[name]
         if "no_search" in link.actions:
             instruction += " Без веб-поиска."
@@ -284,6 +320,60 @@ def build_router(
         )
 
     register_actions(router, settings, repository, conversation_for, callback_allowed, follow_up)
+
+    @router.message(Command("research"))
+    async def research_command(message: Message, command: CommandObject) -> None:
+        if not _is_allowed(message, settings):
+            return
+        lang = language_for(message)
+        question = (command.args or "").strip()
+        if not settings.enable_deep_research or not settings.enable_web_search:
+            await message.answer(
+                ui(lang, "Глубокое исследование отключено.", "Deep Research is disabled.")
+            )
+        elif not question:
+            await message.answer(
+                ui(
+                    lang,
+                    "Добавьте публичный вопрос после /research.",
+                    "Add a question after /research.",
+                )
+            )
+        else:
+            user_id = message.from_user.id if message.from_user else message.chat.id
+            await run_request(message, user_id, question, (message,), None, research=True)
+
+    @router.message(Command("timezone"))
+    async def timezone_command(message: Message, command: CommandObject) -> None:
+        if not _is_allowed(message, settings):
+            return
+        conversation = await conversation_for(message)
+        if not await can_manage(message, message.from_user.id if message.from_user else None):
+            return
+        lang = language_for(message, conversation)
+        name = (command.args or "").strip()
+        if not name:
+            zone = conversation.timezone or "UTC"
+            await message.answer(
+                ui(lang, f"Часовой пояс диалога {zone}.", f"Conversation timezone is {zone}.")
+            )
+            return
+        try:
+            if name != "UTC":
+                ZoneInfo(name)
+        except (ValueError, ZoneInfoNotFoundError):
+            await message.answer(
+                ui(
+                    lang,
+                    "Укажите часовой пояс IANA, например Europe/Moscow.",
+                    "Specify an IANA timezone, for example Europe/Moscow.",
+                )
+            )
+            return
+        if await repository.set_conversation_preference(conversation, "timezone", name):
+            await message.answer(
+                ui(lang, f"Часовой пояс изменён на {name}.", f"Timezone set to {name}.")
+            )
 
     @router.stopped_message_generation()
     async def native_stop(event: MessageGenerationStopped) -> None:
@@ -522,14 +612,20 @@ def build_router(
         if MemoryService.is_clear_intent(user_text):
             await clear(message)
             return
+        intent = (
+            RESEARCH_INTENT.fullmatch(user_text)
+            if settings.enable_deep_research and settings.enable_auto_research and not forwarded
+            else None
+        )
         await run_request(
             message,
             user_id,
-            user_text,
+            intent[1].strip() if intent else user_text,
             batch,
             reply_context,
             album_id=album_id,
             received=received,
+            research=bool(intent),
         )
 
     async def run_request(
@@ -542,6 +638,7 @@ def build_router(
         album_id: str | None = None,
         action: tuple[str, LinkedAnswer] | None = None,
         received: float | None = None,
+        research: bool = False,
     ) -> None:
         started = monotonic() if received is None else received
         reply_parameters = (
@@ -550,7 +647,7 @@ def build_router(
             else _reply_parameters_for_group(message)
         )
         token = request_id.set(uuid4().hex)
-        budget = RequestBudget.start(settings, user_id=user_id)
+        budget = RequestBudget.start(settings, user_id=user_id, research=research)
         budget.deadline -= monotonic() - started
         notice_reserve = min(1.0, budget.remaining() / 10)
         request = None
@@ -638,6 +735,7 @@ def build_router(
                     action=(action[1].link_id, action[0], conversation.context_id)
                     if action
                     else None,
+                    research=research,
                 ):
                     logger.info("duplicate_message")
                     return

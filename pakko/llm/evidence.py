@@ -108,6 +108,7 @@ class Citation:
     start_index: int
     end_index: int
     text: str
+    context: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -186,6 +187,27 @@ def _link_destination(url: str) -> str:
 
 def _citation_link(source: Source) -> str:
     return f"[({source.domain.removeprefix('www.')})]({_link_destination(source.url)})"
+
+
+def render_research_citations(
+    text: str, allowlist: dict[str, Source]
+) -> tuple[str, EvidenceBundle]:
+    # Strip model-authored links before inserting citations from trusted API annotations.
+    text = re.sub(r"!?\[([^\[\]\n]+)\]\((?:[^()\n]|\([^()\n]*\))*\)", r"\1", text)
+    text = URL_PATTERN.sub("", text)
+    citations: list[Citation] = []
+    cited: dict[str, Source] = {}
+
+    def replace_marker(match: re.Match[str]) -> str:
+        source = allowlist.get(match[1])
+        if source is None:
+            return ""
+        cited[source.id] = source
+        citations.append(Citation(source.id, 0, match.start(), match.end(), match[0]))
+        return _citation_link(source)
+
+    text = re.sub(r"\[\[([A-Za-z0-9_-]+)\]\]", replace_marker, text).strip()
+    return text, EvidenceBundle(tuple(cited.values()), tuple(citations), text_block_count=1)
 
 
 def _citation_bounds(text: str, start: int, end: int) -> tuple[int, int]:
@@ -393,6 +415,7 @@ def extract_evidence(
     *,
     search_available: bool = True,
     label_unverified: bool = True,
+    retain_citation_context: bool = False,
 ) -> tuple[str, EvidenceBundle]:
     seen: dict[str, Source] = {}
     cited: dict[str, Source] = {}
@@ -448,8 +471,14 @@ def extract_evidence(
                 if key in seen_ranges:
                     continue
                 seen_ranges.add(key)
+                excerpt = ""
+                if retain_citation_context:
+                    before = text[max(0, start - 450) : start]
+                    excerpt = (
+                        f"{before.rsplit(chr(10), 1)[-1]}{text[start : min(end, start + 450)]}"
+                    )
                 block_citations.append(
-                    Citation(source.id, block_number, start, end, text[start:end])
+                    Citation(source.id, block_number, start, end, text[start:end], excerpt.strip())
                 )
             block_citations.sort(key=lambda citation: (citation.start_index, citation.end_index))
             sources = {source.id: source for source in seen.values()}

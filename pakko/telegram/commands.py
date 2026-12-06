@@ -28,6 +28,8 @@ COMMANDS = (
     ("settings", "Настройки диалога", "Conversation settings"),
     ("status", "Состояние диалога", "Conversation status"),
     ("sources", "Источники последнего ответа", "Sources for the last answer"),
+    ("research", "Глубокое исследование", "Deep Research"),
+    ("timezone", "Часовой пояс диалога", "Conversation timezone"),
     ("privacy", "Как хранятся данные", "How data is stored"),
 )
 EXAMPLES = (
@@ -79,6 +81,8 @@ async def set_commands(bot: Bot, settings: Settings) -> None:
                 )
                 for name, ru, en in COMMANDS
                 if name != "sources" or settings.enable_answer_actions
+                if name != "research"
+                or (settings.enable_deep_research and settings.enable_web_search)
             ]
             await bot.set_my_commands(commands, scope=scope, language_code=language)
 

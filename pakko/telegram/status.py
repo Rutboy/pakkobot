@@ -177,6 +177,8 @@ class RequestStatus:
             return
         if self.stage == Stage.REVISION and stage == Stage.GENERATION:
             return
+        if self.budget.research and stage in {Stage.SEARCH, Stage.GENERATION}:
+            return
         self.stage = stage
         if self.worker is None:
             self.worker = asyncio.create_task(self._run())
@@ -197,6 +199,13 @@ class RequestStatus:
                 continue
             preview = self.preview if self.use_draft and self.stage == Stage.GENERATION else None
             text = preview or ui(self.language, *STAGES[self.stage])
+            if self.stage == Stage.RESEARCH_GATHER and self.budget.research_progress is not None:
+                done, planned, sources = self.budget.research_progress
+                text += ui(
+                    self.language,
+                    f" · направлений {done}/{planned} · источников {sources}",
+                    f" · topics {done}/{planned} · sources {sources}",
+                )
             if text == self.sent or not self.throttle.allow(self.message.chat.id):
                 continue
             mode = (
