@@ -71,12 +71,16 @@ def is_addressed_to_bot(
     )
 
 
-def strip_bot_addressing(text: str, username: str) -> str:
+def strip_bot_addressing(text: str, username: str, *, leading_only: bool = False) -> str:
     username = normalize_bot_username(username)
     cleaned = NAME_PATTERN.sub("", text, count=1)
     if cleaned == text:
         cleaned = re.sub(
-            rf"(?<![\w@])@{re.escape(username)}\b", "", text, count=1, flags=re.IGNORECASE
+            rf"{r'^\s*' if leading_only else r'(?<![\w@])'}@{re.escape(username)}\b",
+            "",
+            text,
+            count=1,
+            flags=re.IGNORECASE,
         )
     if cleaned == text:
         return text.strip()

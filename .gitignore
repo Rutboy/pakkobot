@@ -176,6 +176,7 @@ venv.bak/
 !/docs/memory.md
 !/docs/guest-mode.md
 !/docs/scheduling.md
+!/docs/conversational-control.md
 !/docs/validation.md
 
 # mypy

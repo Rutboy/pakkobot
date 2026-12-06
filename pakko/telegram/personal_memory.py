@@ -1,29 +1,33 @@
-import json
 import logging
 import re
 from collections.abc import Awaitable, Callable
-from dataclasses import asdict
+from dataclasses import dataclass, replace
 from sqlite3 import Error as SQLiteError
+from time import monotonic
 from typing import cast
+from uuid import uuid4
 
 from aiogram import Router
 from aiogram.filters import Command, CommandObject
 from aiogram.types import (
     BufferedInputFile,
     CallbackQuery,
-    InlineKeyboardButton,
     InlineKeyboardMarkup,
     Message,
 )
 
 from pakko.analytics import ProductEvent
+from pakko.control import CANCEL_TEXT, CONFIRM_TEXT, PENDING_OPERATION_SECONDS, SELECTIONS
 from pakko.memory.long_term import LongTermMemory, MemoryMode, MemoryRecord, parse_claim, topics
 from pakko.memory.repository import Conversation
+from pakko.telegram.actions import inline_button
+from pakko.telegram.localization import memory_ui, profile_language, settings_ui, task_ui, ui
 from pakko.telegram.triggers import has_direct_text
+from pakko.tools.control import MemoryIntent
 
 logger = logging.getLogger(__name__)
-MODES = {"off": "Выключена", "explicit": "Только вручную", "automatic": "С предложениями"}
-LABELS = {"semantic": "Факты", "episodic": "События", "preference": "Настройки"}
+MODES = {"off": "off", "explicit": "explicit", "automatic": "automatic_memory"}
+LABELS = ("semantic", "episodic", "preference")
 REMEMBER = re.compile(r"(?:запомни(?:,?\s+что)?|учитывай,?\s+что|remember(?: that)?)\s+(.+)", re.I)
 FORGET = re.compile(r"(?:забудь(?:,?\s+что)?|forget(?: that)?)\s+(.+)", re.I)
 SHOW = re.compile(
@@ -35,6 +39,373 @@ EXCLUDE = re.compile(
 )
 DISREGARD = re.compile(r"больше не учитывай эту информацию[.!]?", re.I)
 PAGE_SIZE = 5
+
+_MODE_TEXT: dict[str, MemoryMode] = {
+    "off": "off",
+    "выключена": "off",
+    "выключить": "off",
+    "только по просьбе": "explicit",
+    "по моей просьбе": "explicit",
+    "по запросу": "explicit",
+    "on request": "explicit",
+    "only on request": "explicit",
+    "explicit": "explicit",
+    "автоматически": "automatic",
+    "автоматическое запоминание": "automatic",
+    "automatic": "automatic",
+    "automatically": "automatic",
+}
+
+
+@dataclass(frozen=True, slots=True)
+class MemoryPending:
+    owner: int
+    expires: float
+    intent: MemoryIntent
+    version: int
+    choices: tuple[MemoryRecord, ...] = ()
+    generation: str | None = None
+    prompt_id: int | None = None
+    token: str = ""
+
+
+class MemoryControls:
+    def __init__(self, store: LongTermMemory) -> None:
+        self.store = store
+        self.pending: dict[int, MemoryPending] = {}
+        self.on_pending: Callable[[int], None] | None = None
+
+    @staticmethod
+    def direct(text: str) -> MemoryIntent | None:
+        if (match := REMEMBER.fullmatch(text)) and not re.search(
+            r"[,;]\s*(?:и\s+)?(?:помоги|объясни|подскажи|and (?:help|explain))\b",
+            text,
+            re.I,
+        ):
+            return MemoryIntent(operation="memory_save", target="", value=match[1])
+        if SHOW.fullmatch(text):
+            return MemoryIntent(operation="memory_list", target="", value="")
+        if EXCLUDE.fullmatch(text):
+            return MemoryIntent(operation="memory_exclude", target="", value="")
+        return None
+
+    async def _wait(self, route: Conversation, pending: MemoryPending) -> MemoryPending:
+        if pending.generation is None:
+            pending = replace(
+                pending, generation=await self.store.repository.pending_generation(route.context_id)
+            )
+        now = monotonic()
+        self.pending = {key: value for key, value in self.pending.items() if value.expires > now}
+        if len(self.pending) >= 1024:
+            self.pending.pop(next(iter(self.pending)))
+        if self.on_pending:
+            self.on_pending(route.context_id)
+        self.pending[route.context_id] = pending
+        return pending
+
+    def _attach_prompt(self, route: Conversation, state: MemoryPending, sent: Message) -> None:
+        if self.pending.get(route.context_id) is state and isinstance(sent, Message):
+            self.pending[route.context_id] = replace(state, prompt_id=sent.message_id)
+
+    async def request_purge(
+        self,
+        message: Message,
+        route: Conversation,
+        lang: str,
+        owner: int,
+        version: int,
+    ) -> None:
+        if route.private:
+            await message.answer(memory_ui(lang, "save_disabled"))
+            return
+        token = uuid4().hex[:16]
+        intent = MemoryIntent(operation="memory_clear", target="", value="")
+        state = await self._wait(
+            route,
+            MemoryPending(
+                owner,
+                monotonic() + PENDING_OPERATION_SECONDS,
+                intent,
+                version,
+                token=token,
+            ),
+        )
+        sent = await message.answer(
+            memory_ui(lang, "clear_question"),
+            reply_markup=keyboard(
+                [
+                    (settings_ui(lang, "confirm_clear"), f"pm:purge:{token}"),
+                    (task_ui(lang, "discard"), f"pm:discard:{token}"),
+                ]
+            ),
+        )
+        self._attach_prompt(route, state, sent)
+
+    async def purge_button(
+        self,
+        message: Message,
+        route: Conversation,
+        lang: str,
+        owner: int,
+        token: str,
+        *,
+        discard: bool,
+    ) -> None:
+        state = self.pending.get(route.context_id)
+        if (
+            not state
+            or state.owner != owner
+            or state.token != token
+            or state.prompt_id != message.message_id
+            or state.expires <= monotonic()
+            or not await self.store.repository.pending_is_current(route, state.generation)
+            or self.pending.get(route.context_id) is not state
+        ):
+            await message.answer(task_ui(lang, "expired_action"), parse_mode=None)
+            return
+        if discard:
+            self.pending.pop(route.context_id, None)
+            await message.answer(task_ui(lang, "draft_discarded"), parse_mode=None)
+        else:
+            await self._purge(message, route, lang, state)
+
+    async def _purge(
+        self,
+        message: Message,
+        route: Conversation,
+        lang: str,
+        state: MemoryPending,
+    ) -> None:
+        self.pending.pop(route.context_id, None)
+        try:
+            deleted = await self.store.delete(
+                state.owner,
+                version=state.version,
+                context_id=route.context_id,
+                generation=state.generation,
+            )
+        except SQLiteError:
+            if route.context_id not in self.pending:
+                await self._wait(route, state)
+            raise
+        await message.answer(memory_ui(lang, "cleared" if deleted else "changed"))
+
+    async def continue_text(
+        self,
+        message: Message,
+        route: Conversation,
+        lang: str,
+        text: str,
+    ) -> bool:
+        owner = private_owner(message)
+        state = self.pending.get(route.context_id)
+        if not state or owner is None or owner != state.owner or route.private:
+            return False
+        if state.expires <= monotonic() or not await self.store.repository.pending_is_current(
+            route,
+            state.generation,
+        ):
+            if self.pending.get(route.context_id) is state:
+                self.pending.pop(route.context_id, None)
+            return False
+        if self.pending.get(route.context_id) is not state:
+            return False
+        key = text.casefold().strip().rstrip(".!")
+        if key in CANCEL_TEXT:
+            self.pending.pop(route.context_id, None)
+            await message.answer(task_ui(lang, "draft_discarded"), parse_mode=None)
+            return True
+        if state.choices:
+            index = SELECTIONS.get(key, -1)
+            if re.fullmatch(r"[1-9]", key):
+                index = int(key) - 1
+            if not 0 <= index < len(state.choices):
+                return False
+            self.pending.pop(route.context_id, None)
+            await self._change_record(message, route, lang, state.intent, state.choices[index])
+            return True
+        if state.intent.operation == "memory_mode" and not state.intent.value:
+            mode = _MODE_TEXT.get(key)
+            if mode is None:
+                return False
+            self.pending.pop(route.context_id, None)
+            await self.apply(message, route, lang, state.intent.model_copy(update={"value": mode}))
+            return True
+        if key not in CONFIRM_TEXT:
+            return False
+        if message.reply_to_message and message.reply_to_message.message_id != state.prompt_id:
+            await message.answer(task_ui(lang, "expired_action"), parse_mode=None)
+            return True
+        if state.intent.operation == "memory_clear":
+            await self._purge(message, route, lang, state)
+            return True
+        self.pending.pop(route.context_id, None)
+        try:
+            mode = cast(
+                MemoryMode,
+                state.intent.value if state.intent.operation == "memory_mode" else "explicit",
+            )
+            saved = await self.store.set_mode(
+                owner,
+                mode,
+                version=state.version,
+                context_id=route.context_id,
+                generation=state.generation,
+            )
+        except SQLiteError:
+            if route.context_id not in self.pending:
+                await self._wait(route, state)
+            raise
+        if not saved:
+            await message.answer(memory_ui(lang, "changed"))
+            return True
+        await message.answer(self._mode_label(lang, mode), parse_mode=None)
+        await self.store.repository.product_event(self.store.settings, ProductEvent.MEMORY_ENABLED)
+        if state.intent.operation == "memory_save":
+            await self.apply(message, route, lang, state.intent)
+        return True
+
+    async def apply(
+        self,
+        message: Message,
+        route: Conversation,
+        lang: str,
+        intent: MemoryIntent,
+    ) -> None:
+        owner = private_owner(message)
+        if owner is None or route.private:
+            await message.answer(
+                memory_ui(lang, "save_disabled") if route.private else task_ui(lang, "private")
+            )
+            return
+        if not self.store.settings.enable_long_term_memory:
+            await message.answer(settings_ui(lang, "unavailable"))
+            return
+        state = await self.store.state(owner)
+        pending = MemoryPending(
+            owner, monotonic() + PENDING_OPERATION_SECONDS, intent, state.version
+        )
+        if intent.operation == "memory_status":
+            await message.answer(self._mode_label(lang, state.mode), parse_mode=None)
+        elif intent.operation == "memory_mode":
+            mode = _MODE_TEXT.get(intent.value.strip().casefold())
+            if mode == "off" or mode == state.mode:
+                changed = await self.store.set_mode(owner, mode, context_id=route.context_id)
+                await message.answer(
+                    self._mode_label(lang, mode) if changed else memory_ui(lang, "changed")
+                )
+            else:
+                active = await self._wait(
+                    route, replace(pending, intent=intent.model_copy(update={"value": mode or ""}))
+                )
+                if mode:
+                    self._attach_prompt(route, active, await self._consent(message, lang, mode))
+                else:
+                    await message.answer(
+                        ui(
+                            lang,
+                            "Как включить память — только по просьбе или автоматически?",
+                            "Which mode should I use, only on request or automatic?",
+                        )
+                    )
+        elif intent.operation == "memory_save":
+            try:
+                parse_claim(intent.value, self.store.settings.max_memory_record_chars)
+                if state.mode == "off":
+                    active = await self._wait(route, pending)
+                    self._attach_prompt(
+                        route, active, await self._consent(message, lang, "explicit")
+                    )
+                    return
+                record = await self.store.remember(owner, intent.value, context_id=route.context_id)
+            except ValueError:
+                await message.answer(memory_ui(lang, "invalid"), parse_mode=None)
+            else:
+                await message.answer(
+                    memory_ui(lang, "saved", content=record.content), parse_mode=None
+                )
+        elif intent.operation == "memory_clear":
+            await self.request_purge(message, route, lang, owner, state.version)
+        elif intent.operation == "memory_export":
+            await message.answer_document(
+                BufferedInputFile(await self.store.export(owner), filename="pakko-memory.json")
+            )
+            await self.store.repository.product_event(self.store.settings, ProductEvent.EXPORT)
+        elif intent.operation == "memory_exclude":
+            await self.store.exclude_conversation(owner, route.context_id)
+            await message.answer(memory_ui(lang, "excluded"))
+        else:
+            records = await self.store.list_records(owner)
+            matches = self._find(records, intent.target) if intent.target else records
+            if intent.operation == "memory_list":
+                selected = matches[:10]
+                text = "\n".join(f"• {item.content}" for item in selected)
+                await message.answer(text or memory_ui(lang, "none"), parse_mode=None)
+            elif not matches:
+                await message.answer(memory_ui(lang, "none"))
+            elif not intent.target or len(matches) > 1:
+                choices = tuple(matches[:9])
+                await self._wait(route, replace(pending, choices=choices))
+                lines = [ui(lang, "Какую запись выбрать?", "Which record should I use?")]
+                lines.extend(f"{i}. {item.content}" for i, item in enumerate(choices, 1))
+                await message.answer("\n".join(lines)[:3900], parse_mode=None)
+            else:
+                await self._change_record(message, route, lang, intent, matches[0])
+
+    @staticmethod
+    def _mode_label(lang: str, mode: MemoryMode) -> str:
+        return f"{settings_ui(lang, 'long_term')} — {settings_ui(lang, MODES[mode])}."
+
+    async def _consent(self, message: Message, lang: str, mode: MemoryMode) -> Message:
+        question = ui(lang, "Подтверждаете включение?", "Confirm enabling this mode?")
+        return await message.answer(
+            f"{self._mode_label(lang, mode)}\n{settings_ui(lang, 'long_term_info')}\n{question}",
+            parse_mode=None,
+        )
+
+    @staticmethod
+    def _find(records: list[MemoryRecord], target: str) -> list[MemoryRecord]:
+        words = topics(target)
+        return [
+            r
+            for r in records
+            if target.casefold() in r.content.casefold() or (words and words <= topics(r.content))
+        ]
+
+    async def _change_record(
+        self,
+        message: Message,
+        route: Conversation,
+        lang: str,
+        intent: MemoryIntent,
+        record: MemoryRecord,
+    ) -> None:
+        owner = private_owner(message)
+        if owner is None:
+            return
+        if intent.operation == "memory_delete":
+            deleted = await self.store.delete(
+                owner,
+                record.id,
+                revision=record.revision,
+                context_id=route.context_id,
+            )
+            await message.answer(memory_ui(lang, "record_deleted" if deleted else "record_changed"))
+        elif intent.operation == "memory_edit":
+            try:
+                updated = await self.store.remember(
+                    owner,
+                    intent.value,
+                    record_id=record.id,
+                    revision=record.revision,
+                    context_id=route.context_id,
+                )
+            except ValueError:
+                await message.answer(memory_ui(lang, "record_changed"))
+            else:
+                await message.answer(
+                    memory_ui(lang, "saved", content=updated.content), parse_mode=None
+                )
 
 
 def private_owner(message: Message, user_id: int | None = None) -> int | None:
@@ -50,7 +421,20 @@ def private_owner(message: Message, user_id: int | None = None) -> int | None:
 def keyboard(*rows: list[tuple[str, str]]) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
-            [InlineKeyboardButton(text=label, callback_data=data) for label, data in row]
+            [
+                inline_button(
+                    label,
+                    data,
+                    style="success"
+                    if label.startswith("✓ ")
+                    else (
+                        "danger"
+                        if data.startswith(("pm:clear", "pm:purge:", "pm:delete:"))
+                        else None
+                    ),
+                )
+                for label, data in row
+            ]
             for row in rows
         ]
     )
@@ -62,39 +446,58 @@ def _action(record: MemoryRecord, action: str) -> str:
 
 def register_personal_memory(
     router: Router,
-    store: LongTermMemory,
+    controls: MemoryControls,
     conversation_for: Callable[[Message, int | None], Awaitable[Conversation]],
     callback_allowed: Callable[[CallbackQuery], bool],
 ) -> None:
+    store = controls.store
+
+    async def language(message: Message, owner: int | None, profile: str | None = None) -> str:
+        route = await conversation_for(message, owner)
+        if profile is None and message.from_user:
+            profile = message.from_user.language_code
+        return route.ui_language or profile_language(profile, store.settings.default_ui_language)
+
     async def require_private(message: Message) -> int | None:
         owner = private_owner(message)
         if owner is None:
-            await message.answer("Откройте личный чат с Пакко, чтобы управлять памятью.")
+            await message.answer(task_ui(await language(message, owner), "private"))
         elif not store.settings.enable_long_term_memory:
-            await message.answer("Долговременная память отключена на этой установке.")
+            await message.answer(settings_ui(await language(message, owner), "unavailable"))
             return None
         return owner
 
-    async def panel(message: Message, owner: int, page: int = 0, category: str = "all") -> None:
+    async def panel(
+        message: Message,
+        owner: int,
+        page: int = 0,
+        category: str = "all",
+        *,
+        lang: str | None = None,
+    ) -> None:
+        lang = lang or await language(message, owner)
         state = await store.state(owner)
         all_records = await store.list_records(owner)
         records = [record for record in all_records if category in {"all", record.category}]
         last_page = max(0, (len(records) - 1) // PAGE_SIZE)
         page = min(page, last_page)
         rows = [
-            [(label, f"pm:mode:{mode}") for mode, label in MODES.items()],
             [
-                ("Все", "pm:page:all:0"),
-                *[(label, f"pm:page:{key}:0") for key, label in LABELS.items()],
+                (("✓ " if mode == state.mode else "") + settings_ui(lang, label), f"pm:mode:{mode}")
+                for mode, label in MODES.items()
+            ],
+            [
+                (memory_ui(lang, "all"), "pm:page:all:0"),
+                *[(memory_ui(lang, key), f"pm:page:{key}:0") for key in LABELS],
             ],
         ]
         lines = [
-            f"Долговременная память — {MODES[state.mode].lower()}. Записей: {len(all_records)}.",
-            "Режим с предложениями проверяет допустимые новые утверждения. "
-            "Записи ждут подтверждения.",
+            f"{settings_ui(lang, 'long_term')} — {settings_ui(lang, MODES[state.mode])}.",
+            memory_ui(lang, "records", n=len(all_records)),
+            settings_ui(lang, "long_term_info"),
         ]
         for record in records[page * PAGE_SIZE : (page + 1) * PAGE_SIZE]:
-            label = "На подтверждение · " if record.status == "pending" else ""
+            label = f"{memory_ui(lang, 'pending')} · " if record.status == "pending" else ""
             rows.append([(label + record.content[:45], _action(record, "view"))])
         nav = []
         if page > 0:
@@ -103,15 +506,21 @@ def register_personal_memory(
             nav.append(("›", f"pm:page:{category}:{page + 1}"))
         if nav:
             rows.append(nav)
-            lines.append(f"Страница {page + 1} из {last_page + 1}.")
-        rows.append([("Экспорт JSON", "pm:export"), ("Очистить память", "pm:clear")])
+            lines.append(memory_ui(lang, "page", current=page + 1, total=last_page + 1))
+        rows.append(
+            [
+                (settings_ui(lang, "export_memory"), "pm:export"),
+                (settings_ui(lang, "clear_memory"), "pm:clear"),
+            ]
+        )
         await message.answer("\n".join(lines), parse_mode=None, reply_markup=keyboard(*rows))
 
     async def save(message: Message, owner: int, content: str, *, key: str | None = None) -> None:
+        lang = await language(message, owner)
         try:
             route = await conversation_for(message, owner)
             if route.private:
-                await message.answer("В приватном диалоге сохранение памяти отключено.")
+                await message.answer(memory_ui(lang, "save_disabled"))
                 return
             if key is not None:
                 record_id, sep, revision = key.partition(":")
@@ -133,12 +542,15 @@ def register_personal_memory(
                 record = await store.remember(
                     owner, content, context_id=route.context_id, message_id=message.message_id
                 )
-            await message.answer(f"Сохранено — {record.content}", parse_mode=None)
+            await message.answer(memory_ui(lang, "saved", content=record.content), parse_mode=None)
         except ValueError as exc:
-            await message.answer(str(exc), parse_mode=None)
+            await message.answer(
+                memory_ui(lang, "invalid") if lang == "en" else str(exc),
+                parse_mode=None,
+            )
         except SQLiteError as exc:
             logger.warning("memory_write_failed error=%s", type(exc).__name__)
-            await message.answer("Не удалось сохранить запись. Попробуйте ещё раз.")
+            await message.answer(memory_ui(lang, "save_failed"))
 
     @router.message(Command("memory"))
     async def menu(message: Message, command: CommandObject) -> None:
@@ -163,81 +575,36 @@ def register_personal_memory(
             and message.chat.type == "private"
             and has_direct_text(message)
             and message.text
-            and any(
-                pattern.fullmatch(message.text.strip())
-                for pattern in (REMEMBER, FORGET, SHOW, EXCLUDE, DISREGARD)
-            )
+            and DISREGARD.fullmatch(message.text.strip())
         )
     )
-    async def natural(message: Message) -> None:
+    async def disregard(message: Message) -> None:
         owner = await require_private(message)
         if owner is None:
             return
-        content = (message.text or "").strip()
-        if match := REMEMBER.fullmatch(content):
-            await save(message, owner, match[1])
-        elif match := FORGET.fullmatch(content):
-            records = await store.list_records(owner)
-            try:
-                claim = parse_claim(match[1], store.settings.max_memory_record_chars)
-            except ValueError:
-                words = topics(match[1])
-                matches = [
-                    record for record in records if words and words <= topics(record.content)
-                ]
-            else:
-                matches = [
-                    record
-                    for record in records
-                    if record.subject == claim.subject
-                    and topics(claim.content) <= topics(record.content)
-                ]
-            if len(matches) == 1:
-                record = matches[0]
-                await message.answer(
-                    f"Удалить запись?\n{record.content}",
-                    parse_mode=None,
-                    reply_markup=keyboard(
-                        [
-                            ("Удалить", _action(record, "delete")),
-                            ("Открыть память", "pm:page:all:0"),
-                        ]
-                    ),
-                )
-            elif matches:
-                await message.answer("Найдено несколько совпадений. Выберите запись в /memory.")
-            else:
-                await message.answer("Подходящая запись не найдена. Проверьте /memory.")
-        elif DISREGARD.fullmatch(content):
-            reply = message.reply_to_message
-            records = await store.list_records(owner)
-            matched_record = next(
-                (
-                    item
-                    for item in records
-                    if reply
-                    and reply.from_user
-                    and reply.from_user.is_bot
-                    and reply.text == item.content
-                ),
-                None,
-            )
-            if matched_record is None:
-                await message.answer("Откройте /memory и выберите нужную запись.")
-            else:
-                await message.answer(
-                    f"Удалить запись?\n{matched_record.content}",
-                    parse_mode=None,
-                    reply_markup=keyboard([("Удалить", _action(matched_record, "delete"))]),
-                )
-        elif EXCLUDE.fullmatch(content):
-            route = await conversation_for(message, owner)
-            if not route.private:
-                await store.exclude_conversation(owner, route.context_id)
-            await message.answer("Автоматическое извлечение из текущего диалога отключено.")
+        lang = await language(message, owner)
+        reply = message.reply_to_message
+        records = await store.list_records(owner)
+        matched_record = next(
+            (
+                item
+                for item in records
+                if reply
+                and reply.from_user
+                and reply.from_user.is_bot
+                and reply.text == item.content
+            ),
+            None,
+        )
+        if matched_record is None:
+            await message.answer(memory_ui(lang, "none"))
         else:
-            await panel(
-                message, owner, category="semantic" if "проекте" in content.casefold() else "all"
+            await message.answer(
+                f"{memory_ui(lang, 'record_delete')}\n{matched_record.content}",
+                parse_mode=None,
+                reply_markup=keyboard(
+                    [(task_ui(lang, "delete"), _action(matched_record, "delete"))]
+                ),
             )
 
     @router.callback_query(lambda query: bool(query.data and query.data.startswith("pm:")))
@@ -253,6 +620,7 @@ def register_personal_memory(
             await query.answer()
             return
         owner = query.from_user.id
+        lang = await language(message, owner, query.from_user.language_code)
         parts = (query.data or "").split(":")
         action, *args = parts[1:]
         await query.answer()
@@ -263,36 +631,35 @@ def register_personal_memory(
                     await store.repository.product_event(
                         store.settings, ProductEvent.MEMORY_ENABLED
                     )
-                await panel(message, owner)
+                await panel(message, owner, lang=lang)
             elif (
                 action == "page"
                 and len(args) == 2
                 and args[0] in {"all", *LABELS}
                 and re.fullmatch(r"\d{1,3}", args[1])
             ):
-                await panel(message, owner, int(args[1]), args[0])
+                await panel(message, owner, int(args[1]), args[0], lang=lang)
             elif action == "export" and not args:
-                records = await store.list_records(owner)
-                state = await store.state(owner)
-                payload = {"mode": state.mode, "records": [asdict(record) for record in records]}
-                data = json.dumps(payload, ensure_ascii=False, indent=2, default=str).encode()
+                data = await store.export(owner)
                 await message.answer_document(BufferedInputFile(data, filename="pakko-memory.json"))
                 await store.repository.product_event(store.settings, ProductEvent.EXPORT)
             elif action == "clear" and not args:
                 state = await store.state(owner)
-                await message.answer(
-                    "Удалить все записи долговременной памяти?",
-                    reply_markup=keyboard(
-                        [
-                            ("Да, удалить всё", f"pm:purge:{state.version}"),
-                            ("Назад", "pm:page:all:0"),
-                        ]
-                    ),
+                await controls.request_purge(
+                    message,
+                    await conversation_for(message, owner),
+                    lang,
+                    owner,
+                    state.version,
                 )
-            elif action == "purge" and len(args) == 1 and re.fullmatch(r"\d{1,16}", args[0]):
-                deleted = await store.delete(owner, version=int(args[0]))
-                await message.answer(
-                    "Память очищена." if deleted else "Память изменилась. Откройте /memory."
+            elif action in {"purge", "discard"} and len(args) == 1:
+                await controls.purge_button(
+                    message,
+                    await conversation_for(message, owner),
+                    lang,
+                    owner,
+                    args[0],
+                    discard=action == "discard",
                 )
             elif (
                 len(args) == 2
@@ -303,7 +670,7 @@ def register_personal_memory(
                 if action == "delete":
                     deleted = await store.delete(owner, record_id, revision=revision)
                     await message.answer(
-                        "Запись удалена." if deleted else "Запись изменилась или недоступна."
+                        memory_ui(lang, "record_deleted" if deleted else "record_changed")
                     )
                 elif action == "confirm":
                     route = await conversation_for(message, owner)
@@ -311,7 +678,7 @@ def register_personal_memory(
                         owner, record_id, revision, context_id=route.context_id
                     )
                     await message.answer(
-                        "Запись подтверждена." if confirmed else "Запись нельзя подтвердить."
+                        memory_ui(lang, "record_confirmed" if confirmed else "record_unconfirmed")
                     )
                 elif action in {"view", "edit"}:
                     records = await store.list_records(owner)
@@ -324,23 +691,25 @@ def register_personal_memory(
                         None,
                     )
                     if record is None:
-                        await message.answer("Запись изменилась или недоступна.")
+                        await message.answer(memory_ui(lang, "record_changed"))
                     elif action == "edit":
                         await message.answer(
-                            f"Отправьте исправленное утверждение той же категории.\n"
+                            f"{memory_ui(lang, 'record_fix')}\n"
                             f"/memory edit {record.id}:{record.revision} {record.content}",
                             parse_mode=None,
                         )
                     else:
                         buttons = [
-                            ("Исправить", _action(record, "edit")),
-                            ("Удалить", _action(record, "delete")),
+                            (memory_ui(lang, "record_edit"), _action(record, "edit")),
+                            (task_ui(lang, "delete"), _action(record, "delete")),
                         ]
                         if record.status == "pending":
-                            buttons.insert(0, ("Подтвердить", _action(record, "confirm")))
+                            buttons.insert(
+                                0, (memory_ui(lang, "confirm"), _action(record, "confirm"))
+                            )
                         await message.answer(
                             record.content, parse_mode=None, reply_markup=keyboard(buttons)
                         )
         except SQLiteError as exc:
             logger.warning("memory_callback_failed error=%s", type(exc).__name__)
-            await message.answer("Не удалось выполнить действие. Попробуйте открыть /memory.")
+            await message.answer(memory_ui(lang, "failure"))

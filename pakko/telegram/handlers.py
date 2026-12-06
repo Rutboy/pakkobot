@@ -1,12 +1,11 @@
 import asyncio
 import logging
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from sqlite3 import Error as SQLiteError
 from time import monotonic
 from typing import cast
 from uuid import uuid4
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from aiogram import Bot, Router
 from aiogram.enums import ChatMemberStatus
@@ -30,7 +29,9 @@ from openai import APIConnectionError, APIError, APIStatusError
 from pakko.analytics import ProductEvent
 from pakko.assistant import AssistantService
 from pakko.assistant.service import CLEARED_NOTICE
+from pakko.capabilities import CAPABILITY_LABELS, visible_capabilities
 from pakko.config import Settings
+from pakko.control import PreferenceService
 from pakko.files import validated_artifact
 from pakko.llm.client import (
     QUOTA_ERROR_CODES,
@@ -40,7 +41,6 @@ from pakko.llm.client import (
 )
 from pakko.memory.long_term import LongTermMemory
 from pakko.memory.repository import Conversation, LinkedAnswer, SQLiteMemoryRepository
-from pakko.memory.service import MemoryService
 from pakko.request import (
     BusyError,
     RateLimitError,
@@ -52,22 +52,32 @@ from pakko.request import (
     request_id,
 )
 from pakko.research import RESEARCH_INTENT
-from pakko.scheduling import ReminderService
+from pakko.scheduling import ReminderService, TaskError
 from pakko.search.decision import contains_private_data, unquoted_request
-from pakko.telegram.actions import FOLLOW_UP, register_actions
+from pakko.telegram.actions import FOLLOW_UP, register_actions, send_sources
 from pakko.telegram.albums import Albums
 from pakko.telegram.attachments import (
     AttachmentTooLarge,
     _collect_input_attachments,
     _download_file_bytes,
 )
-from pakko.telegram.commands import register_commands
+from pakko.telegram.commands import register_commands, start_conversation
+from pakko.telegram.control import (
+    PreferenceControls,
+    allows_intent,
+    cached_answer_intent,
+    direct_instruction,
+    direct_settings_read,
+    informational_request,
+    obvious_control_request,
+)
 from pakko.telegram.delivery import _deliver, _notify, send_artifact
 from pakko.telegram.guest import register_guest
-from pakko.telegram.localization import profile_language, ui
-from pakko.telegram.personal_memory import register_personal_memory
-from pakko.telegram.reminders import register_reminders
+from pakko.telegram.localization import profile_language, task_ui, ui
+from pakko.telegram.personal_memory import MemoryControls, private_owner, register_personal_memory
+from pakko.telegram.settings_menu import register_settings
 from pakko.telegram.status import ActiveRequests, RequestStatus, StatusThrottle
+from pakko.telegram.tasks import TaskControls, parse_timezone
 from pakko.telegram.triggers import (
     has_direct_text,
     is_addressed_to_bot,
@@ -75,8 +85,69 @@ from pakko.telegram.triggers import (
     strip_bot_addressing,
 )
 from pakko.telegram.voice import voice_duration
+from pakko.tools.control import (
+    CONTROL_CANDIDATE,
+    SHOW_CAPABILITIES,
+    AnswerIntent,
+    ControlPlan,
+    ConversationIntent,
+    MemoryIntent,
+    PreferenceIntent,
+    SettingsIntent,
+)
+from pakko.tools.registry import CAPABILITY_QUESTION, describe_capabilities
+from pakko.tools.scheduling import TASK_CANDIDATE, TaskIntent
 
 logger = logging.getLogger(__name__)
+
+_DIRECT_CONTEXT_CLEAR = {
+    "сбрось контекст",
+    "сбросить контекст",
+    "очисти контекст",
+    "очисти контекст этого диалога",
+    "reset context",
+    "clear context",
+    "clear this conversation",
+}
+_LEGACY_CONTEXT_CLEAR = {"очисти память", "очистить память", "clear memory"}
+_DIRECT_STOP = {
+    "останови текущий запрос",
+    "останови генерацию",
+    "останови ответ",
+    "stop the current request",
+    "stop generating",
+    "stop the response",
+}
+
+
+@dataclass(frozen=True, slots=True)
+class AnswerFollowUp:
+    name: str
+    question: str
+    context: str | None = None
+    link: LinkedAnswer | None = None
+
+
+def follow_up_input(name: str, link: LinkedAnswer) -> AnswerFollowUp:
+    if name == "research":
+        return AnswerFollowUp(name, link.user_text, link=link)
+    instruction = FOLLOW_UP[name]
+    if "no_search" in link.actions:
+        instruction += " Без веб-поиска."
+    public_target = unquoted_request(link.user_text).strip()
+    if name == "recheck":
+        if (
+            "public_recheck" in link.actions
+            and 0 < len(public_target) <= 900
+            and "[Attachments:" not in link.user_text
+            and not contains_private_data([public_target])
+        ):
+            instruction += f" Используй веб-поиск для проверки публичного вопроса. {public_target}"
+        else:
+            instruction += " Проверь по доступному контексту без веб-поиска."
+    context = f"Original request\n{link.user_text[:1300]}\n\nSelected answer\n{link.assistant_text}"
+    return AnswerFollowUp(name, instruction, context, link)
+
 
 UNSUPPORTED_MESSAGE_TEXT = (
     "Этот тип сообщения не поддерживается. "
@@ -248,7 +319,7 @@ def build_router(
         )
 
     def language_for(message: Message, conversation: Conversation | None = None) -> str:
-        return (conversation.language if conversation else None) or profile_language(
+        return (conversation.ui_language if conversation else None) or profile_language(
             message.from_user.language_code if message.from_user else None,
             settings.default_ui_language,
         )
@@ -265,13 +336,40 @@ def build_router(
             and (user_id is not None or message.from_user is not None)
         ) or await _can_clear(message, user_id)
 
+    tasks = TaskControls(
+        repository,
+        ReminderService(settings, repository),
+        assistant,
+        conversation_for,
+        callback_allowed,
+    )
+    personal_memory = MemoryControls(LongTermMemory(settings, repository))
+
+    def preference_pending(context_id: int) -> None:
+        personal_memory.pending.pop(context_id, None)
+        tasks.pending.pop(context_id, None)
+
+    preferences = PreferenceControls(PreferenceService(settings, repository), preference_pending)
+
+    def memory_pending(context_id: int) -> None:
+        tasks.pending.pop(context_id, None)
+        preferences.pending.pop(context_id, None)
+
+    def task_pending(context_id: int) -> None:
+        personal_memory.pending.pop(context_id, None)
+        preferences.pending.pop(context_id, None)
+
+    personal_memory.on_pending = memory_pending
+    tasks.on_pending = task_pending
     register_commands(router, settings, repository, conversation_for, can_manage, callback_allowed)
+    register_settings(router, tasks, can_manage, active.invalidate)
     register_personal_memory(
-        router, LongTermMemory(settings, repository), conversation_for, callback_allowed
+        router,
+        personal_memory,
+        conversation_for,
+        callback_allowed,
     )
-    register_reminders(
-        router, ReminderService(settings, repository), conversation_for, callback_allowed
-    )
+    tasks.register(router)
 
     async def follow_up(message: Message, user_id: int, name: str, link: LinkedAnswer) -> None:
         if name == "export":
@@ -302,36 +400,132 @@ def build_router(
                     ui(lang, "Не удалось отправить отчёт.", "Could not send the report.")
                 )
             return
-        if name == "research":
-            await run_request(
-                message, user_id, link.user_text, (), None, action=(name, link), research=True
-            )
-            return
-        instruction = FOLLOW_UP[name]
-        if "no_search" in link.actions:
-            instruction += " Без веб-поиска."
-        public_target = unquoted_request(link.user_text).strip()
-        if (
-            name == "recheck"
-            and "public_recheck" in link.actions
-            and 0 < len(public_target) <= 900
-            and "[Attachments:" not in link.user_text
-            and not contains_private_data([public_target])
-        ):
-            instruction += f" Используй веб-поиск для проверки публичного вопроса. {public_target}"
-        elif name == "recheck":
-            instruction += " Проверь по доступному контексту без веб-поиска."
-        context = (
-            f"Original request\n{link.user_text[:1300]}\n\nSelected answer\n{link.assistant_text}"
-        )
+        request = follow_up_input(name, link)
         await run_request(
             message,
             user_id,
-            instruction,
+            request.question,
             (),
-            context,
+            request.context,
             action=(name, link),
+            research=name == "research",
         )
+
+    async def answer_control(
+        message: Message,
+        user_id: int,
+        route: Conversation,
+        lang: str,
+        intent: AnswerIntent,
+        instruction: str,
+    ) -> AnswerFollowUp | None:
+        name = intent.operation
+        if name == "document_info":
+            context = (
+                await repository.get_context(route.context_id, 0) if not route.private else None
+            )
+            document = (
+                await repository.latest_document(route.context_id, user_id, context.generation)
+                if context
+                else None
+            )
+            result = (
+                f"{document.filename} · {document.mime} · {len(document.data):,} B"
+                if document
+                else ui(lang, "Нет сохранённого документа.", "No retained document is available.")
+            )
+            await message.answer(result, parse_mode=None)
+            return None
+        if name == "research":
+            if (
+                not settings.enable_deep_research
+                or not settings.enable_web_search
+                or route.search == "off"
+            ):
+                await message.answer(
+                    ui(
+                        lang,
+                        "Глубокое исследование сейчас недоступно.",
+                        "Deep Research is unavailable here.",
+                    )
+                )
+                return None
+            question = intent.query.strip()
+            if (
+                question
+                and question.casefold() in instruction.casefold()
+                and not contains_private_data([question])
+            ):
+                return AnswerFollowUp(name, question)
+        if not settings.enable_answer_actions or route.private:
+            await message.answer(
+                ui(
+                    lang,
+                    "Сохранённые ответы и файлы здесь недоступны.",
+                    "Saved answers and files are unavailable here.",
+                )
+            )
+            return None
+        if name == "resend":
+            file_id = await repository.latest_file_reference(route, user_id)
+            if file_id:
+                await message.answer_document(file_id)
+            else:
+                await message.answer(
+                    ui(
+                        lang,
+                        "Нет доступного файла для повторной отправки.",
+                        "No file is available to resend.",
+                    )
+                )
+            return None
+        reply = message.reply_to_message
+        link = await repository.answer_link(
+            route.context_id,
+            user_id,
+            message_id=reply.message_id
+            if reply and _is_reply_to_bot(message, settings.telegram_bot_username)
+            else None,
+        )
+        if name == "sources":
+            await send_sources(message, link, lang, user_id)
+            return None
+        if link is None:
+            await message.answer(
+                ui(
+                    lang,
+                    "Нет подходящего сохранённого ответа.",
+                    "No matching saved answer is available.",
+                )
+            )
+            return None
+        if name == "export":
+            sent = await send_artifact(
+                message,
+                validated_artifact("pakko-answer.md", link.assistant_text.encode()),
+            )
+            if isinstance(sent, Message) and sent.document:
+                current = await repository.get_context(route.context_id, 0)
+                await repository.save_file_reference(
+                    route,
+                    user_id,
+                    current.generation,
+                    sent.document.file_id,
+                    sent.message_id,
+                    min(route.effective_ttl(settings), settings.answer_action_ttl_seconds),
+                )
+            await repository.product_event(settings, ProductEvent.EXPORT)
+            return None
+        if name == "research" and "research" not in link.actions:
+            await message.answer(
+                ui(
+                    lang,
+                    "Какой публичный вопрос исследовать?",
+                    "Which public question should I research?",
+                )
+            )
+            return None
+        return follow_up_input("more" if name == "longer" else name, link)
 
     register_actions(router, settings, repository, conversation_for, callback_allowed, follow_up)
 
@@ -366,28 +560,29 @@ def build_router(
             return
         lang = language_for(message, conversation)
         name = (command.args or "").strip()
+        owner = private_owner(message)
         if not name:
-            zone = conversation.timezone or "UTC"
+            displayed_zone = await tasks.timezone_for(conversation) or task_ui(lang, "no_timezone")
             await message.answer(
-                ui(lang, f"Часовой пояс диалога {zone}.", f"Conversation timezone is {zone}.")
+                f"{task_ui(lang, 'timezone')} — {displayed_zone}.",
+                parse_mode=None,
             )
             return
         try:
-            if name != "UTC":
-                ZoneInfo(name)
-        except (ValueError, ZoneInfoNotFoundError):
+            local = name.casefold().startswith("here ")
+            value = name[5:].strip() if local else name
+            zone = None if local and value.casefold() == "reset" else parse_timezone(value)
+            if owner is None or local:
+                if not await repository.set_conversation_preference(conversation, "timezone", zone):
+                    raise TaskError("expired_action")
+            elif zone:
+                await repository.set_user_preference(owner, "timezone", zone)
             await message.answer(
-                ui(
-                    lang,
-                    "Укажите часовой пояс IANA, например Europe/Moscow.",
-                    "Specify an IANA timezone, for example Europe/Moscow.",
-                )
+                task_ui(lang, "timezone_set", zone=zone or task_ui(lang, "no_timezone")),
+                parse_mode=None,
             )
-            return
-        if await repository.set_conversation_preference(conversation, "timezone", name):
-            await message.answer(
-                ui(lang, f"Часовой пояс изменён на {name}.", f"Timezone set to {name}.")
-            )
+        except (TaskError, SQLiteError) as exc:
+            await tasks.error(message, lang, exc)
 
     @router.stopped_message_generation()
     async def native_stop(event: MessageGenerationStopped) -> None:
@@ -451,6 +646,9 @@ def build_router(
                         dedup_seconds=settings.dedup_retention_seconds,
                     ):
                         active.invalidate(conversation.context_id)
+                        tasks.pending.pop(conversation.context_id, None)
+                        personal_memory.pending.pop(conversation.context_id, None)
+                        preferences.pending.pop(conversation.context_id, None)
                         await message.answer(
                             ui(lang, CLEARED_NOTICE, "Context cleared."),
                             parse_mode=None,
@@ -475,8 +673,11 @@ def build_router(
     @router.message(Command("status"))
     async def status(message: Message) -> None:
         conversation = await conversation_for(message)
-        chat_status = await repository.status(conversation.context_id)
         lang = language_for(message, conversation)
+        await show_status(message, conversation, lang)
+
+    async def show_status(message: Message, conversation: Conversation, lang: str) -> None:
+        chat_status = await repository.status(conversation.context_id)
         ttl = conversation.effective_ttl(settings)
         stamp = chat_status.last_activity_at
         last_activity = (
@@ -503,7 +704,7 @@ def build_router(
             "auto": ui(lang, "автоматически", "automatic"),
             "brief": ui(lang, "кратко", "brief"),
             "detailed": ui(lang, "подробно", "detailed"),
-        }[conversation.detail]
+        }[conversation.effective_detail]
         await message.answer(
             ui(
                 lang,
@@ -623,8 +824,15 @@ def build_router(
                 "Кратко перескажи пересланное сообщение. Отметь, что требует проверки.",
                 "Summarize the forwarded message and point out any claims that need checking.",
             )
-        if MemoryService.is_clear_intent(user_text):
+        normalized = user_text.casefold().rstrip(".!")
+        clear_requested = normalized in _DIRECT_CONTEXT_CLEAR or (
+            not settings.enable_long_term_memory and normalized in _LEGACY_CONTEXT_CLEAR
+        )
+        if len(batch) == 1 and has_direct_text(message) and clear_requested:
             await clear(message)
+            return
+        if len(batch) == 1 and has_direct_text(message) and normalized in _DIRECT_STOP:
+            await stop_command(message)
             return
         intent = (
             RESEARCH_INTENT.fullmatch(user_text)
@@ -653,6 +861,8 @@ def build_router(
         action: tuple[str, LinkedAnswer] | None = None,
         received: float | None = None,
         research: bool = False,
+        already_admitted: bool = False,
+        control_cost: float = 0.0,
     ) -> None:
         started = monotonic() if received is None else received
         reply_parameters = (
@@ -662,11 +872,14 @@ def build_router(
         )
         token = request_id.set(uuid4().hex)
         budget = RequestBudget.start(settings, user_id=user_id, research=research)
+        if budget.spend_limit_usd is not None:
+            budget.estimated_cost_usd = control_cost
         budget.deadline -= monotonic() - started
         notice_reserve = min(1.0, budget.remaining() / 10)
         request = None
         progress = None
         admitted = False
+        research_after: AnswerFollowUp | None = None
         lang = language_for(message)
         try:
             async with budget.timeout(reserve=notice_reserve):
@@ -679,7 +892,7 @@ def build_router(
                 message.message_thread_id,
                 conversation.context_id,
                 user_id,
-                0 if action else message.message_id,
+                0 if action or already_admitted else message.message_id,
                 task,
             )
             if request is None:
@@ -694,6 +907,7 @@ def build_router(
                 lang,
                 rich=conversation.rich,
                 drafts=streaming,
+                statuses=conversation.show_progress,
                 started_at=started,
             )
             budget.progress = progress.report
@@ -743,7 +957,7 @@ def build_router(
                     return
                 if not await repository.admit_message(
                     message.chat.id,
-                    0 if action else message.message_id,
+                    0 if action or already_admitted else message.message_id,
                     user_id,
                     settings,
                     album=(message.message_thread_id or 0, album_id) if album_id else None,
@@ -761,22 +975,259 @@ def build_router(
                     else (ProductEvent.REQUEST,)
                 )
                 await repository.product_event(settings, *events, user_id=user_id)
-                await _process_message(
-                    message,
-                    user_text,
-                    reply_parameters,
-                    settings,
-                    assistant,
-                    budget,
-                    notice_reserve,
-                    conversation,
-                    progress,
-                    repository,
-                    batch=batch,
-                    reply_context=reply_context,
-                    language=lang,
-                    action=action,
+                direct_task_text = (
+                    not (action or research)
+                    and len(batch) == 1
+                    and has_direct_text(message)
+                    and not (message.document or message.photo or message.voice)
                 )
+                if direct_task_text:
+                    direct_text = strip_bot_addressing(
+                        message.text or "",
+                        settings.telegram_bot_username,
+                        leading_only=True,
+                    )
+                    instruction = direct_instruction(direct_text)
+                    if SHOW_CAPABILITIES.fullmatch(instruction):
+                        allowed = visible_capabilities(
+                            settings,
+                            tasks.service,
+                            conversation,
+                            private_owner(message),
+                        )
+                        text = "\n".join(
+                            f"• {ui(lang, *CAPABILITY_LABELS[name])}"
+                            for name, enabled in allowed.items()
+                            if enabled
+                        )
+                        heading = ui(
+                            lang, "Доступно в этом диалоге", "Available in this conversation"
+                        )
+                        await message.answer(f"{heading}\n{text}", parse_mode=None)
+                        return
+                    continued = None
+                    if instruction and conversation.context_id in preferences.pending:
+                        continued = await preferences.continue_text(
+                            message,
+                            conversation,
+                            lang,
+                            instruction,
+                            permitted=await can_manage(message, user_id),
+                        )
+                        if continued:
+                            if continued.following is None:
+                                return
+                            instruction = continued.source
+                            conversation = await conversation_for(message, user_id)
+                            lang = language_for(message, conversation)
+                    if (
+                        not continued
+                        and instruction
+                        and await personal_memory.continue_text(
+                            message,
+                            conversation,
+                            lang,
+                            instruction,
+                        )
+                    ):
+                        return
+                    if not continued and (memory_item := personal_memory.direct(instruction)):
+                        await personal_memory.apply(message, conversation, lang, memory_item)
+                        return
+                    cached = cached_answer_intent(instruction) or direct_settings_read(instruction)
+                    information = informational_request(instruction)
+                    executed = False
+                    operation = continued.following if continued else None
+                    if operation is None:
+                        if cached:
+                            operation = ControlPlan(actions=[cached], answer="")
+                        elif (
+                            not information
+                            and CONTROL_CANDIDATE.search(instruction)
+                            and (budget.calls_left > 1 or obvious_control_request(instruction))
+                        ):
+                            operation = await assistant.interpret_control(
+                                instruction,
+                                budget,
+                                timezone=conversation.effective_timezone,
+                            )
+                    if operation is not None:
+                        seen: set[str] = set()
+                        generated: AnswerFollowUp | None = None
+                        for index, item in enumerate(operation.actions):
+                            fingerprint = item.model_dump_json()
+                            if fingerprint in seen or not allows_intent(instruction, item):
+                                continue
+                            seen.add(fingerprint)
+                            if isinstance(item, TaskIntent):
+                                if item.operation == "none":
+                                    continue
+                                try:
+                                    await tasks.apply_intent(
+                                        message,
+                                        conversation,
+                                        lang,
+                                        item,
+                                        datetime.now(UTC),
+                                        instruction,
+                                    )
+                                except (TaskError, SQLiteError) as exc:
+                                    await tasks.error(message, lang, exc)
+                            elif isinstance(item, MemoryIntent):
+                                await personal_memory.apply(message, conversation, lang, item)
+                            elif isinstance(item, AnswerIntent):
+                                follow = await answer_control(
+                                    message,
+                                    user_id,
+                                    conversation,
+                                    lang,
+                                    item,
+                                    instruction,
+                                )
+                                if follow:
+                                    generated = follow
+                            elif isinstance(item, ConversationIntent):
+                                if item.operation == "conversation_status":
+                                    await show_status(message, conversation, lang)
+                                elif item.operation == "partial_clear":
+                                    await message.answer(
+                                        ui(
+                                            lang,
+                                            "Можно очистить только весь контекст текущего диалога.",
+                                            "I can clear the entire current context. Clear it?",
+                                        )
+                                    )
+                                elif not await can_manage(message, user_id):
+                                    await message.answer(
+                                        ui(
+                                            lang,
+                                            "Общим диалогом управляют администраторы чата.",
+                                            "Chat admins manage the shared conversation.",
+                                        )
+                                    )
+                                else:
+                                    previous = conversation.context_id
+                                    if item.operation == "new_conversation":
+                                        changed = await start_conversation(
+                                            message,
+                                            settings,
+                                            repository,
+                                            conversation,
+                                            lang,
+                                            admitted=True,
+                                        )
+                                    else:
+                                        changed = await repository.clear_conversation(
+                                            conversation,
+                                            message_id=None,
+                                            dedup_seconds=settings.dedup_retention_seconds,
+                                        )
+                                        if changed:
+                                            await message.answer(
+                                                ui(lang, CLEARED_NOTICE, "Context cleared.")
+                                            )
+                                    if changed:
+                                        tasks.pending.pop(previous, None)
+                                        personal_memory.pending.pop(previous, None)
+                                        preferences.pending.pop(previous, None)
+                                        active.invalidate(previous, except_request=request)
+                                        return
+                            elif isinstance(item, (PreferenceIntent, SettingsIntent)):
+                                before = conversation.context_id
+                                outcome = await preferences.apply(
+                                    message,
+                                    conversation,
+                                    lang,
+                                    item,
+                                    permitted=await can_manage(message, user_id),
+                                    following=ControlPlan(
+                                        actions=operation.actions[index + 1 :],
+                                        answer=operation.answer,
+                                    )
+                                    if index + 1 < len(operation.actions) or operation.answer
+                                    else None,
+                                    source=instruction,
+                                )
+                                conversation = await conversation_for(message, user_id)
+                                lang = language_for(message, conversation)
+                                if before != conversation.context_id:
+                                    active.invalidate(before, except_request=request)
+                                if outcome.status in {
+                                    "needs_input",
+                                    "needs_confirmation",
+                                    "temporary_error",
+                                }:
+                                    return
+                                if item.operation == "set_timezone":
+                                    if outcome.status != "success":
+                                        executed = True
+                                        break
+                                    pending = tasks.current(conversation)
+                                    zone = outcome.fields[0][1] if outcome.fields else None
+                                    if (
+                                        pending
+                                        and pending.mode in {"zone", "natural_zone", "exact_zone"}
+                                        and isinstance(zone, str)
+                                    ):
+                                        await tasks.handle_text(
+                                            message, zone, conversation, budget, lang
+                                        )
+                            executed = True
+                        if executed:
+                            rest = operation.answer.strip()
+                            if generated and generated.name == "research":
+                                research_after = generated
+                            elif generated and generated.link:
+                                action = (generated.name, generated.link)
+                                user_text, reply_context = generated.question, generated.context
+                            elif not rest or rest.casefold() not in instruction.casefold():
+                                return
+                            else:
+                                user_text = rest
+                    if (
+                        not (operation or action or research_after or executed)
+                        and not information
+                        and instruction
+                        and await tasks.handle_text(
+                            message,
+                            direct_text,
+                            conversation,
+                            budget,
+                            lang,
+                        )
+                    ):
+                        return
+                capabilities = ""
+                if direct_task_text and (
+                    CAPABILITY_QUESTION.search(user_text) or TASK_CANDIDATE.search(user_text)
+                ):
+                    capabilities = describe_capabilities(
+                        **visible_capabilities(
+                            settings,
+                            tasks.service,
+                            conversation,
+                            private_owner(message),
+                            public_request=not contains_private_data([user_text, reply_context]),
+                        )
+                    )
+                if research_after is None:
+                    await _process_message(
+                        message,
+                        user_text,
+                        reply_parameters,
+                        settings,
+                        assistant,
+                        budget,
+                        notice_reserve,
+                        conversation,
+                        progress,
+                        repository,
+                        batch=batch,
+                        reply_context=reply_context,
+                        language=lang,
+                        action=action,
+                        request_instructions=capabilities,
+                    )
         except asyncio.CancelledError:
             if request is None or request.cancelled_at is None:
                 raise
@@ -808,6 +1259,18 @@ def build_router(
                     active.remove(request)
                 logger.info("request_total_ms=%.0f", (monotonic() - started) * 1000)
                 request_id.reset(token)
+        if research_after is not None:
+            await run_request(
+                message,
+                user_id,
+                research_after.question,
+                (),
+                research_after.context,
+                action=(research_after.name, research_after.link) if research_after.link else None,
+                research=True,
+                already_admitted=True,
+                control_cost=budget.estimated_cost_usd + budget.reserved_unknown_cost_usd,
+            )
 
     @router.message()
     async def unsupported_message(message: Message) -> None:
@@ -855,6 +1318,7 @@ async def _process_message(
     batch: tuple[Message, ...],
     reply_context: str | None = None,
     language: str,
+    request_instructions: str = "",
     action: tuple[str, LinkedAnswer] | None = None,
 ) -> None:
     if any(part.photo for part in batch):
@@ -973,6 +1437,7 @@ async def _process_message(
         budget=budget,
         conversation=prompt_conversation,
         personal_message_id=message.message_id if verified_private_text else None,
+        request_instructions=request_instructions,
     )
     if action and action[0] == "shorter" and action[1].sources and prepared.user_text:
         label = ui(language, "Источники исходного ответа", "Sources from the original answer")

@@ -27,8 +27,8 @@ async def send_artifact(
     message: Message,
     artifact: Artifact,
     reply: ReplyParameters | None = None,
-) -> None:
-    await message.answer_document(
+) -> Message:
+    sent = await message.answer_document(
         BufferedInputFile(artifact.data, filename=artifact.filename),
         reply_parameters=reply,
         disable_content_type_detection=True,
@@ -38,6 +38,7 @@ async def send_artifact(
         artifact.filename.rsplit(".", 1)[-1],
         len(artifact.data),
     )
+    return sent
 
 
 async def _answer_chunk_safely(
@@ -223,11 +224,14 @@ async def _deliver(
                     )
                 if saved and link and message.bot and repository and conversation:
                     async with budget.timeout(reserve=notice_reserve, cap=0.5):
-                        if await repository.conversation_is_current(conversation):
+                        keyboard = action_keyboard(link, language)
+                        if keyboard.inline_keyboard and await repository.conversation_is_current(
+                            conversation
+                        ):
                             await message.bot.edit_message_reply_markup(
                                 chat_id=message.chat.id,
                                 message_id=delivered_ids[-1],
-                                reply_markup=action_keyboard(link, language),
+                                reply_markup=keyboard,
                             )
             except (TimeoutError, SQLiteError) as exc:
                 logger.warning("answer_history_write_failed error=%s", type(exc).__name__)
@@ -239,7 +243,30 @@ async def _deliver(
                 async with budget.timeout(reserve=notice_reserve, cap=6):
                     if not await assistant.is_current(chat_id, answer):
                         break
-                    await send_artifact(message, artifact, reply)
+                    sent = await send_artifact(message, artifact, reply)
+                if (
+                    repository
+                    and conversation
+                    and not conversation.private
+                    and budget.user_id
+                    and answer.generation
+                    and isinstance(sent, Message)
+                    and sent.document
+                ):
+                    try:
+                        ttl = min(
+                            conversation.effective_ttl(settings), settings.answer_action_ttl_seconds
+                        )
+                        await repository.save_file_reference(
+                            conversation,
+                            budget.user_id,
+                            answer.generation,
+                            sent.document.file_id,
+                            sent.message_id,
+                            ttl,
+                        )
+                    except (TimeoutError, SQLiteError) as exc:
+                        logger.info("artifact_reference_save_failed error=%s", type(exc).__name__)
                 if repository:
                     await repository.product_event(settings, ProductEvent.EXPORT)
             except (TimeoutError, TelegramAPIError) as exc:

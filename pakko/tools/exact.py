@@ -3,15 +3,15 @@ from calendar import monthrange
 from datetime import UTC, date, datetime, timedelta, tzinfo
 from decimal import Decimal, Inexact, localcontext
 from typing import Literal
-from zoneinfo import ZoneInfo
 
+from pakko.timezones import resolve_timezone
 from pakko.tools.calculator import Computation, decimal_value
 
 DateOperation = Literal["now", "difference", "business_days", "add", "convert"]
 
 
 def _zone(name: str) -> tzinfo:
-    return UTC if name == "UTC" else ZoneInfo(name)
+    return UTC if name == "UTC" else resolve_timezone(name)
 
 
 def localize_wall_time(when: datetime, zone: tzinfo, fold: int | None = None) -> datetime:

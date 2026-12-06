@@ -123,7 +123,11 @@ def supported_effort(model: str, effort: ReasoningEffort) -> ReasoningEffort | N
     return effort if profile and effort in profile.efforts else None
 
 
-QUOTED = re.compile(r'```[\s\S]*?(?:```|$)|`[^`]*`|«[^»]*»|“[^”]*”|"[^"]*"|^\s*>.*$', re.M)
+QUOTED = re.compile(
+    r'```[\s\S]*?(?:```|$)|`[^`]*`|«[^»]*»|“[^”]*”|"[^"]*"|^\s*>.*$'
+    r"|(?<!\w)'[^'\n]+'(?!\w)|‘[^’\n]+’",
+    re.M,
+)
 VERIFY_FACTS = re.compile(
     r"\b(?:провер\w+ (?:изложенн\w+ )?(?:факт\w*|актуальност\w*)|"
     r"официальн\w+ статистик\w*|fact[- ]check|verify (?:the )?facts|official statistics|"
@@ -237,6 +241,7 @@ def plan_request(
     budget: RequestBudget | None = None,
     private_context: bool = False,
     always_search: bool = False,
+    require_search: bool = False,
 ) -> RequestPlan:
     text = text.strip()
     optimized = settings.search_strategy == "adaptive_v3"
@@ -269,6 +274,8 @@ def plan_request(
         )
     if explicit_web:
         search, reason = SearchPolicy.REQUIRED, "explicit_web"
+    if require_search:
+        search, reason = SearchPolicy.REQUIRED, "scheduled_web"
     if (
         (settings.search_strategy == "always" or always_search)
         and settings.enable_web_search

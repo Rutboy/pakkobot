@@ -89,12 +89,19 @@ class ToolResult:
 
 
 class ToolRegistry:
-    def __init__(self, definitions: Iterable[ToolDefinition]) -> None:
+    def __init__(
+        self, definitions: Iterable[ToolDefinition], *, actions: dict[str, str] | None = None
+    ) -> None:
         self._definitions: dict[str, ToolDefinition] = {}
+        self._actions = dict(actions or {})
         for definition in definitions:
             if definition.name in self._definitions:
                 raise ValueError(f"Duplicate tool: {definition.name}")
             self._definitions[definition.name] = definition
+
+    def describe_actions(self) -> str:
+        """Describe actions whose arguments are handled by the application transport."""
+        return "\n".join(f"{name}: {description}" for name, description in self._actions.items())
 
     def select(self, names: Iterable[str], *, private: bool = False) -> tuple[ToolDefinition, ...]:
         return tuple(
@@ -203,6 +210,25 @@ UNIT_INTENT = re.compile(
     r"\bconvert\s+[+-]?\d[\d., ]*\s*[a-z°]+\s+(?:to|into)\b",
     re.I,
 )
+CAPABILITY_QUESTION = re.compile(
+    r"(?:что ты умеешь|твои возможности|умеешь ли ты|можешь ли ты|"
+    r"what can you do|what are your capabilities|can you|do you support)\b",
+    re.I,
+)
+
+
+def describe_capabilities(**status: bool) -> str:
+    return (
+        "You are Pakko in Telegram. These are the capabilities in the current request context. "
+        "Use Pakko's available operations or briefly explain the applicable limitation. "
+        "Keep guidance within Pakko and Telegram. Mention other services when asked about them. "
+        "Never claim a task or change succeeded unless the application confirmed it. "
+        + "; ".join(
+            f"{name.replace('_', ' ')}: {'available' if flag else 'unavailable'}"
+            for name, flag in status.items()
+        )
+        + ". Pakko accepts natural requests for settings and task management."
+    )
 
 
 def tools_for_question(question: str, *, private: bool) -> tuple[ToolDefinition, ...]:

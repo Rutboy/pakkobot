@@ -185,6 +185,60 @@ MIGRATIONS = (
         "CREATE INDEX idx_product_events_time ON product_events(created_at)",
         "CREATE INDEX idx_product_events_request ON product_events(kind, request_key, created_at)",
     ),
+    (
+        "ALTER TABLE reminders ADD COLUMN kind TEXT NOT NULL DEFAULT 'reminder'",
+        "ALTER TABLE reminders ADD COLUMN title TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE reminders ADD COLUMN condition TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE reminders ADD COLUMN fold INTEGER",
+        "ALTER TABLE reminders ADD COLUMN thread_id INTEGER",
+        "ALTER TABLE reminders ADD COLUMN expires_at INTEGER",
+        "ALTER TABLE reminders ADD COLUMN last_run_at INTEGER",
+        "ALTER TABLE reminders ADD COLUMN last_outcome TEXT",
+        "ALTER TABLE reminders ADD COLUMN last_state TEXT",
+        "ALTER TABLE reminders ADD COLUMN generated_text TEXT",
+        "ALTER TABLE reminders ADD COLUMN generated_state TEXT",
+        "ALTER TABLE reminders ADD COLUMN generation_started INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE reminders ADD COLUMN delivered_chunks INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE reminders ADD COLUMN error_count INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE reminders ADD COLUMN run_budget_usd REAL",
+        "ALTER TABLE reminders ADD COLUMN language TEXT",
+        "ALTER TABLE reminders ADD COLUMN use_web INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE reminders ADD COLUMN interval_minutes INTEGER",
+        "ALTER TABLE reminders ADD COLUMN created_at INTEGER",
+        "ALTER TABLE conversation_routes ADD COLUMN show_progress INTEGER NOT NULL DEFAULT 1",
+        """CREATE TABLE user_preferences (
+            user_id INTEGER PRIMARY KEY, language TEXT, timezone TEXT
+        )""",
+        """INSERT INTO user_preferences(user_id, language, timezone)
+           SELECT telegram_chat_id,
+                  CASE WHEN COUNT(DISTINCT language) = 1 THEN MAX(language) END,
+                  CASE WHEN COUNT(DISTINCT timezone) = 1 THEN MAX(timezone) END
+           FROM conversation_routes WHERE telegram_chat_id > 0 AND owner_id = 0
+           GROUP BY telegram_chat_id
+           HAVING COUNT(DISTINCT language) = 1 OR COUNT(DISTINCT timezone) = 1""",
+        """UPDATE conversation_routes SET language = NULL WHERE owner_id = 0 AND EXISTS (
+           SELECT 1 FROM user_preferences p WHERE p.user_id = telegram_chat_id
+           AND p.language = conversation_routes.language)""",
+        """UPDATE conversation_routes SET timezone = NULL WHERE owner_id = 0 AND EXISTS (
+           SELECT 1 FROM user_preferences p WHERE p.user_id = telegram_chat_id
+           AND p.timezone = conversation_routes.timezone)""",
+    ),
+    (
+        "ALTER TABLE user_preferences ADD COLUMN detail TEXT",
+        "ALTER TABLE user_preferences ADD COLUMN address TEXT",
+        "ALTER TABLE reminders ADD COLUMN paused_until INTEGER",
+        "ALTER TABLE reminders ADD COLUMN creation_key TEXT",
+        "CREATE UNIQUE INDEX reminder_creation_key ON reminders(user_id, creation_key)",
+        "CREATE INDEX reminder_timed_pause ON reminders(paused_until) WHERE status = 'paused'",
+        """CREATE TABLE delivered_files (
+            context_id INTEGER NOT NULL
+                REFERENCES conversation_routes(context_id) ON DELETE CASCADE,
+            user_id INTEGER NOT NULL, generation TEXT NOT NULL, file_id TEXT NOT NULL,
+            message_id INTEGER NOT NULL, expires_at TEXT NOT NULL,
+            PRIMARY KEY (context_id, user_id)
+        )""",
+        "CREATE INDEX delivered_files_expiry ON delivered_files(expires_at)",
+    ),
 )
 
 
@@ -235,6 +289,23 @@ class Conversation:
     streaming: bool
     rich: bool
     timezone: str | None = None
+    user_language: str | None = None
+    user_timezone: str | None = None
+    show_progress: bool = True
+    user_detail: str | None = None
+    user_address: str | None = None
+
+    @property
+    def ui_language(self) -> str | None:
+        return self.language or self.user_language
+
+    @property
+    def effective_timezone(self) -> str | None:
+        return self.timezone or self.user_timezone
+
+    @property
+    def effective_detail(self) -> str:
+        return (self.user_detail or "auto") if self.detail == "auto" else self.detail
 
     @property
     def private(self) -> bool:
@@ -337,7 +408,10 @@ class SQLiteMemoryRepository:
         legacy_private: bool = False,
     ) -> Conversation:
         address = (chat_id, thread_id or 0, owner_id or 0)
-        query = """SELECT * FROM conversation_routes
+        query = """SELECT r.*, p.language AS user_language, p.timezone AS user_timezone,
+                          p.detail AS user_detail, p.address AS user_address
+                   FROM conversation_routes r
+                   LEFT JOIN user_preferences p ON r.telegram_chat_id=p.user_id AND r.owner_id=0
                    WHERE telegram_chat_id = ? AND thread_id = ? AND owner_id = ?"""
         async with self._connection() as db:
             rows = await db.execute_fetchall(query, address)
@@ -354,6 +428,7 @@ class SQLiteMemoryRepository:
 
     @staticmethod
     def _conversation(row: aiosqlite.Row) -> Conversation:
+        inherited = "user_language" in row.keys()
         return Conversation(
             row["context_id"],
             row["telegram_chat_id"],
@@ -366,17 +441,29 @@ class SQLiteMemoryRepository:
             bool(row["streaming"]),
             bool(row["rich"]),
             row["timezone"],
+            row["user_language"] if inherited else None,
+            row["user_timezone"] if inherited else None,
+            bool(row["show_progress"]),
+            row["user_detail"] if inherited else None,
+            row["user_address"] if inherited else None,
         )
 
     async def new_conversation(
-        self, conversation: Conversation, *, message_id: int, dedup_seconds: int
+        self, conversation: Conversation, *, message_id: int | None, dedup_seconds: int
     ) -> bool:
         async with self._transaction() as db:
             current = await db.execute_fetchall(
                 "SELECT * FROM conversation_routes WHERE context_id = ?", (conversation.context_id,)
             )
-            if not current or not await self._claim_message(
-                db, conversation.telegram_chat_id, message_id, self._now(), dedup_seconds
+            if not current or (
+                message_id is not None
+                and not await self._claim_message(
+                    db,
+                    conversation.telegram_chat_id,
+                    message_id,
+                    self._now(),
+                    dedup_seconds,
+                )
             ):
                 return False
             await self._rotate_conversation(db, self._conversation(next(iter(current))))
@@ -387,7 +474,7 @@ class SQLiteMemoryRepository:
             await db.execute(
                 """INSERT INTO conversation_routes
                    (telegram_chat_id, thread_id, owner_id, ttl_seconds, search, detail,
-                    language, streaming, rich, timezone) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    streaming, rich, show_progress) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                    ON CONFLICT(telegram_chat_id, thread_id, owner_id) DO NOTHING""",
                 (
                     conversation.telegram_chat_id,
@@ -396,10 +483,9 @@ class SQLiteMemoryRepository:
                     conversation.ttl_seconds,
                     conversation.search,
                     conversation.detail,
-                    conversation.language,
                     conversation.streaming,
                     conversation.rich,
-                    conversation.timezone,
+                    conversation.show_progress,
                 ),
             )
 
@@ -407,7 +493,7 @@ class SQLiteMemoryRepository:
         self,
         conversation: Conversation,
         *,
-        message_id: int,
+        message_id: int | None,
         dedup_seconds: int,
     ) -> bool:
         async with self._transaction() as db:
@@ -415,8 +501,15 @@ class SQLiteMemoryRepository:
                 "SELECT * FROM conversation_routes WHERE context_id = ?", (conversation.context_id,)
             )
             current = next(iter(rows), None)
-            if not current or not await self._claim_message(
-                db, conversation.telegram_chat_id, message_id, self._now(), dedup_seconds
+            if not current or (
+                message_id is not None
+                and not await self._claim_message(
+                    db,
+                    conversation.telegram_chat_id,
+                    message_id,
+                    self._now(),
+                    dedup_seconds,
+                )
             ):
                 return False
             await db.execute("DELETE FROM chats WHERE chat_id = ?", (conversation.context_id,))
@@ -435,7 +528,8 @@ class SQLiteMemoryRepository:
         await db.execute(
             """INSERT INTO conversation_routes
                (telegram_chat_id, thread_id, owner_id, ttl_seconds, search, detail,
-                language, streaming, rich, timezone) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                language, streaming, rich, timezone, show_progress)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (
                 current.telegram_chat_id,
                 current.thread_id,
@@ -447,13 +541,30 @@ class SQLiteMemoryRepository:
                 current.streaming,
                 current.rich,
                 current.timezone,
+                current.show_progress,
             ),
         )
 
     async def set_conversation_preference(
-        self, conversation: Conversation, name: str, value: str | int | None
+        self,
+        conversation: Conversation,
+        name: str,
+        value: str | int | None,
+        *,
+        generation: str | None = None,
     ) -> bool:
-        if name not in {
+        return await self.set_conversation_preferences(
+            conversation, {name: value}, generation=generation
+        )
+
+    async def set_conversation_preferences(
+        self,
+        conversation: Conversation,
+        values: dict[str, str | int | None],
+        *,
+        generation: str | None = None,
+    ) -> bool:
+        if not values or values.keys() - {
             "ttl_seconds",
             "search",
             "detail",
@@ -461,16 +572,86 @@ class SQLiteMemoryRepository:
             "streaming",
             "rich",
             "timezone",
+            "show_progress",
         }:
             raise ValueError("Invalid preference name")
+        assignments = ", ".join(f"{name} = ?" for name in values)
         async with self._transaction() as db:
             rows = await db.execute_fetchall(
-                f"UPDATE conversation_routes SET {name} = ? WHERE context_id = ? RETURNING *",
-                (value, conversation.context_id),
+                f"""UPDATE conversation_routes SET {assignments} WHERE context_id = ?
+                    AND (? IS NULL OR EXISTS (SELECT 1 FROM chats WHERE chat_id=? AND generation=?))
+                    RETURNING *""",
+                (
+                    *values.values(),
+                    conversation.context_id,
+                    generation,
+                    conversation.context_id,
+                    generation,
+                ),
             )
-            if rows and name == "ttl_seconds" and ((value == 0) != conversation.private):
+            if (
+                rows
+                and "ttl_seconds" in values
+                and ((values["ttl_seconds"] == 0) != conversation.private)
+            ):
                 await self._rotate_conversation(db, self._conversation(next(iter(rows))))
             return bool(rows)
+
+    async def user_preferences(self, user_id: int) -> tuple[str | None, str | None]:
+        async with self._connection() as db:
+            rows = await db.execute_fetchall(
+                "SELECT language, timezone FROM user_preferences WHERE user_id = ?", (user_id,)
+            )
+        row = next(iter(rows), None)
+        return (row["language"], row["timezone"]) if row else (None, None)
+
+    async def set_user_preference(
+        self,
+        user_id: int,
+        name: str,
+        value: str | None,
+        *,
+        context_id: int | None = None,
+        generation: str | None = None,
+    ) -> bool:
+        return await self.set_user_preferences(
+            user_id,
+            {name: value},
+            context_id=context_id,
+            generation=generation,
+        )
+
+    async def set_user_preferences(
+        self,
+        user_id: int,
+        values: dict[str, str | None],
+        *,
+        context_id: int | None = None,
+        generation: str | None = None,
+    ) -> bool:
+        if (
+            user_id <= 0
+            or not values
+            or values.keys() - {"language", "timezone", "detail", "address"}
+        ):
+            raise ValueError("Invalid user preference")
+        columns = ", ".join(values)
+        placeholders = ", ".join("?" for _ in values)
+        updates = ", ".join(f"{name}=excluded.{name}" for name in values)
+        async with self._transaction() as db:
+            if context_id is not None and not await db.execute_fetchall(
+                """SELECT 1 FROM conversation_routes WHERE context_id=? AND telegram_chat_id=?
+                   AND owner_id=0 AND (? IS NULL OR EXISTS (
+                     SELECT 1 FROM chats WHERE chat_id=? AND generation=?))""",
+                (context_id, user_id, generation, context_id, generation),
+            ):
+                return False
+            await db.execute(
+                f"""INSERT INTO user_preferences(user_id, {columns}) VALUES (?, {placeholders})
+                    ON CONFLICT(user_id) DO UPDATE SET {updates}""",
+                (user_id, *values.values()),
+            )
+            return True
 
     @staticmethod
     async def _ensure_chat(db: aiosqlite.Connection, chat_id: int, now: str) -> None:
@@ -712,6 +893,54 @@ class SQLiteMemoryRepository:
             tuple(tuple(source) for source in json.loads(row["consulted"])),
             row["rating"],
         )
+
+    async def save_file_reference(
+        self,
+        route: Conversation,
+        user_id: int,
+        generation: str,
+        file_id: str,
+        message_id: int,
+        ttl_seconds: int,
+    ) -> None:
+        expires = (self._now() + timedelta(seconds=ttl_seconds)).isoformat()
+        async with self._transaction() as db:
+            await db.execute(
+                """INSERT INTO delivered_files(context_id, user_id, generation, file_id,
+                                                message_id, expires_at)
+                   SELECT r.context_id, ?, c.generation, ?, ?, ? FROM conversation_routes r
+                   JOIN chats c ON c.chat_id=r.context_id
+                   WHERE r.context_id=? AND r.ttl_seconds IS NOT 0 AND c.generation=?
+                   AND (r.telegram_chat_id<0 OR r.telegram_chat_id=?)
+                   AND (r.owner_id=0 OR r.owner_id=?)
+                   ON CONFLICT(context_id, user_id) DO UPDATE SET
+                       generation=excluded.generation, file_id=excluded.file_id,
+                       message_id=excluded.message_id, expires_at=excluded.expires_at
+                   WHERE excluded.message_id >= delivered_files.message_id""",
+                (
+                    user_id,
+                    file_id,
+                    message_id,
+                    expires,
+                    route.context_id,
+                    generation,
+                    user_id,
+                    user_id,
+                ),
+            )
+
+    async def latest_file_reference(self, route: Conversation, user_id: int) -> str | None:
+        if route.private:
+            return None
+        async with self._connection() as db:
+            rows = await db.execute_fetchall(
+                """SELECT f.file_id FROM delivered_files f
+                   JOIN chats c ON c.chat_id=f.context_id AND c.generation=f.generation
+                   WHERE f.context_id=? AND f.user_id=? AND f.expires_at>?""",
+                (route.context_id, user_id, self._now().isoformat()),
+            )
+        row = next(iter(rows), None)
+        return str(row[0]) if row is not None else None
 
     async def rate_answer(
         self,
@@ -1002,6 +1231,33 @@ class SQLiteMemoryRepository:
                 )
             )
 
+    async def pending_generation(self, context_id: int) -> str | None:
+        async with self._transaction() as db:
+            routes = await db.execute_fetchall(
+                "SELECT 1 FROM conversation_routes WHERE context_id=? AND ttl_seconds IS NOT 0",
+                (context_id,),
+            )
+            if not routes:
+                return None
+            await self._ensure_chat(db, context_id, self._now().isoformat())
+            (row,) = await db.execute_fetchall(
+                "SELECT generation FROM chats WHERE chat_id=?",
+                (context_id,),
+            )
+            return str(row[0])
+
+    async def pending_is_current(self, route: Conversation, generation: str | None) -> bool:
+        if generation is None:
+            return route.private and await self.conversation_is_current(route)
+        async with self._connection() as db:
+            return bool(
+                await db.execute_fetchall(
+                    """SELECT 1 FROM conversation_routes r JOIN chats c ON c.chat_id=r.context_id
+                   WHERE r.context_id=? AND c.generation=? AND r.ttl_seconds IS NOT 0""",
+                    (route.context_id, generation),
+                )
+            )
+
     async def reserve_cost(
         self,
         user_id: int | None,
@@ -1013,38 +1269,7 @@ class SQLiteMemoryRepository:
         units = math.ceil(estimate_usd * 1_000_000)
         async with self._transaction() as db:
             now = self._now()
-            day = now.replace(hour=0, minute=0, second=0, microsecond=0)
-            month = day.replace(day=1)
-            checks = (
-                (settings.global_monthly_budget_usd, month, None),
-                (settings.global_daily_budget_usd, day, None),
-                (settings.user_daily_budget_usd if user_id is not None else None, day, user_id),
-            )
-            for limit, period, owner in checks:
-                if limit is None:
-                    continue
-                sql = (
-                    "SELECT COALESCE(SUM(cost_microusd), 0) FROM llm_attempts WHERE created_at >= ?"
-                )
-                params: tuple[str | int, ...] = (period.isoformat(),)
-                if owner is not None:
-                    sql += " AND user_id = ?"
-                    params += (owner,)
-                used = next(iter(await db.execute_fetchall(sql, params)))[0]
-                if used + units > math.floor(limit * 1_000_000):
-                    raise SpendLimitError()
-            if operation == "memory_extraction":
-                (used,) = next(
-                    iter(
-                        await db.execute_fetchall(
-                            """SELECT COALESCE(SUM(cost_microusd), 0) FROM llm_attempts
-                       WHERE created_at >= ? AND operation = ?""",
-                            (day.isoformat(), operation),
-                        )
-                    )
-                )
-                if used + units > math.floor(settings.memory_extraction_daily_cost_usd * 1_000_000):
-                    raise SpendLimitError()
+            await self._check_cost(db, user_id, units, settings, operation, now)
             cursor = await db.execute(
                 """INSERT INTO llm_attempts(user_id, created_at, cost_microusd, operation)
                    VALUES (?, ?, ?, ?)""",
@@ -1052,6 +1277,60 @@ class SQLiteMemoryRepository:
             )
             assert cursor.lastrowid is not None
             return cursor.lastrowid
+
+    async def check_scheduled_cost(
+        self, user_id: int, maximum_usd: float, settings: Settings
+    ) -> None:
+        async with self._connection() as db:
+            await self._check_cost(
+                db, user_id, math.ceil(maximum_usd * 1_000_000), settings, "scheduled", self._now()
+            )
+
+    @staticmethod
+    async def _check_cost(
+        db: aiosqlite.Connection,
+        user_id: int | None,
+        units: int,
+        settings: Settings,
+        operation: str,
+        now: datetime,
+    ) -> None:
+        day = now.replace(hour=0, minute=0, second=0, microsecond=0)
+        month = day.replace(day=1)
+        checks = (
+            (settings.global_monthly_budget_usd, month, None),
+            (settings.global_daily_budget_usd, day, None),
+            (settings.user_daily_budget_usd if user_id is not None else None, day, user_id),
+        )
+        for limit, period, owner in checks:
+            if limit is None:
+                continue
+            sql = "SELECT COALESCE(SUM(cost_microusd), 0) FROM llm_attempts WHERE created_at >= ?"
+            params: tuple[str | int, ...] = (period.isoformat(),)
+            if owner is not None:
+                sql += " AND user_id = ?"
+                params += (owner,)
+            used = next(iter(await db.execute_fetchall(sql, params)))[0]
+            if used + units > math.floor(limit * 1_000_000):
+                raise SpendLimitError()
+        operation_limit = {
+            "memory_extraction": settings.memory_extraction_daily_cost_usd,
+            "scheduled": settings.scheduled_daily_budget_usd,
+        }.get(operation)
+        if operation == "scheduled" and operation_limit is None:
+            raise SpendLimitError()
+        if operation_limit is not None:
+            (used,) = next(
+                iter(
+                    await db.execute_fetchall(
+                        """SELECT COALESCE(SUM(cost_microusd), 0) FROM llm_attempts
+                   WHERE created_at >= ? AND operation = ?""",
+                        (day.isoformat(), operation),
+                    )
+                )
+            )
+            if used + units > math.floor(operation_limit * 1_000_000):
+                raise SpendLimitError()
 
     async def admit_guest(self, digest: str, user_id: int, settings: Settings) -> bool:
         if not settings.enable_guest_mode or user_id <= 0:
@@ -1180,12 +1459,15 @@ class SQLiteMemoryRepository:
                 (cutoff(settings.product_metrics_retention_seconds),),
             )
             await db.execute(
-                """DELETE FROM reminders WHERE status NOT IN ('pending', 'leased')
+                """DELETE FROM reminders WHERE status NOT IN ('pending', 'leased', 'paused')
                    AND updated_at <= ?""",
                 (int(now.timestamp()) - 7 * 86400,),
             )
             await db.execute(
                 "DELETE FROM recent_documents WHERE expires_at <= ?", (now.isoformat(),)
+            )
+            await db.execute(
+                "DELETE FROM delivered_files WHERE expires_at <= ?", (now.isoformat(),)
             )
             await db.execute(
                 "DELETE FROM request_events WHERE created_at <= ?",

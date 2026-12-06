@@ -1,30 +1,35 @@
 import asyncio
+import json
 import logging
 import re
-from collections.abc import Awaitable, Callable
-from datetime import UTC, datetime, time, timedelta
+from collections.abc import Callable
+from datetime import UTC, date, datetime, time, timedelta
+from decimal import Decimal, InvalidOperation
 from sqlite3 import Error as SQLiteError
 from typing import cast
-from zoneinfo import ZoneInfo
 
-from aiogram import Bot, Router
+from aiogram import Bot
 from aiogram.exceptions import (
     TelegramAPIError,
     TelegramBadRequest,
     TelegramForbiddenError,
     TelegramRetryAfter,
 )
-from aiogram.filters import Command, CommandObject
-from aiogram.types import CallbackQuery, LinkPreviewOptions, Message
+from aiogram.types import LinkPreviewOptions
+from openai import APIError
 
-from pakko.memory.repository import Conversation
+from pakko.assistant.service import AssistantService, PreparedAnswer
+from pakko.llm.client import ModelResponseError, WebSearchUnavailable
+from pakko.llm.evidence import source_url
+from pakko.request import RequestBudget, RequestLimitError, SpendLimitError
 from pakko.scheduling import RULES, Lease, Outcome, Reminder, ReminderService, ReminderSpec, Rule
-from pakko.telegram.personal_memory import keyboard, private_owner
-from pakko.telegram.triggers import has_direct_text
+from pakko.telegram.formatting import TelegramChunk, telegram_chunks
+from pakko.telegram.localization import task_ui
+from pakko.timezones import resolve_timezone
+from pakko.tools.scheduling import MonitorObservation
 
 logger = logging.getLogger(__name__)
 KEY = re.compile(r"([a-f0-9]{32}):(\d{1,9})")
-NATURAL = re.compile(r"^(?:напомни\b|кажд(?:ый|ую|ое)\s+.+?\bнапоминай\b)", re.I)
 RELATIVE = re.compile(
     r"напомни через (\d{1,4}|один|два|две|три|четыре|пять) "
     r"(минут[уы]?|час[а-я]*|день|дня|дней)\s+(.+)",
@@ -43,28 +48,6 @@ RECURRING = re.compile(
 )
 WEEKDAYS = ("понедельник", "вторник", "среду", "четверг", "пятницу", "субботу", "воскресенье")
 NUMBERS = {"один": 1, "два": 2, "две": 2, "три": 3, "четыре": 4, "пять": 5}
-STATUS = {
-    "pending": "ожидает",
-    "leased": "отправляется",
-    "sent": "доставлено",
-    "failed": "ошибка доставки",
-    "cancelled": "отменено",
-    "missed": "пропущено",
-}
-PERIODS = {
-    "once": "однократно",
-    "daily": "ежедневно",
-    "weekly": "еженедельно",
-    "monthly": "ежемесячно",
-    "weekdays": "по дням недели",
-}
-HELP = (
-    "Укажите часовой пояс командой /timezone Europe/Moscow. Затем отправьте, например:\n"
-    "Напомни завтра в 10 утра отправить письмо\n"
-    "Напомни через три часа проверить документ\n"
-    "/reminders add 2027-01-15T10:00 monthly Проверить счёт\n"
-    "Правила: once, daily, weekly, monthly и weekdays=1,3,5 (понедельник — 1)."
-)
 
 
 def _clock(hour: str, minute: str | None, period: str | None) -> time:
@@ -76,8 +59,26 @@ def _clock(hour: str, minute: str | None, period: str | None) -> time:
     return time(value, int(minute or 0))
 
 
+def parse_local_time(text: str) -> str | None:
+    match = re.fullmatch(
+        r"(?:(?:нет,?\s*)?лучше\s+|(?:actually|make it)\s+)?(?:в\s+|at\s+)?"
+        r"(\d{1,2})(?::(\d{2}))?(?:\s+(утра|вечера|am|pm))?[.!]?",
+        text.strip(),
+        re.I,
+    )
+    if not match:
+        return None
+    hour, minute, period = match.groups()
+    if period:
+        period = {"am": "утра", "pm": "вечера"}.get(period.casefold(), period)
+    try:
+        return _clock(hour, minute, period).strftime("%H:%M")
+    except ValueError:
+        return None
+
+
 def parse_natural(text: str, now: datetime, timezone: str) -> ReminderSpec:
-    zone = ZoneInfo(timezone)
+    zone = resolve_timezone(timezone)
     local_now = now.astimezone(zone)
     if match := RELATIVE.fullmatch(text):
         raw_count, word, content = match.groups()
@@ -133,195 +134,240 @@ def parse_spec(args: str, timezone: str) -> ReminderSpec:
     )
 
 
-def _description(reminder: Reminder) -> str:
-    local = reminder.due.astimezone(ZoneInfo(reminder.spec.timezone))
-    period = PERIODS[reminder.spec.rule]
-    if reminder.spec.weekdays:
-        period += " " + ", ".join(str(day + 1) for day in reminder.spec.weekdays)
-    return f"{local:%d.%m.%Y %H:%M} ({reminder.spec.timezone}, UTC{local:%z}) · {period}"
-
-
-def register_reminders(
-    router: Router,
-    service: ReminderService,
-    conversation_for: Callable[[Message, int | None], Awaitable[Conversation]],
-    callback_allowed: Callable[[CallbackQuery], bool],
-) -> None:
-    async def timezone_for(message: Message, owner: int) -> tuple[str, int]:
-        route = await conversation_for(message, owner)
-        if route.private:
-            raise ValueError("В приватном диалоге сохранение напоминаний отключено.")
-        if route.timezone is None:
-            raise ValueError("Укажите часовой пояс командой /timezone, например Europe/Moscow.")
-        return route.timezone, route.context_id
-
-    @router.message(Command("reminders"))
-    async def reminders(message: Message, command: CommandObject) -> None:
-        owner = private_owner(message)
-        if owner is None:
-            await message.answer("Откройте личный чат с Пакко, чтобы управлять напоминаниями.")
-            return
-        if not service.allowed(owner):
-            await message.answer("Напоминания отключены на этой установке.")
-            return
-        if not has_direct_text(message):
-            return
-        action, _, args = (command.args or "").partition(" ")
-        try:
-            if action in {"add", "edit"}:
-                timezone, context_id = await timezone_for(message, owner)
-                now = datetime.now(UTC)
-                job: Reminder | None
-                if action == "add":
-                    job = await service.create_reminder(
-                        owner,
-                        parse_spec(args, timezone),
-                        now,
-                        context_id=context_id,
-                        message_id=message.message_id,
-                    )
-                else:
-                    key, _, content = args.partition(" ")
-                    if not (match := KEY.fullmatch(key)):
-                        raise ValueError("Откройте /reminders и нажмите «Изменить».")
-                    job = await service.update_reminder(
-                        owner,
-                        match[1],
-                        int(match[2]),
-                        parse_spec(content, timezone),
-                        now,
-                        context_id=context_id,
-                    )
-                await message.answer(
-                    f"Напоминание сохранено. {_description(job)}"
-                    if job
-                    else "Напоминание изменилось или уже отправляется.",
-                    parse_mode=None,
-                )
-                return
-            page = int(args) if action == "page" and re.fullmatch(r"\d{1,2}", args) else 0
-            jobs = await service.list_reminders(owner)
-            if not jobs:
-                await message.answer("Напоминаний пока нет.\n\n" + HELP, parse_mode=None)
-                return
-            page = min(page, (len(jobs) - 1) // 5)
-            rows = []
-            lines = []
-            for index, job in enumerate(jobs[page * 5 : (page + 1) * 5], 1):
-                lines.append(
-                    f"{index}. {job.spec.content[:200]}\n{_description(job)} · {STATUS[job.status]}"
-                )
-                if job.status in {"pending", "leased"}:
-                    suffix = f"{job.id}:{job.revision}"
-                    buttons = [(f"{index}. Отменить", f"rem:cancel:{suffix}")]
-                    if job.status == "pending":
-                        buttons.insert(0, (f"{index}. Изменить", f"rem:edit:{suffix}"))
-                    rows.append(buttons)
-            if page:
-                lines.append(f"/reminders page {page - 1} — предыдущая страница")
-            if len(jobs) > (page + 1) * 5:
-                lines.append(f"/reminders page {page + 1} — следующая страница")
-            await message.answer(
-                "\n\n".join(lines),
-                parse_mode=None,
-                reply_markup=keyboard(*rows) if rows else None,
-            )
-        except ValueError as exc:
-            await message.answer(str(exc), parse_mode=None)
-        except SQLiteError as exc:
-            logger.warning("reminder_command_failed error=%s", type(exc).__name__)
-            await message.answer("Напоминание не удалось обработать. Попробуйте ещё раз.")
-
-    @router.message(
-        lambda message: bool(
-            service.settings.enable_reminders
-            and message.chat.type == "private"
-            and message.text
-            and has_direct_text(message)
-            and NATURAL.match(message.text.strip())
-        )
-    )
-    async def natural(message: Message) -> None:
-        owner = private_owner(message)
-        if owner is None:
-            return
-        try:
-            zone, context_id = await timezone_for(message, owner)
-            now = datetime.now(UTC)
-            spec = parse_natural((message.text or "").strip(), now, zone)
-            job = await service.create_reminder(
-                owner, spec, now, context_id=context_id, message_id=message.message_id
-            )
-            await message.answer(f"Напоминание сохранено. {_description(job)}", parse_mode=None)
-        except ValueError as exc:
-            await message.answer(str(exc), parse_mode=None)
-        except SQLiteError as exc:
-            logger.warning("reminder_creation_failed error=%s", type(exc).__name__)
-            await message.answer("Не удалось создать напоминание. Попробуйте ещё раз.")
-
-    @router.callback_query(lambda query: bool(query.data and query.data.startswith("rem:")))
-    async def callback(query: CallbackQuery) -> None:
-        message = query.message
-        await query.answer()
-        if (
-            not callback_allowed(query)
-            or not isinstance(message, Message)
-            or query.from_user.is_bot
-            or private_owner(message, query.from_user.id) is None
-            or not service.allowed(query.from_user.id)
-        ):
-            return
-        owner = query.from_user.id
-        _, _, data = (query.data or "").partition(":")
-        action, _, key = data.partition(":")
-        if not (match := KEY.fullmatch(key)):
-            return
-        try:
-            if action == "cancel":
-                deleted = await service.cancel_reminder(owner, match[1], int(match[2]))
-                await message.answer(
-                    "Напоминание отменено." if deleted else "Напоминание изменилось."
-                )
-            elif action == "edit":
-                jobs = await service.list_reminders(owner)
-                if any(job.id == match[1] and job.revision == int(match[2]) for job in jobs):
-                    await message.answer(
-                        f"/reminders edit {key} ГГГГ-ММ-ДДTЧЧ:ММ once Новый текст\n"
-                        "Замените дату, правило и текст. Часовой пояс берётся из настроек диалога.",
-                        parse_mode=None,
-                    )
-        except SQLiteError as exc:
-            logger.warning("reminder_callback_failed error=%s", type(exc).__name__)
-            await message.answer("Не удалось выполнить действие. Откройте /reminders.")
-
-
-async def deliver_reminder(bot: Bot, service: ReminderService, lease: Lease) -> None:
+def monitor_state(
+    observation: MonitorObservation,
+    answer: PreparedAnswer,
+    job: Reminder,
+    now: datetime,
+) -> tuple[str | None, bool]:
+    url = source_url(observation.source)
+    raw = observation.value.strip()
+    kind = observation.kind
+    if kind == "unknown" or not raw or not url or url not in answer.citation_urls:
+        return None, False
+    if kind != "url" and raw.casefold() not in answer.text.casefold():
+        return None, False
+    value = raw.casefold()
     try:
-        if not await service.is_leased(lease, datetime.now(UTC)):
+        if kind == "number":
+            number = Decimal(value.replace(",", "."))
+            if not number.is_finite() or abs(number.adjusted()) > 60:
+                return None, False
+            value = str(number.normalize())
+        elif kind == "version":
+            value = value.removeprefix("v")
+            if not re.fullmatch(r"\d+(?:\.\d+)+(?:[-+][\w.-]+)?", value):
+                return None, False
+        elif kind == "date":
+            value = date.fromisoformat(value).isoformat()
+        elif kind == "url":
+            value = source_url(raw)
+            if not value or value not in answer.citation_urls:
+                return None, False
+        published = (
+            date.fromisoformat(observation.published_on) if observation.published_on else None
+        )
+    except (ValueError, InvalidOperation):
+        return None, False
+    previous = json.loads(job.last_state) if job.last_state else {}
+    same = previous.get("kind") == kind and previous.get("value") == value
+    observed = {
+        "kind": kind,
+        "value": value,
+        "date": published.isoformat() if published else "",
+        "notified": bool(same and previous.get("notified")),
+    }
+    if published and (
+        published > now.astimezone(resolve_timezone(job.spec.timezone)).date()
+        or (previous.get("date") and observed["date"] < previous["date"])
+    ):
+        return None, False
+    if not observation.change_only and job.created_at and kind in {"version", "id", "date", "url"}:
+        start = job.created_at.astimezone(resolve_timezone(job.spec.timezone)).date()
+        if published is None or published < start:
+            return None, False
+    notify = observation.condition_met and not observed["notified"]
+    if observation.change_only:
+        notify = notify and previous.get("kind") == kind and not same
+    observed["notified"] = observed["notified"] or notify
+    return json.dumps(observed, ensure_ascii=False), notify
+
+
+async def generate_task(
+    assistant: AssistantService,
+    service: ReminderService,
+    job: Reminder,
+    now: datetime,
+    language: str,
+) -> tuple[str, str | None]:
+    settings = service.settings
+    maximum = settings.scheduled_run_budget_usd
+    if maximum is None or job.run_budget_usd is None:
+        raise SpendLimitError()
+    budget = RequestBudget.start(settings, user_id=job.user_id)
+    budget.deadline -= max(0, settings.max_answer_seconds - 95)
+    budget.spend_limit_usd = min(maximum, job.run_budget_usd)
+    budget.operation = "scheduled"
+    budget.stream_responses = False
+    budget.calls_left = min(budget.calls_left, 4)
+    budget.tools_left = min(budget.tools_left, 3) if job.spec.needs_web else 0
+    # Optional verification keeps the same budget and request policies as the primary answer.
+    local_now = now.astimezone(resolve_timezone(job.spec.timezone)).isoformat()
+    instruction = (
+        f"Run this scheduled task once now ({local_now}). "
+        f"Default answer language: {language}. Keep this delivery under 2400 characters, "
+        "preserve requested formatting and cite current sources where available. "
+        "Produce the requested result immediately. For current news, use the most recent "
+        "reporting and identify the dates. You cannot change settings, memory or scheduled tasks."
+    )
+    question = job.spec.content
+    if job.spec.kind == "monitor":
+        question += f"\nCondition being checked: {job.spec.condition}"
+        instruction += " Describe only the current objective evidence and publication date."
+    async with budget.timeout():
+        answer = await assistant.prepare_answer(
+            0,
+            question,
+            budget=budget,
+            stateless=True,
+            scheduled_web=job.spec.needs_web,
+            request_instructions=instruction,
+        )
+        assessment = answer.assessment
+        if (
+            not answer.text.strip()
+            or answer.text.strip() == job.spec.content.strip()
+            or (assessment and not assessment.technically_complete)
+            or (
+                job.spec.needs_web
+                and not (assessment and assessment.search_succeeded and answer.citation_urls)
+            )
+        ):
+            raise ModelResponseError("Scheduled answer lacks a complete result")
+        if job.spec.kind == "monitor":
+            observation = await assistant.interpret_observation(answer, job.spec.condition, budget)
+            state, notify = monitor_state(observation, answer, job, now)
+            return answer.text if notify else "", state
+        return answer.text, None
+
+
+def _utcnow() -> datetime:
+    return datetime.now(UTC)
+
+
+async def deliver_reminder(
+    bot: Bot,
+    service: ReminderService,
+    lease: Lease,
+    *,
+    assistant: AssistantService | None = None,
+    clock: Callable[[], datetime] = _utcnow,
+) -> None:
+    try:
+        if not await service.is_leased(lease, clock()):
             return
         job = lease.reminder
         outcome: Outcome = "cancelled"
         delay = 0
         attempted = service.allowed(job.user_id)
-        if attempted:
+        if attempted and not await service.permitted_at_runtime(job):
+            outcome = "paused"
+        elif attempted:
+            text_ready = False
             try:
-                async with asyncio.timeout(8):
-                    await bot.send_message(
-                        job.user_id,
-                        f"Напоминание\n\n{job.spec.content}",
-                        parse_mode=None,
-                        link_preview_options=LinkPreviewOptions(is_disabled=True),
+                lang = job.spec.language or service.settings.default_ui_language
+                title = task_ui(lang, job.spec.kind)
+                if job.spec.kind == "reminder":
+                    content = f"{title}\n\n{job.spec.content}"
+                    chunks = [TelegramChunk("", content)]
+                else:
+                    if job.generated_text is not None:
+                        result = job.generated_text
+                    elif assistant is None:
+                        raise ModelResponseError("Scheduled assistant is unavailable")
+                    elif await service.begin_generation(lease, clock()):
+                        result, state = await generate_task(assistant, service, job, clock(), lang)
+                        if not await service.stage_result(lease, clock(), result, state):
+                            return
+                    else:
+                        await service.finish(lease, clock(), "failed")
+                        return
+                    chunks = (
+                        list(telegram_chunks(f"{job.spec.title}\n\n{result}")) if result else []
                     )
-                outcome = "sent"
+                if not await service.is_leased(lease, clock()):
+                    return
+                if not await service.permitted_at_runtime(job):
+                    outcome = "paused" if service.allowed(job.user_id) else "cancelled"
+                elif not chunks:
+                    outcome = "quiet"
+                else:
+                    text_ready = True
+                    async with asyncio.timeout(10):
+                        outcome = await deliver_chunks(bot, service, lease, clock, chunks)
             except TelegramRetryAfter as exc:
                 outcome, delay = "retry", exc.retry_after
             except (TelegramForbiddenError, TelegramBadRequest):
                 outcome = "cancelled"
-            except (TelegramAPIError, TimeoutError):
+            except SpendLimitError:
+                outcome = "budget"
+            except RequestLimitError:
+                outcome = "failed"
+            except TelegramAPIError:
                 outcome = "retry"
-        await service.finish(lease, datetime.now(UTC), outcome, retry_after=delay)
+            except (TimeoutError, APIError, ModelResponseError, WebSearchUnavailable):
+                # The provider client retries inside the same RequestBudget. A subsequent
+                # scheduler attempt may re-send a staged result but never re-generate one.
+                outcome = "retry" if job.spec.kind == "reminder" or text_ready else "failed"
+            except ValueError as exc:
+                logger.warning("scheduled_invalid_result error=%s", type(exc).__name__)
+                outcome = "failed"
+        await service.finish(lease, clock(), outcome, retry_after=delay)
         if attempted:
             await service.record_delivery_metrics(outcome)
         logger.info("reminder_delivery outcome=%s", outcome)
     except SQLiteError as exc:
         logger.warning("reminder_result_failed error=%s", type(exc).__name__)
+
+
+async def deliver_chunks(
+    bot: Bot,
+    service: ReminderService,
+    lease: Lease,
+    clock: Callable[[], datetime],
+    chunks: list[TelegramChunk],
+) -> Outcome:
+    job = lease.reminder
+    for chunk in chunks[job.delivered_chunks :]:
+        if not await service.is_leased(lease, clock()):
+            return "cancelled"
+        if not await service.permitted_at_runtime(job):
+            return "paused" if service.allowed(job.user_id) else "cancelled"
+        previews = LinkPreviewOptions(is_disabled=True)
+        if chunk.html:
+            try:
+                await bot.send_message(
+                    job.user_id,
+                    chunk.html,
+                    parse_mode="HTML",
+                    link_preview_options=previews,
+                )
+            except TelegramBadRequest as exc:
+                if "parse entities" not in exc.message.lower():
+                    raise
+                await bot.send_message(
+                    job.user_id,
+                    chunk.plain,
+                    parse_mode=None,
+                    link_preview_options=previews,
+                )
+        else:
+            await bot.send_message(
+                job.user_id,
+                chunk.plain,
+                parse_mode=None,
+                link_preview_options=previews,
+            )
+        if not await service.record_chunk_delivery(lease, clock()):
+            return "cancelled"
+    return "sent"

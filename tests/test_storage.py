@@ -94,7 +94,9 @@ async def test_migration_keeps_v4_history_routes_and_ledger(settings: Settings) 
     repository = SQLiteMemoryRepository(settings.database_path)
     await repository.init()
     assert (await repository.list_messages(20))[0].content == "existing message"
-    assert (await repository.conversation(20, None, None)).timezone == "Europe/Moscow"
+    route = await repository.conversation(20, None, None)
+    assert route.effective_timezone == "Europe/Moscow"
+    assert route.user_timezone == "Europe/Moscow"
     with closing(sqlite3.connect(settings.database_path)) as db:
         assert db.execute("SELECT user_id, cost_microusd FROM llm_attempts").fetchall() == [
             (20, 4500)

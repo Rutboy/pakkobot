@@ -24,8 +24,11 @@ from pakko.llm.client import ModelResponseError, WebSearchUnavailable
 from pakko.logging import request_id
 from pakko.memory.repository import SQLiteMemoryRepository
 from pakko.request import RequestBudget, RequestLimitError, RequestSlots
+from pakko.search.decision import contains_private_data
 from pakko.telegram.formatting import telegram_chunks
 from pakko.telegram.triggers import strip_bot_addressing
+from pakko.tools.registry import CAPABILITY_QUESTION, describe_capabilities
+from pakko.tools.scheduling import TASK_CANDIDATE
 
 logger = logging.getLogger(__name__)
 UNSUPPORTED = re.compile(
@@ -99,8 +102,26 @@ def register_guest(
                             budget.timeout(reserve=1),
                             slots.acquire(namespace, sender.id, budget),
                         ):
+                            capabilities = ""
+                            if CAPABILITY_QUESTION.search(text) or TASK_CANDIDATE.search(text):
+                                capabilities = describe_capabilities(
+                                    web_search=settings.enable_web_search
+                                    and not contains_private_data([text]),
+                                    reminders=False,
+                                    scheduled_queries=False,
+                                    monitoring=False,
+                                    long_term_memory=False,
+                                    voice_input=False,
+                                    documents=False,
+                                    deep_research=False,
+                                    exact_calculations=settings.enable_exact_tools,
+                                )
                             result = await assistant.prepare_answer(
-                                namespace, text, budget=budget, stateless=True
+                                namespace,
+                                text,
+                                budget=budget,
+                                stateless=True,
+                                request_instructions=capabilities,
                             )
                         answer = result.text
                     except (

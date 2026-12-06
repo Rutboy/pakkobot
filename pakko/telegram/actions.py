@@ -116,7 +116,7 @@ def build_link(
             actions.append("export")
     if settings.enable_feedback and len(answer.text) >= 100:
         actions.extend(("helpful", "error"))
-    if not actions:
+    if not actions and not settings.enable_answer_actions:
         return None
     # Encode the original search decision as applicability, independently from user preferences.
     if answer.search_policy == SearchPolicy.DISABLED:
@@ -245,7 +245,7 @@ def register_actions(
     async def sources(message: Message) -> None:
         route = await conversation_for(message, None)
         user = message.from_user
-        lang = route.language or profile_language(
+        lang = route.ui_language or profile_language(
             user.language_code if user else None, settings.default_ui_language
         )
         link = (
@@ -281,7 +281,7 @@ def register_actions(
             lang = profile_language(query.from_user.language_code, settings.default_ui_language)
             await query.answer(ui(lang, "Действие недоступно.", "This action is unavailable."))
             return
-        lang = route.language or profile_language(
+        lang = route.ui_language or profile_language(
             query.from_user.language_code,
             settings.default_ui_language,
         )

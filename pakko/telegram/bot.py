@@ -87,7 +87,7 @@ async def run_bot(settings: Settings) -> None:
                 logger.warning("telegram_command_registration_failed error=%s", type(exc).__name__)
 
             async def deliver(lease: Lease) -> None:
-                await deliver_reminder(bot, reminders, lease)
+                await deliver_reminder(bot, reminders, lease, assistant=assistant)
 
             async with asyncio.TaskGroup() as services:
                 worker = (

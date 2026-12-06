@@ -68,9 +68,15 @@ class ActiveRequests:
     def remove(self, request: ActiveRequest) -> None:
         self._requests.pop(request.draft_id, None)
 
-    def invalidate(self, conversation_id: int) -> None:
+    def invalidate(
+        self, conversation_id: int, *, except_request: ActiveRequest | None = None
+    ) -> None:
         for item in self._requests.values():
-            if item.conversation_id == conversation_id and item.cancelled_at is None:
+            if (
+                item.conversation_id == conversation_id
+                and item.cancelled_at is None
+                and item is not except_request
+            ):
                 item.quiet = True
                 if item.task.cancel():
                     item.cancelled_at = monotonic()
@@ -135,6 +141,7 @@ class RequestStatus:
         *,
         rich: bool = True,
         drafts: bool = True,
+        statuses: bool = True,
         started_at: float | None = None,
     ) -> None:
         self.message = message
@@ -149,6 +156,7 @@ class RequestStatus:
         self.sent: str | None = None
         self.status_message: Message | None = None
         self.use_draft = drafts and message.chat.type == "private"
+        self.show_statuses = statuses
         self.use_rich_draft = settings.telegram_rich_messages and rich
         self.sent_text_draft = False
         self.worker: asyncio.Task[None] | None = None
@@ -198,6 +206,8 @@ class RequestStatus:
             if self.stage is None:
                 continue
             preview = self.preview if self.use_draft and self.stage == Stage.GENERATION else None
+            if not self.show_statuses and preview is None:
+                continue
             text = preview or ui(self.language, *STAGES[self.stage])
             if self.stage == Stage.RESEARCH_GATHER and self.budget.research_progress is not None:
                 done, planned, sources = self.budget.research_progress

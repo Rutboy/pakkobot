@@ -1,5 +1,6 @@
+import json
 import re
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta
 from typing import Literal, cast
 from uuid import uuid4
@@ -169,15 +170,41 @@ class LongTermMemory:
         async with self.repository._connection() as db:
             return await self._state(db, user_id)
 
-    async def set_mode(self, user_id: int, mode: MemoryMode) -> None:
+    async def set_mode(
+        self,
+        user_id: int,
+        mode: MemoryMode,
+        *,
+        version: int | None = None,
+        context_id: int | None = None,
+        generation: str | None = None,
+    ) -> bool:
         self._require_enabled(user_id)
         async with self.repository._transaction() as db:
+            if version is not None and (await self._state(db, user_id)).version != version:
+                return False
+            if context_id is not None and not await self._route_allows_write(
+                db,
+                user_id,
+                context_id,
+                generation,
+            ):
+                return False
             await db.execute(
                 """INSERT INTO personal_memory_state(user_id, mode) VALUES (?, ?)
                    ON CONFLICT(user_id) DO UPDATE SET mode=excluded.mode, version=version+1
                    WHERE mode != excluded.mode""",
                 (user_id, mode),
             )
+            return True
+
+    async def export(self, user_id: int) -> bytes:
+        self._require_enabled(user_id)
+        value = {
+            "mode": (await self.state(user_id)).mode,
+            "records": [asdict(record) for record in await self.list_records(user_id)],
+        }
+        return json.dumps(value, ensure_ascii=False, indent=2, default=str).encode()
 
     async def list_records(
         self,
@@ -403,9 +430,18 @@ class LongTermMemory:
         *,
         revision: int | None = None,
         version: int | None = None,
+        context_id: int | None = None,
+        generation: str | None = None,
     ) -> bool:
         self._require_enabled(user_id)
         async with self.repository._transaction() as db:
+            if context_id is not None and not await self._route_allows_write(
+                db,
+                user_id,
+                context_id,
+                generation,
+            ):
+                return False
             if version is not None and (await self._state(db, user_id)).version != version:
                 return False
             cursor = await db.execute(
@@ -448,12 +484,19 @@ class LongTermMemory:
         return bool(rows)
 
     @staticmethod
-    async def _route_allows_write(db: aiosqlite.Connection, user_id: int, context_id: int) -> bool:
+    async def _route_allows_write(
+        db: aiosqlite.Connection,
+        user_id: int,
+        context_id: int,
+        generation: str | None = None,
+    ) -> bool:
         return bool(
             await db.execute_fetchall(
                 """SELECT 1 FROM conversation_routes WHERE context_id = ?
-                   AND telegram_chat_id = ? AND owner_id = 0 AND ttl_seconds IS NOT 0""",
-                (context_id, user_id),
+                   AND telegram_chat_id = ? AND owner_id = 0 AND ttl_seconds IS NOT 0
+                   AND (? IS NULL OR EXISTS (
+                     SELECT 1 FROM chats WHERE chat_id=? AND generation=?))""",
+                (context_id, user_id, generation, context_id, generation),
             )
         )
 

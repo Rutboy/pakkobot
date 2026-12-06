@@ -48,9 +48,15 @@ async def test_topic_created_from_private_conversation_inherits_preferences(tmp_
     assert await repo.set_conversation_preference(initial, "ttl_seconds", 0)
     private = await repo.conversation(101, None, None, legacy_private=True)
     assert await repo.set_conversation_preference(private, "search", "off")
+    await repo.set_user_preference(101, "language", "en")
+    await repo.set_user_preference(101, "timezone", "Europe/London")
+    assert await repo.set_conversation_preference(private, "language", "ru")
+    assert await repo.set_conversation_preference(private, "timezone", "Europe/Moscow")
     private = await repo.conversation(101, None, None, legacy_private=True)
     await repo.open_topic(private, 3)
     topic = await repo.conversation(101, 3, None)
     assert topic.private
     assert topic.search == "off"
     assert topic.context_id != private.context_id
+    assert (private.ui_language, private.effective_timezone) == ("ru", "Europe/Moscow")
+    assert (topic.ui_language, topic.effective_timezone) == ("en", "Europe/London")

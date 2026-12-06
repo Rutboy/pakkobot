@@ -70,6 +70,14 @@ class Settings(BaseSettings):
     guest_requests_per_day: int = Field(default=100, ge=1, le=10000)
     guest_max_cost_usd: float = Field(default=0.02, gt=0, le=0.10)
     enable_reminders: bool = False
+    enable_scheduled_queries: bool = False
+    enable_monitoring: bool = False
+    max_scheduled_queries_per_user: int = Field(default=5, ge=1, le=5)
+    max_monitors_per_user: int = Field(default=5, ge=1, le=5)
+    scheduled_run_budget_usd: float | None = Field(default=None, gt=0, le=5)
+    scheduled_daily_budget_usd: float | None = Field(default=None, gt=0, le=100)
+    scheduled_min_interval_minutes: int = Field(default=60, ge=60, le=1440)
+    monitor_max_days: int = Field(default=30, ge=1, le=366)
     max_active_reminders_per_user: int = Field(default=20, ge=1, le=20)
     max_active_reminders: int = Field(default=1000, ge=1, le=10000)
     scheduler_poll_interval_seconds: float = Field(default=5, ge=1, le=60)

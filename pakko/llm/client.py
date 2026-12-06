@@ -662,7 +662,9 @@ class OpenAIResponsesClient:
         if self._has_refusal(response):
             status = "refused"
         structured_citations = (
-            self._settings.citation_strategy == "structured" or budget.research
+            self._settings.citation_strategy == "structured"
+            or budget.research
+            or budget.operation == "scheduled"
         ) and "text" not in params
         text, evidence = (
             extract_evidence(
