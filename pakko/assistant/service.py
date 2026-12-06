@@ -76,7 +76,7 @@ EMPTY_RESPONSE_FALLBACK = (
 )
 SEARCH_NOTICE = "Интернет-проверка сейчас недоступна."
 EVIDENCE_NOTICE = "Поиск не дал источников, подтверждающих ответ."
-LINK_NOTICE = "Обычные ссылки без знака ↗ не подтверждены поиском."
+LINK_NOTICE = "Обычные ссылки без аннотаций источников не подтверждены поиском."
 CLEARED_NOTICE = "Контекст очищен. Начинаем новый диалог."
 PUBLIC_LOOKUP_PROMPT = """Верни только короткую справку о явно названных публичных фактах
 с нативными ссылками. Тебе передана формулировка запроса без вложений и истории.
@@ -397,7 +397,9 @@ class AssistantService:
                 # Display the original, annotated evidence as a separate provider text.
                 # Its ranges still address its own original blocks.
                 result.text = f"{result.text}\n\nВнешняя проверка\n{public_evidence.text}"
-                result.evidence = public_evidence.evidence.with_block_offset(1)
+                result.evidence = public_evidence.evidence.with_block_offset(
+                    max(1, result.evidence.text_block_count)
+                )
                 result.web_search_used = public_evidence.web_search_used
                 assessment.search_executed = True
                 assessment.search_succeeded = True

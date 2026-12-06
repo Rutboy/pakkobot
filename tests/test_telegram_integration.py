@@ -1,26 +1,45 @@
 import asyncio
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from sqlite3 import OperationalError
 from struct import pack
 from unittest.mock import AsyncMock, patch
 
+import aiosqlite
 import pytest
 from aiogram import Bot, Dispatcher
-from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter
+from aiogram.exceptions import (
+    ClientDecodeError,
+    TelegramBadRequest,
+    TelegramForbiddenError,
+    TelegramNetworkError,
+    TelegramRetryAfter,
+)
 from aiogram.methods import (
+    AnswerCallbackQuery,
     DeleteMessage,
     EditMessageReplyMarkup,
     SendMessage,
     SendMessageDraft,
     SendRichMessage,
+    SendRichMessageDraft,
 )
-from aiogram.types import Chat, Message, MessageGenerationStopped, PhotoSize, Update, User, Voice
+from aiogram.types import (
+    CallbackQuery,
+    Chat,
+    Message,
+    MessageGenerationStopped,
+    PhotoSize,
+    Update,
+    User,
+    Voice,
+)
 
 from pakko.assistant import AssistantService
 from pakko.config import Settings
 from pakko.llm.client import LLMResult, LLMUsage, OpenAIResponsesClient
 from pakko.memory import MemoryService, SQLiteMemoryRepository
-from pakko.memory.repository import DeliveryReceipt
+from pakko.memory.repository import AnswerLink, DeliveryReceipt
 from pakko.request import RequestSlots, Stage
 from pakko.summarization import SummarizationService
 from pakko.telegram.handlers import build_router
@@ -38,11 +57,11 @@ async def runtime(tmp_path: Path, request):
         search_strategy="always",
         citation_strategy="legacy",
         answer_verification="off",
-        telegram_rich_messages=profile == "rich",
+        telegram_rich_messages=profile in {"rich", "rich-draft"},
         enable_voice_messages=profile == "voice",
         max_attachments=4 if profile == "album" else 1,
     )
-    if profile != "default":
+    if profile not in {"default", "rich-draft"}:
         settings.telegram_streaming_mode = "off"
     repository = SQLiteMemoryRepository(settings.database_path)
     await repository.init()
@@ -68,10 +87,180 @@ def message_update(update_id: int = 1, text: str = "question", message_id: int =
     )
 
 
-async def test_repeated_update_only_generates_once_even_if_status_delete_fails(runtime) -> None:
+async def store_ratable_answer(repository, *, group=False, expired=False):
+    chat_id = -100 if group else 1
+    route = await repository.conversation(
+        chat_id,
+        7,
+        1 if group else None,
+    )
+    link = AnswerLink(
+        "aa" * 16,
+        chat_id,
+        7,
+        1,
+        (20,),
+        ("sources", "more", "helpful", "error"),
+        (("Source", "https://example.test/"),),
+        (),
+        -1 if expired else 600,
+        "model",
+        "v3",
+        "factual",
+        True,
+        False,
+    )
+    context = await repository.get_context(route.context_id, 10)
+    assert await repository.append_exchange(
+        route.context_id, "question", "answer", context.generation, link=link
+    )
+    return route, link
+
+
+def rating_update(link, rating, *, update_id=1, user=1, link_id=None):
+    return Update(
+        update_id=update_id,
+        callback_query=CallbackQuery(
+            id=str(update_id),
+            chat_instance="test",
+            data=f"a:{rating}:{link_id or link.link_id}",
+            from_user=User(id=user, is_bot=False, first_name="Test", language_code="en"),
+            message=Message(
+                message_id=link.telegram_ids[-1],
+                date=datetime.now(UTC),
+                chat=Chat(
+                    id=link.telegram_chat_id,
+                    type=("private" if link.telegram_chat_id > 0 else "supergroup"),
+                ),
+                message_thread_id=link.thread_id,
+                is_topic_message=True,
+                text="answer",
+            ),
+        ),
+    )
+
+
+async def test_private_feedback_serializes_concurrent_edits_and_reuses_one_vote(runtime):
+    bot, dispatcher, llm, repository = runtime
+    route, link = await store_ratable_answer(repository)
+    first_edit, release_edit = asyncio.Event(), asyncio.Event()
+    edits, toasts = [], []
+
+    async def telegram(bot, method, **kwargs):
+        if isinstance(method, EditMessageReplyMarkup):
+            edits.append(method)
+            if len(edits) == 1:
+                first_edit.set()
+                await release_edit.wait()
+        else:
+            assert isinstance(method, AnswerCallbackQuery)
+            toasts.append(method.text)
+        return True
+
+    async def persisted():
+        return await repository.answer_link(route.context_id, 1, link_id=link.link_id)
+
+    with patch.object(bot.session, "make_request", telegram):
+        async with asyncio.timeout(4), asyncio.TaskGroup() as tasks:
+            tasks.create_task(dispatcher.feed_update(bot, rating_update(link, "helpful")))
+            await first_edit.wait()
+            tasks.create_task(
+                dispatcher.feed_update(bot, rating_update(link, "error", update_id=2))
+            )
+            assert (await persisted()).rating == "helpful"
+            release_edit.set()
+        await dispatcher.feed_update(bot, rating_update(link, "error", update_id=3))
+    assert (await persisted()).rating == "error"
+    assert toasts == ["Feedback saved."] * 3
+    assert [edit.message_id for edit in edits] == [20, 20, 20]
+    for edit, selected in zip(edits, ("success", "danger", "danger"), strict=True):
+        keyboard = edit.reply_markup.inline_keyboard
+        assert [button.text for row in keyboard[:2] for button in row] == [
+            "📚 Sources (1)",
+            "More detail",
+        ]
+        assert [button.style for button in keyboard[-1] if button.style] == [selected]
+    async with aiosqlite.connect(repository._database_path) as db:
+        assert list(
+            await db.execute_fetchall(
+                "SELECT user_id, rating FROM answer_feedback WHERE link_id = ?", (link.link_id,)
+            )
+        ) == [(1, "error")]
+    llm.create_response.assert_not_awaited()
+
+
+@pytest.mark.parametrize("failure", ["write", "edit", "expired", "missing", "clear"])
+async def test_feedback_handles_storage_telegram_and_stale_answers(runtime, failure):
+    bot, dispatcher, llm, repository = runtime
+    route, link = await store_ratable_answer(repository, expired=failure == "expired")
+    if failure == "clear":
+        await repository.clear_chat(route.context_id)
+    methods = []
+
+    async def telegram(bot, method, **kwargs):
+        methods.append(method)
+        if isinstance(method, EditMessageReplyMarkup):
+            raise TelegramBadRequest(method, "message can't be edited")
+        return True
+
+    update = rating_update(link, "helpful", link_id="ff" * 16 if failure == "missing" else None)
+    rate = (
+        AsyncMock(side_effect=OperationalError("locked"))
+        if failure == "write"
+        else repository.rate_answer
+    )
+    with (
+        patch.object(bot.session, "make_request", telegram),
+        patch.object(repository, "rate_answer", rate),
+    ):
+        await dispatcher.feed_update(bot, update)
+    assert isinstance(methods[-1], AnswerCallbackQuery)
+    assert sum(isinstance(method, EditMessageReplyMarkup) for method in methods) == (
+        failure == "edit"
+    )
+    if failure == "edit":
+        assert methods[-1].text == "Feedback saved."
+        assert (await repository.answer_link(route.context_id, 1)).rating == "helpful"
+    elif failure == "write":
+        assert methods[-1].text == "Could not save feedback."
+        assert (await repository.answer_link(route.context_id, 1)).rating is None
+    else:
+        assert methods[-1].text == "This action is no longer available."
+    llm.create_response.assert_not_awaited()
+
+
+async def test_group_feedback_is_independent_and_only_acknowledges_the_voter(runtime):
+    bot, dispatcher, llm, repository = runtime
+    _, link = await store_ratable_answer(repository, group=True)
+    telegram = AsyncMock(return_value=True)
+    with patch.object(bot.session, "make_request", telegram):
+        await dispatcher.feed_update(bot, rating_update(link, "helpful"))
+        await dispatcher.feed_update(bot, rating_update(link, "error", update_id=2, user=2))
+    assert telegram.await_count == 2
+    assert all(
+        isinstance(call.args[1], AnswerCallbackQuery) and call.args[1].text == "Feedback saved."
+        for call in telegram.await_args_list
+    )
+    async with aiosqlite.connect(repository._database_path) as db:
+        assert list(
+            await db.execute_fetchall(
+                "SELECT user_id, rating FROM answer_feedback WHERE link_id = ? ORDER BY user_id",
+                (link.link_id,),
+            )
+        ) == [(1, "helpful"), (2, "error")]
+    llm.create_response.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("failure", "attempts"),
+    [("forbidden", 1), ("already_deleted", 1), ("network", 2), ("retry_after", 2), ("decode", 2)],
+)
+async def test_repeated_update_only_generates_once_even_if_status_delete_fails(
+    runtime, failure, attempts
+) -> None:
     bot, dispatcher, llm, repository = runtime
     status_sent = asyncio.Event()
-    deletion_attempted = False
+    deletions = 0
     sent = []
 
     async def generate(*args, budget, **kwargs):
@@ -81,10 +270,22 @@ async def test_repeated_update_only_generates_once_even_if_status_delete_fails(r
         return LLMResult("visible answer", LLMUsage(), "model", [], True)
 
     async def telegram(bot, method, **kwargs):
-        nonlocal deletion_attempted
+        nonlocal deletions
         if isinstance(method, DeleteMessage):
-            deletion_attempted = True
-            raise TelegramForbiddenError(method, "cannot delete status")
+            deletions += 1
+            if deletions == 2:
+                return True
+            match failure:
+                case "forbidden":
+                    raise TelegramForbiddenError(method, "cannot delete status")
+                case "already_deleted":
+                    raise TelegramBadRequest(method, "message to delete not found")
+                case "network":
+                    raise TelegramNetworkError(method, "temporary connection failure")
+                case "retry_after":
+                    raise TelegramRetryAfter(method, "slow down", retry_after=0)
+                case "decode":
+                    raise ClientDecodeError("could not decode", ValueError(), "")
         sent.append(method.text)
         status_sent.set()
         return Message(
@@ -98,7 +299,7 @@ async def test_repeated_update_only_generates_once_even_if_status_delete_fails(r
         await dispatcher.feed_update(bot, message_update())
         await dispatcher.feed_update(bot, message_update(update_id=2))
     assert llm.create_response.await_count == 1
-    assert deletion_attempted
+    assert deletions == attempts
     assert sent[-1] == "visible answer"
     assert [row.content for row in await repository.list_messages(1)] == [
         "question",
@@ -109,19 +310,27 @@ async def test_repeated_update_only_generates_once_even_if_status_delete_fails(r
 async def test_partial_delivery_retries_only_the_unsent_chunk(runtime) -> None:
     bot, dispatcher, llm, repository = runtime
     first = ("a" * 100 + "\n") * 40
-    llm.create_response.return_value = LLMResult(
-        first + "\n" + "LAST " * 500,
-        LLMUsage(),
-        "model",
-        [],
-        True,
-    )
+    status_sent = asyncio.Event()
+    deleted = []
     attempts: list[str] = []
+
+    async def generate(*args, budget, **kwargs):
+        budget.report(Stage.GENERATION)
+        await status_sent.wait()
+        return LLMResult(first + "\n" + "LAST " * 500, LLMUsage(), "model", [], True)
 
     async def telegram(bot, method, **kwargs):
         if isinstance(method, DeleteMessage):
+            deleted.append(method.message_id)
             return True
         assert isinstance(method, SendMessage)
+        if method.reply_markup:
+            status_sent.set()
+            return Message(
+                message_id=20,
+                date=datetime.now(UTC),
+                chat=Chat(id=1, type="private"),
+            ).as_(bot)
         attempts.append(method.text)
         if len(attempts) == 2:
             raise TelegramRetryAfter(method, "slow down", retry_after=0)
@@ -133,8 +342,11 @@ async def test_partial_delivery_retries_only_the_unsent_chunk(runtime) -> None:
             chat=Chat(id=1, type="private"),
         ).as_(bot)
 
+    llm.create_response.side_effect = generate
     with patch.object(bot.session, "make_request", telegram):
-        await dispatcher.feed_update(bot, message_update())
+        async with asyncio.timeout(4):
+            await dispatcher.feed_update(bot, message_update())
+    assert deleted == [20]
     assert len(attempts) == 4
     assert attempts[1] == attempts[2]
     assert attempts[0] != attempts[1]
@@ -145,12 +357,13 @@ async def test_partial_delivery_retries_only_the_unsent_chunk(runtime) -> None:
 
 async def test_clear_during_generation_discards_the_old_answer(runtime) -> None:
     bot, dispatcher, llm, repository = runtime
-    generating = asyncio.Event()
+    status_sent = asyncio.Event()
     resume = asyncio.Event()
     sent = []
+    deleted = []
 
-    async def create(*args, **kwargs):
-        generating.set()
+    async def create(*args, budget, **kwargs):
+        budget.report(Stage.GENERATION)
         await resume.wait()
         return LLMResult("obsolete answer", LLMUsage(), "model", [], True)
 
@@ -158,22 +371,26 @@ async def test_clear_during_generation_discards_the_old_answer(runtime) -> None:
 
     async def telegram(bot, method, **kwargs):
         if isinstance(method, DeleteMessage):
+            deleted.append(method.message_id)
             return True
         sent.append(method.text)
+        if method.reply_markup:
+            status_sent.set()
         return Message(
-            message_id=11,
+            message_id=20 + len(sent),
             date=datetime.now(UTC),
             chat=Chat(id=1, type="private"),
         ).as_(bot)
 
     with patch.object(bot.session, "make_request", telegram):
-        async with asyncio.timeout(2):
+        async with asyncio.timeout(4):
             request = asyncio.create_task(dispatcher.feed_update(bot, message_update()))
-            await generating.wait()
+            await status_sent.wait()
             await dispatcher.feed_update(bot, message_update(2, "очисти память", message_id=12))
             resume.set()
             await request
     assert "obsolete answer" not in sent
+    assert deleted == [21]
     assert any("Контекст очищен" in text for text in sent)
     assert (await repository.status(1)).message_count == 0
 
@@ -258,6 +475,156 @@ async def test_native_stop_cancels_the_matching_topic_without_saving_history(run
     assert "остановлена" in seen[-1].text
     route = await repository.conversation(1, 7, None)
     assert not await repository.list_messages(route.context_id)
+
+
+@pytest.mark.parametrize(
+    ("runtime", "draft_method", "answer_method"),
+    [
+        ("default", SendMessageDraft, SendMessage),
+        ("rich-draft", SendRichMessageDraft, SendRichMessage),
+    ],
+    indirect=["runtime"],
+)
+async def test_native_progress_is_joined_before_same_topic_delivery(
+    runtime, draft_method, answer_method
+):
+    bot, dispatcher, llm, _ = runtime
+    sending, release, generated = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    methods = []
+    topic = message_update()
+    assert topic.message
+    topic = topic.model_copy(
+        update={
+            "message": topic.message.model_copy(
+                update={
+                    "message_thread_id": 7,
+                    "is_topic_message": True,
+                }
+            )
+        }
+    )
+
+    async def generate(*args, budget, **kwargs):
+        budget.report(Stage.GENERATION)
+        await sending.wait()
+        generated.set()
+        return LLMResult("visible answer", LLMUsage(), "model", [], True)
+
+    async def telegram(bot, method, **kwargs):
+        assert method.chat_id == 1 and method.message_thread_id == 7
+        if isinstance(method, draft_method):
+            sending.set()
+            await release.wait()
+            methods.append(method)
+            return True
+        assert isinstance(method, answer_method)
+        methods.append(method)
+        return topic.message.model_copy(update={"message_id": 21}).as_(bot)
+
+    llm.create_response.side_effect = generate
+    with patch.object(bot.session, "make_request", telegram):
+        async with asyncio.timeout(4), asyncio.TaskGroup() as tasks:
+            tasks.create_task(dispatcher.feed_update(bot, topic))
+            await generated.wait()
+            release.set()
+    assert [type(method) for method in methods] == [draft_method, answer_method]
+    if isinstance(methods[0], SendRichMessageDraft):
+        assert methods[0].rich_message.html == "<tg-thinking>Готовлю ответ</tg-thinking>"
+    else:
+        assert methods[0].text == "Готовлю ответ"
+
+
+@pytest.mark.parametrize("outcome", ["answered", "error", "timeout", "shutdown", "stop"])
+async def test_ordinary_status_finalizes_after_request_ends(runtime, outcome):
+    bot, dispatcher, llm, _ = runtime
+    status_sent = asyncio.Event()
+    methods = []
+
+    async def generate(*args, budget, **kwargs):
+        budget.report(Stage.GENERATION)
+        await status_sent.wait()
+        if outcome in {"shutdown", "stop"}:
+            await asyncio.Future()
+        if outcome == "error":
+            raise RuntimeError("generation failed")
+        if outcome == "timeout":
+            raise TimeoutError
+        return LLMResult("visible answer", LLMUsage(), "model", [], True)
+
+    async def telegram(bot, method, **kwargs):
+        methods.append(method)
+        if isinstance(method, DeleteMessage):
+            assert method.message_id == 20
+            return True
+        assert isinstance(method, SendMessage)
+        if len(methods) == 1:
+            assert method.reply_markup.inline_keyboard[0][0].style == "danger"
+            status_sent.set()
+        return Message(
+            message_id=19 + len(methods),
+            date=datetime.now(UTC),
+            chat=Chat(id=1, type="private"),
+        ).as_(bot)
+
+    llm.create_response.side_effect = generate
+    with patch.object(bot.session, "make_request", telegram):
+        async with asyncio.timeout(4):
+            request = asyncio.create_task(dispatcher.feed_update(bot, message_update()))
+            await status_sent.wait()
+            if outcome == "shutdown":
+                request.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await request
+            else:
+                if outcome == "stop":
+                    await dispatcher.feed_update(bot, message_update(2, "/stop", message_id=12))
+                await request
+    expected = [SendMessage, DeleteMessage]
+    if outcome != "shutdown":
+        expected.insert(1, SendMessage)
+    assert [type(method) for method in methods] == expected
+
+
+@pytest.mark.parametrize("runtime", ["rich-draft"], indirect=True)
+async def test_native_draft_rejection_cleans_up_ordinary_fallback(runtime):
+    bot, dispatcher, llm, _ = runtime
+    status_sent = asyncio.Event()
+    methods = []
+
+    async def generate(*args, budget, **kwargs):
+        budget.report(Stage.GENERATION)
+        await status_sent.wait()
+        return LLMResult("visible answer", LLMUsage(), "model", [], True)
+
+    async def telegram(bot, method, **kwargs):
+        methods.append(method)
+        if isinstance(method, (SendRichMessageDraft, SendMessageDraft)):
+            raise TelegramBadRequest(method, "draft not supported")
+        if isinstance(method, DeleteMessage):
+            assert method.message_id == 20
+            return True
+        if isinstance(method, SendMessage):
+            assert method.reply_markup.inline_keyboard[0][0].style == "danger"
+            status_sent.set()
+        else:
+            assert isinstance(method, SendRichMessage)
+        return Message(
+            message_id=20 if isinstance(method, SendMessage) else 21,
+            date=datetime.now(UTC),
+            chat=Chat(id=1, type="private"),
+        ).as_(bot)
+
+    llm.create_response.side_effect = generate
+    with patch.object(bot.session, "make_request", telegram):
+        async with asyncio.timeout(6):
+            await dispatcher.feed_update(bot, message_update())
+    assert [type(method) for method in methods] == [
+        SendRichMessageDraft,
+        SendMessageDraft,
+        SendMessage,
+        SendRichMessage,
+        DeleteMessage,
+    ]
 
 
 async def test_private_mode_answers_without_saving_the_exchange(runtime) -> None:

@@ -4,11 +4,18 @@ from dataclasses import dataclass
 from secrets import randbelow
 from time import monotonic
 
-from aiogram.exceptions import TelegramAPIError, TelegramRetryAfter
-from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, InputRichMessage, Message
+from aiogram.exceptions import (
+    ClientDecodeError,
+    TelegramAPIError,
+    TelegramNetworkError,
+    TelegramRetryAfter,
+    TelegramServerError,
+)
+from aiogram.types import InlineKeyboardMarkup, InputRichMessage, Message
 
 from pakko.config import Settings
 from pakko.request import BusyError, RequestBudget, Stage
+from pakko.telegram.actions import inline_button
 from pakko.telegram.localization import STAGES, ui
 
 logger = logging.getLogger(__name__)
@@ -143,13 +150,17 @@ class RequestStatus:
         self.status_message: Message | None = None
         self.use_draft = drafts and message.chat.type == "private"
         self.use_rich_draft = settings.telegram_rich_messages and rich
+        self.sent_text_draft = False
         self.worker: asyncio.Task[None] | None = None
+        self._closed = asyncio.Event()
+        self._cleanup: asyncio.Task[None] | None = None
         self.first_delta = True
         self.preview: str | None = None
         self.visible = False
 
     def offer_preview(self, text: str | None) -> None:
-        self.preview = text
+        if not self._closed.is_set():
+            self.preview = text
 
     def record_visible(self) -> None:
         if not self.visible:
@@ -157,6 +168,8 @@ class RequestStatus:
             self.visible = True
 
     def report(self, stage: Stage) -> None:
+        if self._closed.is_set():
+            return
         if stage == Stage.FIRST_DELTA and self.first_delta:
             logger.info("request_first_delta_ms=%.0f", (monotonic() - self.started) * 1000)
             self.first_delta = False
@@ -171,22 +184,34 @@ class RequestStatus:
     async def _run(self) -> None:
         interval = self.settings.telegram_draft_update_interval_ms / 1000
         reserve = self.settings.telegram_delivery_reserve_seconds
-        while self.budget.remaining() > reserve:
-            await asyncio.sleep(interval)
+        while not self._closed.is_set() and self.budget.remaining() > reserve:
+            try:
+                async with asyncio.timeout(interval):
+                    await self._closed.wait()
+                return
+            except TimeoutError:
+                pass
+            if self._closed.is_set():
+                return
             if self.stage is None:
                 continue
             preview = self.preview if self.use_draft and self.stage == Stage.GENERATION else None
             text = preview or ui(self.language, *STAGES[self.stage])
             if text == self.sent or not self.throttle.allow(self.message.chat.id):
                 continue
+            mode = (
+                ("rich_draft" if self.use_rich_draft else "text_draft")
+                if self.use_draft
+                else "message"
+            )
             try:
                 async with self.budget.timeout(reserve=reserve, cap=0.7):
                     await self._send(text, preview is not None)
             except TelegramRetryAfter as exc:
                 self.throttle.backoff(exc.retry_after)
                 interval = min(5, interval * 2)
-            except (TimeoutError, TelegramAPIError) as exc:
-                logger.info("telegram_progress_failed error=%s", type(exc).__name__)
+            except (TimeoutError, TelegramAPIError, ClientDecodeError) as exc:
+                logger.info("telegram_progress_failed mode=%s error=%s", mode, type(exc).__name__)
                 if not self.use_draft:
                     return
                 if self.use_rich_draft:
@@ -194,7 +219,7 @@ class RequestStatus:
                 else:
                     self.use_draft = False
             else:
-                logger.info("telegram_progress_updated draft=%s", self.use_draft)
+                logger.info("telegram_progress_updated mode=%s", mode)
                 if preview is None and self.first_status:
                     logger.info("request_first_status_ms=%.0f", (monotonic() - self.started) * 1000)
                     self.first_status = False
@@ -226,10 +251,12 @@ class RequestStatus:
                 keep_on_stop=False,
                 parse_mode=None,
             )
+            self.sent_text_draft = True
         elif self.status_message is None:
-            stop = InlineKeyboardButton(
-                text=ui(self.language, "Остановить", "Stop"),
-                callback_data=f"stop:{self.request.draft_id}",
+            stop = inline_button(
+                ui(self.language, "Остановить", "Stop"),
+                f"stop:{self.request.draft_id}",
+                style="danger",
             )
             self.status_message = await self.message.answer(
                 text,
@@ -239,8 +266,47 @@ class RequestStatus:
         else:
             await self.status_message.edit_text(text, parse_mode=None)
 
-    async def stop(self) -> None:
+    async def quiesce(self) -> None:
+        """Close input and let the bounded in-flight send return its message ID."""
+        self._closed.set()
+        self.budget.progress = None
+        self.budget.preview = None
+        self.preview = None
         if self.worker is not None:
-            self.worker.cancel()
-            await asyncio.gather(self.worker, return_exceptions=True)
+            await asyncio.shield(self.worker)
             self.worker = None
+
+    async def finish(self) -> None:
+        self._closed.set()
+        if self._cleanup is None:
+            self._cleanup = asyncio.create_task(self._finish())
+        await asyncio.shield(self._cleanup)
+
+    async def _finish(self) -> None:
+        await self.quiesce()
+        message, self.status_message = self.status_message, None
+        if message is None:
+            return
+        # A draft has no deletable message ID. Telegram clears it on a permanent
+        # send or when the preview expires.
+        deadline = monotonic() + 1
+        for attempt in range(2):
+            try:
+                async with asyncio.timeout(min(0.5, deadline - monotonic())):
+                    await message.delete()
+                return
+            except (
+                TimeoutError,
+                ClientDecodeError,
+                TelegramNetworkError,
+                TelegramRetryAfter,
+                TelegramServerError,
+            ) as exc:
+                delay = exc.retry_after if isinstance(exc, TelegramRetryAfter) else 0
+                if attempt == 0 and delay < deadline - monotonic():
+                    await asyncio.sleep(delay)
+                    continue
+                logger.info("telegram_progress_delete_failed error=%s", type(exc).__name__)
+            except TelegramAPIError as exc:
+                logger.info("telegram_progress_delete_failed error=%s", type(exc).__name__)
+                return

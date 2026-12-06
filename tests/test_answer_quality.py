@@ -14,7 +14,8 @@ from pakko.llm.evidence import extract_evidence, source_url
 from pakko.memory.repository import MessageRecord
 from pakko.request import RequestBudget, RequestLimitError
 from pakko.search.decision import SearchPolicy, plan_request
-from pakko.telegram.formatting import telegram_chunks
+from pakko.telegram.formatting import plain_text_fallback, telegram_chunks
+from pakko.telegram.rich import rich_html
 
 
 def settings(**overrides):
@@ -231,10 +232,196 @@ def test_model_markdown_links_distinguish_annotated_from_generated_urls():
         ]
     )
     text, evidence = extract_evidence(response, "https://example.test/user")
-    assert "Факт источник [↗1](https://example.test/real)" in text
+    assert "Факт [(example.test)](https://example.test/real)" in text
+    assert text.count("https://example.test/real") == 1
     assert "[↗1 — ссылка без проверки](https://example.test/fake)" in text
     assert "[ваш сайт — ссылка из запроса](https://example.test/user)" in text
     assert evidence.generated_urls == ("https://example.test/fake",)
+
+
+def test_adjacent_sources_are_deduplicated_by_page_and_repeated_in_another_paragraph():
+    page = "https://www.example.test/research?a=1&b=2#result"
+    other = "https://www.example.test/different"
+    draft = (
+        "**🧪 Результат.** [(example.test)]"
+        "(https://www.example.test/research?a=1&utm_source=test&b=2#result)\n\n"
+        f"Другое утверждение. [(example.test)]({page})"
+    )
+    first_end = draft.index(".**") + 1
+    second_start = draft.index("Другое")
+    second_end = draft.index(". ", second_start) + 1
+    response = SimpleNamespace(
+        output=[
+            SimpleNamespace(
+                content=[
+                    SimpleNamespace(
+                        text=draft,
+                        annotations=[
+                            annotation(2, first_end, page),
+                            annotation(2, first_end, other),
+                            annotation(second_start, second_end, page),
+                        ],
+                    )
+                ]
+            )
+        ]
+    )
+    text, evidence = extract_evidence(response, label_unverified=False)
+    first, second = text.split("\n\n")
+    assert first == f"**🧪 Результат.** [(example.test)]({page}) [(example.test)]({other})"
+    assert second == f"Другое утверждение. [(example.test)]({page})"
+    assert len(evidence.citations) == 3
+    assert len(evidence.sources) == 2
+
+
+@pytest.mark.parametrize(
+    "marker",
+    [
+        "([apnews.com]({url}))",
+        "([(apnews.com)]({url}))",
+        "(( [↗1]({url}) ))",
+        "(<{url}>)",
+        "((apnews.com))",
+    ],
+)
+def test_parenthesized_source_has_one_clickable_pair_of_parentheses(marker):
+    page = "https://apnews.com/article/example?q=1#details"
+    ordinary = "([справка](https://example.test/guide))"
+    draft = f"Тезис. {marker.format(url=page)}\n\nОбычная ссылка {ordinary}"
+    response = SimpleNamespace(
+        output=[
+            SimpleNamespace(
+                content=[SimpleNamespace(text=draft, annotations=[annotation(0, 6, page)])]
+            )
+        ]
+    )
+    text, evidence = extract_evidence(response, label_unverified=False)
+    assert text == f"Тезис. [(apnews.com)]({page})\n\nОбычная ссылка {ordinary}"
+    anchor = f'<a href="{page}">(apnews.com)</a>'
+    assert f"<p>Тезис. {anchor}</p>" in rich_html(text)
+    (chunk,) = telegram_chunks(text)
+    assert chunk.html.startswith(f"Тезис. {anchor}\n")
+    assert evidence.sources[0].url == page
+
+
+def test_table_citations_and_code_survive_telegram_renderers():
+    page = "https://research.example.test/part?x=1&y=2#result"
+    example = f"[literal]({page})"
+    draft = (
+        "| Результат | Пример |\n| --- | --- |\n"
+        f"| **🧪 Факт (research.example.test)** | ``{example}`` |\n\n"
+        f"~~~markdown\n{example}\n~~~"
+    )
+    start = draft.index("🧪")
+    code = draft.index("[literal]")
+    response = SimpleNamespace(
+        output=[
+            SimpleNamespace(
+                content=[
+                    SimpleNamespace(
+                        text=draft,
+                        annotations=[
+                            annotation(start, start + len("🧪 Факт"), page),
+                            annotation(code, code + len("[literal]"), page),
+                        ],
+                    )
+                ]
+            )
+        ]
+    )
+    text, evidence = extract_evidence(response)
+    assert evidence.invalid_annotations == 1
+    assert len(evidence.citations) == 1
+    assert text.count(example) == 2
+    assert text.count("(research.example.test)") == 1
+    anchor = (
+        '<a href="https://research.example.test/part?x=1&amp;y=2#result">'
+        "(research.example.test)</a>"
+    )
+    rich = rich_html(text)
+    assert "<table>" in rich and rich.count(anchor) == 1 and rich.count("<a href=") == 1
+    (chunk,) = telegram_chunks(text)
+    assert chunk.html.count(anchor) == 1 and chunk.html.count("<a href=") == 1
+    assert "\n".join(plain_text_fallback(chunk)).endswith(f"\n\n{page}")
+
+
+@pytest.mark.parametrize(
+    ("draft", "ranges", "needle"),
+    [
+        ("Claim. **[(example.test)](https://example.test/real)**", [(0, 6)], "**[("),
+        ("Claim. (https://example.test/real)", [(0, 6)], "Claim. [("),
+        ("Claim is true.", [(0, 5), (0, 14)], "Claim is true. [("),
+        ("first_user ran. Another_user ran.", [(0, 15)], "first_user ran. [("),
+        ("Claim.\n- Next", [(0, 7)], "Claim. [("),
+        ("Claim. *outer **inner** ending* tail", [(0, 18)], "*outer **inner** ending* [("),
+    ],
+)
+def test_annotation_display_keeps_citations_local_and_markdown_intact(draft, ranges, needle):
+    page = "https://example.test/real"
+    response = SimpleNamespace(
+        output=[
+            SimpleNamespace(
+                content=[
+                    SimpleNamespace(
+                        text=draft,
+                        annotations=[annotation(start, end, page) for start, end in ranges],
+                    )
+                ]
+            )
+        ]
+    )
+    text, evidence = extract_evidence(response)
+    assert needle in text
+    assert text.count(f"[(example.test)]({page})") == 1
+    assert text.count(page) == 1
+    assert len(evidence.citations) == len(ranges)
+    if "\n- Next" in draft:
+        assert "\n- Next" in text
+
+
+def test_citation_shaped_unverified_link_remains_distinct_in_current_profile():
+    page = "https://example.test/real"
+    fake = "https://example.test/fake"
+    draft = f"Claim. [(example.test)]({fake}) [(example.test)]({page})"
+    response = SimpleNamespace(
+        output=[
+            SimpleNamespace(
+                content=[SimpleNamespace(text=draft, annotations=[annotation(0, 6, page)])]
+            )
+        ]
+    )
+    text, evidence = extract_evidence(response, label_unverified=False)
+    assert text.count(f"[(example.test)]({page})") == 1
+    assert f"[(example.test) — ссылка без проверки]({fake})" in text
+    assert evidence.generated_urls == (fake,)
+
+
+def test_evidence_leaves_non_web_markdown_links_alone():
+    draft = "Write [email](mailto:feedback@example.test) or see [local](./readme)."
+    response = SimpleNamespace(output=[SimpleNamespace(content=[SimpleNamespace(text=draft)])])
+    text, evidence = extract_evidence(response)
+    assert text == draft
+    assert not evidence.citations
+
+
+def test_citation_destination_preserves_significant_query_and_idn_in_both_renderers():
+    page = "https://пример.рф/a?u=1&copy;=2#part"
+    response = SimpleNamespace(
+        output=[
+            SimpleNamespace(
+                content=[SimpleNamespace(text="Факт.", annotations=[annotation(0, 5, page)])]
+            )
+        ]
+    )
+    text, evidence = extract_evidence(response)
+    assert evidence.sources[0].url == page
+    expected = '<a href="https://xn--e1afmkfd.xn--p1ai/a?u=1&amp;copy;=2#part">(пример.рф)</a>'
+    assert expected in rich_html(text)
+    (chunk,) = telegram_chunks(text)
+    assert expected in chunk.html
+    assert next(iter(plain_text_fallback(chunk))).endswith(
+        "https://xn--e1afmkfd.xn--p1ai/a?u=1&copy;=2#part"
+    )
 
 
 def test_budgeted_context_preserves_request_summary_and_complete_pairs():

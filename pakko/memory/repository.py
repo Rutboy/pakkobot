@@ -213,6 +213,7 @@ class LinkedAnswer:
     actions: tuple[str, ...]
     sources: tuple[tuple[str, str], ...]
     consulted: tuple[tuple[str, str], ...]
+    rating: str | None = None
 
 
 class SQLiteMemoryRepository:
@@ -540,12 +541,13 @@ class SQLiteMemoryRepository:
     ) -> LinkedAnswer | None:
         async with self._connection() as db:
             rows = await db.execute_fetchall(
-                """SELECT a.*, u.content AS user_text, m.content AS assistant_text
+                """SELECT a.*, u.content AS user_text, m.content AS assistant_text, f.rating
                    FROM answer_links a
                    JOIN conversation_routes r ON r.context_id = a.context_id
                    JOIN chats c ON c.chat_id = a.context_id AND c.generation = a.generation
                    JOIN messages u ON u.id = a.user_message_id
                    JOIN messages m ON m.id = a.assistant_message_id
+                   LEFT JOIN answer_feedback f ON f.link_id = a.link_id AND f.user_id = a.user_id
                    WHERE a.context_id = ? AND a.user_id = ? AND a.expires_at > ?
                    AND (? IS NULL OR a.link_id = ?)
                    AND (? IS NULL OR a.keyboard_message_id = ?)
@@ -570,6 +572,7 @@ class SQLiteMemoryRepository:
             tuple(json.loads(row["actions"])),
             tuple(tuple(source) for source in json.loads(row["sources"])),
             tuple(tuple(source) for source in json.loads(row["consulted"])),
+            row["rating"],
         )
 
     async def rate_answer(
@@ -595,7 +598,9 @@ class SQLiteMemoryRepository:
                         AND a.keyboard_message_id = ?))
                    AND EXISTS (SELECT 1 FROM json_each(a.actions) WHERE value = ?)
                    ON CONFLICT(link_id, user_id)
-                   DO UPDATE SET rating = excluded.rating, rated_at = excluded.rated_at""",
+                   DO UPDATE SET rating = excluded.rating,
+                       rated_at = CASE WHEN answer_feedback.rating = excluded.rating
+                                       THEN answer_feedback.rated_at ELSE excluded.rated_at END""",
                 (user_id, rating, now, link_id, now, chat, chat, thread, message, rating),
             )
             return updated.rowcount == 1

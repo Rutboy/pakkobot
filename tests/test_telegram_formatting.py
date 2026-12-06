@@ -69,3 +69,10 @@ def test_long_code_block_reopens_pre_and_keeps_unicode_and_entities() -> None:
     )
     assert "".join(result).count("🔍") == 500
     assert "".join(result).count("&lt;x&gt;") == 500
+
+
+def test_html_fallback_keeps_nested_and_indented_code_as_literal_text() -> None:
+    literal = "[sample](https://example.test/)"
+    text = f"    {literal}\n\n> ```markdown\n> {literal}\n> ```"
+    html = markdown_to_telegram_html(text)
+    assert html.count(f"<pre><code>{literal}</code></pre>") == 2

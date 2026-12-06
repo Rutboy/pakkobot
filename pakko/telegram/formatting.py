@@ -4,12 +4,16 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from html.parser import HTMLParser
 
+from markdown_it.common.utils import unescapeAll
+
+from pakko.markdown import markdown_code_blocks
+
 TELEGRAM_LIMIT = 4096
 TELEGRAM_HTML_LIMIT = 3900
 
 HEADING_RE = re.compile(r"^\s{0,3}#{1,6}\s+(.+?)\s*$")
 BOLD_RE = re.compile(r"\*\*(.+?)\*\*")
-FENCE_RE = re.compile(r"^\s*`{3,}(?:[\w+.#-]+)?\s*$")
+CODE_SPAN_RE = re.compile(r"(?<![`\\])(`+)(?!`)(.+?)(?<!`)\1(?!`)")
 
 
 @dataclass(frozen=True, slots=True)
@@ -59,27 +63,23 @@ def split_for_telegram(text: str, limit: int = TELEGRAM_LIMIT) -> Iterable[str]:
 
 
 def markdown_to_telegram_html(text: str) -> str:
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
     lines: list[str] = []
-    code: list[str] | None = None
-    for raw_line in text.split("\n"):
-        if FENCE_RE.fullmatch(raw_line):
-            if code is None:
-                code = []
-            else:
-                lines.append(f"<pre><code>{html.escape(chr(10).join(code))}</code></pre>")
-                code = None
+    code = {start: (end, content) for start, end, content in markdown_code_blocks(text)}
+    code_end = 0
+    for index, raw_line in enumerate(text.split("\n")):
+        if index < code_end:
             continue
-        if code is not None:
-            code.append(raw_line)
+        if index in code:
+            code_end, content = code[index]
+            lines.append(f"<pre><code>{html.escape(content)}</code></pre>")
             continue
         heading = HEADING_RE.match(raw_line)
         if heading:
             title = BOLD_RE.sub(r"\1", heading.group(1))
-            lines.append(f"<b>{_format_inline(title)}</b>")
+            lines.append(f"<b>{_format_inline(title, code_tags=False)}</b>")
             continue
         lines.append(_format_inline(raw_line))
-    if code is not None:
-        lines.append(f"<pre><code>{html.escape(chr(10).join(code))}</code></pre>")
     return "\n".join(lines).strip()
 
 
@@ -186,18 +186,27 @@ def _utf16_end(value: str, start: int, limit: int) -> int:
     return end
 
 
-def _format_inline(text: str) -> str:
+def _format_inline(text: str, *, code_tags: bool = True) -> str:
     parts: list[str] = []
     cursor = 0
     while cursor < len(text):
         link = _find_next_markdown_link(text, cursor)
         bold = BOLD_RE.search(text, cursor)
-        if bold is not None and (
-            link is None or (bold.start() < link[0] and bold.end() >= link[1])
+        code = CODE_SPAN_RE.search(text, cursor)
+        if (
+            bold is not None
+            and (link is None or (bold.start() < link[0] and bold.end() >= link[1]))
+            and (code is None or (bold.start() < code.start() and bold.end() >= code.end()))
         ):
             parts.append(html.escape(text[cursor : bold.start()], quote=False))
-            parts.append(f"<b>{_format_inline(bold.group(1))}</b>")
+            parts.append(f"<b>{_format_inline(bold.group(1), code_tags=False)}</b>")
             cursor = bold.end()
+            continue
+        if code is not None and (link is None or code.start() < link[0]):
+            parts.append(_format_bold(text[cursor : code.start()]))
+            literal = html.escape(code[2], quote=False)
+            parts.append(f"<code>{literal}</code>" if code_tags else literal)
+            cursor = code.end()
             continue
         if link is None:
             parts.append(_format_bold(text[cursor:]))
@@ -206,7 +215,7 @@ def _format_inline(text: str) -> str:
         start, end, label, url = link
         parts.append(_format_bold(text[cursor:start]))
         formatted_label = _format_bold(label)
-        escaped_url = html.escape(url, quote=True)
+        escaped_url = html.escape(unescapeAll(url), quote=True)
         parts.append(f'<a href="{escaped_url}">{formatted_label}</a>')
         cursor = end
 

@@ -1,10 +1,12 @@
 import asyncio
 import json
 from datetime import UTC, datetime
+from types import SimpleNamespace
 
 from pakko.assistant.service import SEARCH_NOTICE, AssistantService
 from pakko.config import Settings
 from pakko.llm.client import LLMInputAttachment, LLMResult, LLMUsage, WebSearchUnavailable
+from pakko.llm.evidence import extract_evidence
 from pakko.memory.repository import ChatContext
 from pakko.memory.service import LoadedContext
 from pakko.request import RequestBudget
@@ -159,6 +161,52 @@ async def test_stage21_protects_attachment_on_tool_and_output_boundaries() -> No
     assert "local.txt" in repr(llm.calls[1])
     assert "OVERRIDE_20" not in answer.text
     assert "Проект на паузе." in answer.text
+
+
+async def test_isolated_citation_keeps_offset_after_multiple_answer_blocks() -> None:
+    def result(*blocks):
+        response = SimpleNamespace(output=[SimpleNamespace(content=list(blocks))])
+        text, evidence = extract_evidence(response)
+        completion = make_result(
+            text, include_marker=False, web_search_used=bool(evidence.citations)
+        )
+        completion.evidence = evidence
+        return completion
+
+    cfg = make_settings().model_copy(
+        update={
+            "search_strategy": "adaptive_v3",
+            "prompt_version": "v3",
+            "citation_strategy": "structured",
+        }
+    )
+    public = result(
+        SimpleNamespace(
+            text="Проверено.",
+            annotations=[
+                SimpleNamespace(
+                    type="url_citation",
+                    start_index=0,
+                    end_index=10,
+                    url="https://example.test/fact",
+                )
+            ],
+        )
+    )
+    main = result(SimpleNamespace(text="Первый блок."), SimpleNamespace(text="Второй блок."))
+    llm = FakeLLM([public, main])
+    assistant = AssistantService(cfg, FakeMemory(), llm, FakeSummarization())  # type: ignore[arg-type]
+    answer = await assistant.prepare_answer(
+        123,
+        "Проверь по официальным источникам скорость света.",
+        reply_context="Extra private context",
+        budget=RequestBudget.start(cfg),
+    )
+    assert [search for _, search in llm.calls] == [True, False]
+    assert answer.text.endswith("Проверено. [(example.test)](https://example.test/fact)")
+    (citation,) = answer.evidence.citations
+    assert citation.block_index == 2
+    assert (citation.start_index, citation.end_index, citation.text) == (0, 10, "Проверено.")
 
 
 async def test_answer_uses_web_search_first_for_low_confidence_marker() -> None:

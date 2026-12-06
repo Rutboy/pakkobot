@@ -1,9 +1,46 @@
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+from aiogram.types import InlineKeyboardButton
+
 from pakko.config import Settings
 from pakko.memory.repository import AnswerLink, SQLiteMemoryRepository
-from pakko.telegram.actions import send_sources
+from pakko.telegram.actions import action_keyboard, inline_button, send_sources
+
+
+def test_keyboard_groups_actions_and_highlights_only_the_selected_rating():
+    link = SimpleNamespace(
+        link_id="aa" * 16,
+        actions=("sources", "more", "recheck", "helpful", "error", "no_search"),
+        sources=(("One", "https://example.test/"),),
+    )
+    expected = [
+        [("📚 Источники (1)", "primary")],
+        [("Подробнее", None)],
+        [("🔄 Перепроверить", None)],
+        [("👍 Полезно", None), ("👎 Есть ошибка", None)],
+    ]
+    for rating, selected in (
+        (None, expected[-1]),
+        ("helpful", [("✓ Полезно", "success"), ("👎 Есть ошибка", None)]),
+        ("error", [("👍 Полезно", None), ("✓ Есть ошибка", "danger")]),
+    ):
+        keyboard = action_keyboard(link, "ru", rating=rating)
+        assert [
+            [(button.text, button.style) for button in row] for row in keyboard.inline_keyboard
+        ] == [*expected[:-1], selected]
+        assert all(
+            1 <= len(button.callback_data.encode()) <= 64
+            for row in keyboard.inline_keyboard
+            for button in row
+        )
+
+
+def test_older_sdk_uses_neutral_buttons_with_selected_label(monkeypatch):
+    monkeypatch.delitem(InlineKeyboardButton.model_fields, "style")
+    button = inline_button("✓ Helpful", "a:helpful:answer", style="success")
+    assert button.text == "✓ Helpful"
+    assert "style" not in button.model_dump(exclude_none=True)
 
 
 async def test_answer_actions_expire_on_clear_and_claim_only_once(tmp_path):

@@ -20,16 +20,6 @@ from pakko.telegram.status import RequestStatus
 logger = logging.getLogger(__name__)
 
 
-async def _delete_message_safely(message: Message | None, budget: RequestBudget) -> None:
-    if message is None or budget.remaining() <= 0:
-        return
-    try:
-        async with budget.timeout(cap=0.5):
-            await message.delete()
-    except (TimeoutError, TelegramAPIError) as exc:
-        logger.debug("status_delete_failed error=%s", type(exc).__name__)
-
-
 async def _answer_chunk_safely(
     message: Message,
     chunk: TelegramChunk,
@@ -136,7 +126,11 @@ async def _deliver(
     history_reserve = min(1.0, budget.remaining() / 4)
     try:
         rich_sent = False
-        if settings.telegram_rich_messages and (conversation is None or conversation.rich):
+        if (
+            settings.telegram_rich_messages
+            and (conversation is None or conversation.rich)
+            and (progress is None or not progress.sent_text_draft)
+        ):
             rich_sent = await _try_rich_delivery(
                 message,
                 reply,

@@ -56,7 +56,7 @@ from pakko.telegram.attachments import (
     _download_file_bytes,
 )
 from pakko.telegram.commands import register_commands
-from pakko.telegram.delivery import _delete_message_safely, _deliver, _notify
+from pakko.telegram.delivery import _deliver, _notify
 from pakko.telegram.localization import profile_language, ui
 from pakko.telegram.status import ActiveRequests, RequestStatus, StatusThrottle
 from pakko.telegram.triggers import (
@@ -662,7 +662,7 @@ def build_router(
                 raise
             logger.info("request_cancelled_ms=%.0f", (monotonic() - request.cancelled_at) * 1000)
             if progress is not None:
-                await progress.stop()
+                await progress.quiesce()
             if not request.quiet:
                 await _notify(
                     message,
@@ -672,15 +672,18 @@ def build_router(
                 )
         except Exception as exc:
             logger.warning("request_failed error=%s", type(exc).__name__)
+            if progress is not None:
+                await progress.quiesce()
             await _notify(message, _error_text(exc, lang), budget, reply_parameters)
         finally:
-            if progress is not None:
-                await progress.stop()
-                await _delete_message_safely(progress.status_message, budget)
-            if request is not None:
-                active.remove(request)
-            logger.info("request_total_ms=%.0f", (monotonic() - started) * 1000)
-            request_id.reset(token)
+            try:
+                if progress is not None:
+                    await progress.finish()
+            finally:
+                if request is not None:
+                    active.remove(request)
+                logger.info("request_total_ms=%.0f", (monotonic() - started) * 1000)
+                request_id.reset(token)
 
     @router.message()
     async def unsupported_message(message: Message) -> None:
@@ -843,7 +846,7 @@ async def _process_message(
     if not await repository.conversation_is_current(conversation):
         return
     budget.report(Stage.READY)
-    await progress.stop()
+    await progress.quiesce()
     delivery_start = monotonic()
     try:
         await _deliver(

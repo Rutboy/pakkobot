@@ -1,12 +1,15 @@
+import asyncio
 import logging
 import re
 from collections.abc import Awaitable, Callable
 from html import escape
+from sqlite3 import Error as SQLiteError
 from urllib.parse import urlsplit
 from uuid import uuid4
+from weakref import WeakValueDictionary
 
 from aiogram import Router
-from aiogram.exceptions import TelegramAPIError
+from aiogram.exceptions import ClientDecodeError, TelegramAPIError, TelegramBadRequest
 from aiogram.filters import Command
 from aiogram.types import (
     CallbackQuery,
@@ -34,6 +37,13 @@ LABELS = {
     "helpful": ("Полезно", "Helpful"),
     "error": ("Есть ошибка", "There’s an error"),
 }
+ACTION_ROWS = (
+    ("sources", "consulted"),
+    ("more", "shorter"),
+    ("recheck",),
+    ("helpful", "error"),
+)
+ICONS = {"sources": "📚", "recheck": "🔄", "helpful": "👍", "error": "👎"}
 FOLLOW_UP = {
     "more": "Дополни предыдущий ответ существенными деталями. Соблюдай исходные ограничения.",
     "shorter": "Сократи предыдущий ответ без веб-поиска. Сохрани ключевые выводы и оговорки.",
@@ -59,16 +69,16 @@ def build_link(
         or not assessment.technically_complete
     ):
         return None
-    sources = tuple(
-        (source.title or source.domain, source.url)
+    cited = {
+        url: source.title or source.domain
         for source in answer.evidence.sources
-        if source_url(source.url) and len(source.url) <= 2048
-    )[:20]
-    cited_urls = {url for _, url in sources}
+        if (url := source_url(source.url)) and len(url) <= 2048
+    }
+    sources = tuple((title, url) for url, title in cited.items())
     consulted = tuple(
         (source.title or source.domain, source.url)
         for source in answer.evidence.consulted_sources
-        if source.url not in cited_urls and source_url(source.url) and len(source.url) <= 2048
+        if (url := source_url(source.url)) and url not in cited and len(url) <= 2048
     )[:20]
     actions = []
     if settings.enable_answer_actions:
@@ -110,18 +120,38 @@ def build_link(
     )
 
 
-def action_keyboard(link: AnswerLink, language: str) -> InlineKeyboardMarkup:
-    buttons = []
-    for name in link.actions:
-        if name not in LABELS:
-            continue
-        label = ui(language, *LABELS[name])
-        if name == "sources":
-            label += f" ({len(link.sources)})"
-        buttons.append(InlineKeyboardButton(text=label, callback_data=f"a:{name}:{link.link_id}"))
-    return InlineKeyboardMarkup(
-        inline_keyboard=[buttons[i : i + 2] for i in range(0, len(buttons), 2)]
-    )
+def inline_button(
+    text: str, callback_data: str, *, style: str | None = None
+) -> InlineKeyboardButton:
+    if style and "style" in InlineKeyboardButton.model_fields:
+        return InlineKeyboardButton(text=text, callback_data=callback_data, style=style)
+    return InlineKeyboardButton(text=text, callback_data=callback_data)
+
+
+def action_keyboard(
+    link: AnswerLink | LinkedAnswer, language: str, *, rating: str | None = None
+) -> InlineKeyboardMarkup:
+    rows = []
+    for group in ACTION_ROWS:
+        row = []
+        for name in group:
+            if name not in link.actions:
+                continue
+            label = ui(language, *LABELS[name])
+            icon = ICONS.get(name)
+            style = None
+            if name == "sources":
+                label += f" ({len(link.sources)})"
+                style = "primary"
+            elif name == rating and name in {"helpful", "error"}:
+                icon = "✓"
+                style = "success" if name == "helpful" else "danger"
+            if icon:
+                label = f"{icon} {label}"
+            row.append(inline_button(label, f"a:{name}:{link.link_id}", style=style))
+        if row:
+            rows.append(row)
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 async def send_sources(
@@ -185,6 +215,10 @@ def register_actions(
     allowed_user: Callable[[CallbackQuery], bool],
     follow_up: Callable[[Message, int, str, LinkedAnswer], Awaitable[None]],
 ) -> None:
+    # Keep the write, read and edit ordered for each private answer, including
+    # when Telegram is slow to apply an earlier edit.
+    feedback_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
+
     @router.message(Command("sources"))
     async def sources(message: Message) -> None:
         route = await conversation_for(message, None)
@@ -208,25 +242,64 @@ def register_actions(
             await query.answer()
             return
         name, link_id = match.groups()
+        if message.chat.type == "private" and name in {"helpful", "error"}:
+            async with feedback_locks.setdefault(link_id, asyncio.Lock()):
+                await handle_action(query, message, name, link_id)
+        else:
+            await handle_action(query, message, name, link_id)
+
+    async def handle_action(
+        query: CallbackQuery, message: Message, name: str, link_id: str
+    ) -> None:
         user_id = query.from_user.id
-        route = await conversation_for(message, user_id)
+        try:
+            route = await conversation_for(message, user_id)
+        except SQLiteError as exc:
+            logger.warning("answer_action_lookup_failed error=%s", type(exc).__name__)
+            lang = profile_language(query.from_user.language_code, settings.default_ui_language)
+            await query.answer(ui(lang, "Действие недоступно.", "This action is unavailable."))
+            return
         lang = route.language or profile_language(
             query.from_user.language_code,
             settings.default_ui_language,
         )
         unavailable = ui(lang, "Действие больше недоступно.", "This action is no longer available.")
         if name in {"helpful", "error"}:
-            rated = settings.enable_feedback and await repository.rate_answer(
-                link_id,
-                user_id,
-                name,
-                address=(message.chat.id, message.message_thread_id or 0, message.message_id),
-            )
+            if not settings.enable_feedback:
+                await query.answer(unavailable)
+                return
+            address = (message.chat.id, message.message_thread_id or 0, message.message_id)
+            rated = False
+            try:
+                private = message.chat.type == "private"
+                if not private or not route.private:
+                    rated = await repository.rate_answer(link_id, user_id, name, address=address)
+                if rated and private:
+                    linked = await repository.answer_link(
+                        route.context_id,
+                        user_id,
+                        link_id=link_id,
+                        message_id=message.message_id,
+                    )
+                    if linked and linked.rating and await repository.conversation_is_current(route):
+                        async with asyncio.timeout(1):
+                            await message.edit_reply_markup(
+                                reply_markup=action_keyboard(linked, lang, rating=linked.rating)
+                            )
+            except (SQLiteError, TimeoutError, TelegramAPIError, ClientDecodeError) as exc:
+                if not (
+                    isinstance(exc, TelegramBadRequest) and "message is not modified" in exc.message
+                ):
+                    logger.info("answer_feedback_update_failed error=%s", type(exc).__name__)
+                if not rated:
+                    unavailable = ui(
+                        lang, "Не удалось сохранить оценку.", "Could not save feedback."
+                    )
+            if rated:
+                logger.info("answer_feedback rating=%s", name)
             await query.answer(
                 ui(lang, "Оценка сохранена.", "Feedback saved.") if rated else unavailable
             )
-            if rated:
-                logger.info("answer_feedback rating=%s", name)
             return
         link = (
             await repository.answer_link(
@@ -238,7 +311,9 @@ def register_actions(
         if link is None or name not in link.actions:
             await query.answer(unavailable)
             return
-        await query.answer()
+        await query.answer(
+            ui(lang, "Действие запрошено.", "Action requested.") if name in FOLLOW_UP else None
+        )
         logger.info("answer_action kind=%s", name)
         if name in {"sources", "consulted"}:
             await send_sources(

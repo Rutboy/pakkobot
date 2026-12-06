@@ -1,14 +1,14 @@
 from pakko.request import Stage
 
 STAGES = {
-    Stage.QUEUED: ("Запрос в очереди…", "Waiting in the queue…"),
-    Stage.IMAGE: ("Анализирую изображение…", "Analyzing the image…"),
-    Stage.DOCUMENT: ("Изучаю документ…", "Reading the document…"),
-    Stage.TRANSCRIPTION: ("Распознаю голосовое сообщение…", "Transcribing the voice message…"),
-    Stage.SEARCH: ("Ищу информацию…", "Searching the web…"),
-    Stage.GENERATION: ("Готовлю ответ…", "Preparing the answer…"),
-    Stage.VERIFICATION: ("Проверяю существенные выводы…", "Checking the main conclusions…"),
-    Stage.REVISION: ("Уточняю ответ…", "Revising the answer…"),
+    Stage.QUEUED: ("Запрос в очереди", "Waiting in the queue"),
+    Stage.IMAGE: ("Анализирую изображение", "Analyzing the image"),
+    Stage.DOCUMENT: ("Изучаю документ", "Reading the document"),
+    Stage.TRANSCRIPTION: ("Распознаю голосовое сообщение", "Transcribing the voice message"),
+    Stage.SEARCH: ("Ищу информацию", "Searching the web"),
+    Stage.GENERATION: ("Готовлю ответ", "Preparing the answer"),
+    Stage.VERIFICATION: ("Проверяю существенные выводы", "Checking the main conclusions"),
+    Stage.REVISION: ("Уточняю ответ", "Revising the answer"),
 }
 
 
