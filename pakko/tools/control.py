@@ -163,6 +163,21 @@ class ControlInterpretation(ControlPlan):
     answer_requires_actions: bool
 
 
+class PublicSearchParameter(Arguments):
+    kind: Literal["topic", "scope", "focus", "period", "detail"]
+    turn: int = Field(ge=0)
+    text: str = Field(min_length=1, max_length=160)
+
+
+class PublicSearchDecision(Arguments):
+    mode: Literal["independent", "new_search", "reuse", "search", "restricted"]
+    parameters: list[PublicSearchParameter] = Field(max_length=12)
+
+
+class ContextualControlInterpretation(ControlInterpretation):
+    public_search: PublicSearchDecision
+
+
 CONTROL_ACTIONS = ToolRegistry(
     (),
     actions={

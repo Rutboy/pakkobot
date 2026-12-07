@@ -31,7 +31,7 @@ from pydantic import ValidationError
 
 from pakko.analytics import ProductEvent
 from pakko.assistant import AssistantService
-from pakko.assistant.service import PreparedAnswer
+from pakko.assistant.service import PreparedAnswer, PublicSearchContext
 from pakko.capabilities import CAPABILITY_LABELS, visible_capabilities
 from pakko.config import Settings
 from pakko.control import PendingOperationManager, PendingState, PreferenceService
@@ -111,11 +111,13 @@ from pakko.telegram.voice import voice_duration
 from pakko.tools.control import (
     SHOW_CAPABILITIES,
     AnswerIntent,
+    ContextualControlInterpretation,
     ControlPlan,
     ConversationIntent,
     MemoryIntent,
     PendingInput,
     PreferenceIntent,
+    PublicSearchDecision,
     SettingsIntent,
 )
 from pakko.tools.registry import CAPABILITY_QUESTION, describe_capabilities
@@ -1217,6 +1219,8 @@ def build_router(
                     and not (message.document or message.photo or message.voice)
                 )
                 control_unavailable = False
+                public_context = None
+                public_decision = None
                 if direct_task_text:
 
                     async def resolve_target(
@@ -1230,7 +1234,8 @@ def build_router(
                         leading_only=True,
                     )
                     instruction = direct_instruction(direct_text)
-                    if ABOUT_PREVIOUS_REPLY.fullmatch(instruction):
+                    explains_reply = bool(ABOUT_PREVIOUS_REPLY.fullmatch(instruction))
+                    if explains_reply:
                         instruction = ""
                     active_operation = pending.get(conversation.context_id)
                     if active_operation and (
@@ -1283,20 +1288,56 @@ def build_router(
                         if cached:
                             operation = ControlPlan(actions=[cached], answer="")
                         elif (
-                            instruction
-                            and not obvious_information_request(instruction)
+                            (instruction or explains_reply or original_reply is not None)
                             and budget.calls_left > 1
                             and budget.remaining() > 5
                         ):
+                            public_context = await assistant.public_search_context(
+                                conversation, user_id
+                            )
+                            if public_context is not None and (
+                                message.external_reply is not None
+                                or (
+                                    original_reply is not None
+                                    and (
+                                        not _is_reply_to_bot(
+                                            message, settings.telegram_bot_username
+                                        )
+                                        or not await repository.has_receipt(
+                                            conversation,
+                                            user_id,
+                                            original_reply.message_id,
+                                            settings,
+                                            assistant_message_id=public_context.previous_answer.id,
+                                        )
+                                    )
+                                )
+                            ):
+                                public_context = None
                             try:
                                 async with budget.timeout(cap=12, reserve=5):
-                                    proposed = await assistant.interpret_control(
-                                        instruction,
-                                        budget,
-                                        timezone=conversation.effective_timezone,
-                                        pending=operation_context(active_operation),
+                                    proposed = (
+                                        await assistant.interpret_control(
+                                            user_text
+                                            if public_context is not None
+                                            else instruction,
+                                            budget,
+                                            timezone=conversation.effective_timezone,
+                                            pending=operation_context(active_operation),
+                                            public_context=public_context,
+                                        )
+                                        if public_context is not None
+                                        or (
+                                            instruction
+                                            and not obvious_information_request(instruction)
+                                        )
+                                        else None
                                     )
-                                if proposed.intent != "answer":
+                                if isinstance(proposed, ContextualControlInterpretation) and (
+                                    proposed.intent == "answer" and not proposed.actions
+                                ):
+                                    public_decision = proposed.public_search
+                                if proposed is not None and proposed.intent != "answer":
                                     candidates = [
                                         (item, clause)
                                         for item, source in zip(
@@ -1341,6 +1382,7 @@ def build_router(
                             except (
                                 APIError,
                                 ModelResponseError,
+                                RequestLimitError,
                                 ValidationError,
                                 TimeoutError,
                             ) as exc:
@@ -1614,6 +1656,8 @@ def build_router(
                         language=lang,
                         action=action,
                         request_instructions=capabilities,
+                        public_context=public_context,
+                        public_decision=public_decision,
                     )
         except asyncio.CancelledError:
             if request is None or request.cancelled_at is None:
@@ -1707,6 +1751,8 @@ async def _process_message(
     language: str,
     request_instructions: str = "",
     action: tuple[str, LinkedAnswer] | None = None,
+    public_context: PublicSearchContext | None = None,
+    public_decision: PublicSearchDecision | None = None,
 ) -> None:
     if any(part.photo for part in batch):
         budget.report(Stage.IMAGE)
@@ -1825,11 +1871,17 @@ async def _process_message(
         conversation=prompt_conversation,
         personal_message_id=message.message_id if verified_private_text else None,
         request_instructions=request_instructions,
+        public_context=public_context,
+        public_decision=public_decision,
         allow_public_search_context=(
             not action
             and len(batch) == 1
             and has_direct_text(message)
-            and (message.text or "").strip() == user_text.strip()
+            and (message.from_user is not None and message.sender_chat is None)
+            and message.external_reply is None
+            and (message.reply_to_message is None or public_context is not None)
+            and strip_bot_addressing(message.text or "", settings.telegram_bot_username)
+            == user_text
         ),
     )
     if action and action[0] == "shorter" and action[1].sources and prepared.user_text:

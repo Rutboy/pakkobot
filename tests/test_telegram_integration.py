@@ -1,4 +1,5 @@
 import asyncio
+import json
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from sqlite3 import OperationalError
@@ -6,6 +7,7 @@ from struct import pack
 from unittest.mock import AsyncMock, patch
 
 import aiosqlite
+import httpx2
 import pytest
 from aiogram import Bot, Dispatcher
 from aiogram.exceptions import (
@@ -36,6 +38,7 @@ from aiogram.types import (
     User,
     Voice,
 )
+from openai import AsyncOpenAI
 
 from pakko.assistant import AssistantService
 from pakko.config import Settings
@@ -44,9 +47,208 @@ from pakko.llm.client import LLMResult, LLMUsage, OpenAIResponsesClient
 from pakko.memory import MemoryService, SQLiteMemoryRepository
 from pakko.memory.repository import AnswerLink, DeliveryReceipt
 from pakko.request import RequestSlots, Stage
+from pakko.search.decision import SearchPolicy
 from pakko.summarization import SummarizationService
 from pakko.telegram.handlers import build_router
 from pakko.tools.control import ControlInterpretation
+
+
+@pytest.mark.parametrize("telegram_reply", [False, True])
+async def test_real_news_dialog_preserves_scope_and_resolves_weekend(
+    runtime, monkeypatch, telegram_reply
+):
+    bot, _, _, repository = runtime
+    now = datetime(2026, 12, 7, 12, tzinfo=UTC)
+
+    class FrozenDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now.astimezone(tz) if tz else now.replace(tzinfo=None)
+
+    monkeypatch.setattr("pakko.assistant.service.datetime", FrozenDateTime)
+    monkeypatch.setattr("pakko.memory.service.datetime", FrozenDateTime)
+    monkeypatch.setattr("pakko.telegram.handlers.datetime", FrozenDateTime)
+    monkeypatch.setattr(repository, "_now", lambda: now)
+    transport_messages = []
+    search_calls = []
+    routed_requests = []
+    first = (
+        "Пакко, собери дайджест новостей про ИИ за последние 3 дня. "
+        "Давай без хуйни только. Только самое главное"
+    )
+    second = "А по релизам новых моделей что?"
+    third = "Ты чо еблан? За выходные какие релизы были?"
+
+    def interpret(raw, schema):
+        data = dict(
+            actions=[], answer=raw, intent="answer", requests=[], answer_requires_actions=False
+        )
+        if raw in (second, third) and schema == "ContextualControlInterpretation":
+            period_turn, period = (0, "последние 3 дня") if raw == second else (2, "За выходные")
+            data["public_search"] = {
+                "mode": "search",
+                "parameters": [
+                    {"kind": "topic", "turn": 0, "text": "ИИ"},
+                    {"kind": "focus", "turn": 1, "text": "релизам новых моделей"},
+                    {"kind": "detail", "turn": 0, "text": "Только самое главное"},
+                    {"kind": "period", "turn": period_turn, "text": period},
+                ],
+            }
+        return json.dumps(data, ensure_ascii=False)
+
+    def responses(request):
+        assert request.method == "POST" and request.url.path == "/v1/responses"
+        body = json.loads(request.content)
+        messages = body["input"]
+        output = []
+        annotations = []
+        if schema := body.get("text", {}).get("format", {}).get("name"):
+            raw = messages[-1]["content"]
+            routed_requests.append(raw)
+            content = interpret(raw, schema)
+        else:
+            assert body["tool_choice"] == SearchPolicy.REQUIRED
+            assert [tool["type"] for tool in body["tools"]] == ["web_search"]
+            search_calls.append(messages)
+            output.append(
+                {
+                    "id": "ws_test",
+                    "type": "web_search_call",
+                    "status": "completed",
+                    "action": {"type": "search", "queries": ["AI model release dates"]},
+                }
+            )
+            content = "Подтверждённых релизов нет. ANSWER_CANARY_42"
+            annotations.append(
+                {
+                    "type": "url_citation",
+                    "start_index": 0,
+                    "end_index": 26,
+                    "url": "https://example.test/releases",
+                    "title": "Release notes",
+                }
+            )
+        output.append(
+            {
+                "id": "msg_test",
+                "type": "message",
+                "role": "assistant",
+                "status": "completed",
+                "content": [{"type": "output_text", "text": content, "annotations": annotations}],
+            }
+        )
+        return httpx2.Response(
+            200,
+            json={
+                "id": "resp_test",
+                "object": "response",
+                "created_at": now.timestamp(),
+                "status": "completed",
+                "model": body["model"],
+                "output": output,
+                "usage": {"input_tokens": 30, "output_tokens": 20, "total_tokens": 50},
+            },
+        )
+
+    async def telegram(current_bot, method, **kwargs):
+        if isinstance(method, SendMessage):
+            delivered = Message(
+                message_id=100 + len(transport_messages),
+                date=now,
+                chat=Chat(id=1, type="private"),
+                from_user=User(id=bot.id, first_name="Pakko", is_bot=True, username="pakkkobot"),
+                text=method.text,
+            ).as_(current_bot)
+            transport_messages.append(delivered)
+            return delivered
+        return True
+
+    settings = Settings(
+        _env_file=None,
+        telegram_bot_token="123456:placeholder",
+        openai_api_key="placeholder",
+        enable_answer_verification=False,
+        telegram_streaming_mode="off",
+        openai_request_retries=0,
+    )
+    transport = httpx2.MockTransport(responses)
+    async with AsyncOpenAI(
+        api_key="placeholder",
+        base_url="https://provider.test/v1",
+        max_retries=0,
+        http_client=httpx2.AsyncClient(transport=transport, trust_env=False),
+    ) as sdk:
+        with patch("pakko.llm.client.AsyncOpenAI", return_value=sdk):
+            llm = OpenAIResponsesClient(settings)
+        summary = SummarizationService(settings, repository, llm)
+        assistant = AssistantService(settings, MemoryService(settings, repository), llm, summary)
+        dispatcher = Dispatcher()
+        dispatcher.include_router(
+            build_router(settings, assistant, repository, RequestSlots(settings))
+        )
+        with patch.object(bot.session, "make_request", telegram):
+            for index, content in enumerate((first, second, third), 1):
+                update = message_update(index, content, message_id=10 + index)
+                if telegram_reply and index > 1:
+                    reply = update.message.model_copy(
+                        update={"reply_to_message": transport_messages[-1]}
+                    )
+                    update = update.model_copy(update={"message": reply})
+                await dispatcher.feed_update(bot, update)
+                route = await repository.conversation(1, None, None, legacy_private=True)
+                records = await repository.list_messages(route.context_id)
+                assert len(records) == index * 2
+                assert records[-2].public_search_owner == 1
+                assert "https://example.test/releases" in transport_messages[-1].text
+
+    assert len(search_calls) == 3
+    followup, weekend = [json.loads(call[-1]["content"]) for call in search_calls[1:]]
+    assert followup["date_range"] == {"from": "2026-12-05", "through": "2026-12-07"}
+    assert weekend["date_range"] == {"from": "2026-12-05", "through": "2026-12-06"}
+    for payload in (followup, weekend):
+        assert payload["parameters"] == {
+            "topic": ["ИИ"],
+            "focus": ["релизам новых моделей"],
+            "detail": ["Только самое главное"],
+        }
+    assert all("еблан" not in str(call) for call in search_calls)
+    assert all("ANSWER_CANARY_42" not in str(call) for call in search_calls)
+    assert len(routed_requests) == 3
+    assert routed_requests[1:] == [second, third]
+
+
+async def test_reply_to_other_message_cannot_open_active_public_task(runtime):
+    bot, dispatcher, llm, repo = runtime
+    route = await repo.conversation(1, None, None, legacy_private=True)
+    context = await repo.get_context(route.context_id, 0)
+    assert await repo.append_exchange(
+        route.context_id,
+        "Новости о моделях ИИ",
+        "Дайджест.",
+        context.generation,
+        receipt=DeliveryReceipt(1, (100,)),
+        public_search_owner=1,
+    )
+    update = message_update(text="А что у китайцев?")
+    wrong_reply = Message(
+        message_id=200,
+        date=datetime.now(UTC),
+        chat=update.message.chat,
+        from_user=User(id=bot.id, first_name="Pakko", is_bot=True),
+        text="OTHER_ANSWER_CANARY",
+    )
+    update = update.model_copy(
+        update={
+            "message": update.message.model_copy(update={"reply_to_message": wrong_reply}),
+        }
+    )
+    llm.create_response.return_value = LLMResult("Уточните тему.", LLMUsage(), "test")
+    with patch.object(bot.session, "make_request", AsyncMock(return_value=True)):
+        await dispatcher.feed_update(bot, update)
+    llm.structured_response.assert_awaited_once()
+    assert llm.structured_response.await_args.args[1] is ControlInterpretation
+    llm.create_response.assert_awaited_once()
+    assert llm.create_response.await_args.kwargs["use_web_search"] is False
 
 
 @pytest.fixture
