@@ -31,8 +31,11 @@ CONVERSATIONAL_CONTROL_PROMPT = (
     "remember a fact does not consent to changing memory mode. For operations on a record, use "
     "its topic or recognizable words in target and put the revised full fact in value. "
     "For profession the topic is profession; do not assume a profession's name. "
-    "Return no actions for ordinary "
-    "questions. Never claim an operation happened. The application executes and reports it."
+    "Return no actions for ordinary questions and one-off answers such as a news digest for "
+    "the past 24 hours. Treat the requested coverage period as a constraint on the answer. "
+    "Reserve scheduled tasks for requested future delivery and the research action for explicit "
+    "requests to research a topic in depth. Never claim an operation happened. The application "
+    "executes and reports it."
 )
 
 

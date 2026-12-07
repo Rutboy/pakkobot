@@ -53,6 +53,13 @@ _INFORMATION_QUESTION = re.compile(
     r"how (?:is|are|does)|why|what does|what is (?!my\b|our\b|your\b|the current\b))\b",
     re.I,
 )
+_RESEARCH_REQUEST = re.compile(
+    r"\bисследуй(?:те)?\b|\b(?:проведи|сделай|запусти)(?:те)? "
+    r"(?:(?:глубокое|углубл[её]нное) )?исследование\b|"
+    r"^deep research\b|\b(?:conduct|do|run|start) (?:a )?deep research\b|"
+    r"\bresearch (?:this|further|in depth)\b",
+    re.I,
+)
 _NEGATED_WRITE = re.compile(
     r"\b(?:не\s+(?:(?:надо|нужно)\s+)?(?:включа\w*|выключа\w*|отключа\w*|"
     r"разреша\w*|запреща\w*|меня\w*|удаля\w*|очища\w*|сбрасыва\w*|"
@@ -394,18 +401,14 @@ def operation_refusal(
     | AnswerIntent
     | TaskIntent
     | PendingInput,
-) -> Literal["incompatible", "one_turn"] | None:
+) -> Literal["incompatible", "ordinary_answer"] | None:
     """Reject explicit contradictions without requiring a trigger for a write."""
     if isinstance(action, AnswerIntent):
-        if action.operation == "research" and (
-            _READ_ONLY.match(text)
-            or not re.search(
-                r"исследуй|исследован\w*|deep research|research (?:this|further|in depth)",
-                text,
-                re.I,
-            )
-        ):
-            return "incompatible"
+        if action.operation == "research":
+            if not _RESEARCH_REQUEST.search(text):
+                return "ordinary_answer"
+            if _READ_ONLY.match(text):
+                return "incompatible"
         return None
     if isinstance(action, SettingsIntent) and action.operation == "get_settings":
         return None
@@ -449,7 +452,7 @@ def operation_refusal(
         return "incompatible"
     if isinstance(action, PreferenceIntent):
         if action.operation in {"set_search", "set_detail"} and _SINGLE_RESPONSE.search(text):
-            return "one_turn"
+            return "ordinary_answer"
         if action.scope == "user" and _LOCAL_SCOPE.search(text):
             return "incompatible"
         if action.operation == "set_timezone":

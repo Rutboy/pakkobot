@@ -25,6 +25,7 @@ from pakko.llm.client import LLMResult, LLMUsage, ModelResponseError, OpenAIResp
 from pakko.memory.repository import AnswerLink, SQLiteMemoryRepository
 from pakko.memory.service import MemoryService
 from pakko.request import RequestSlots
+from pakko.research import ResearchService
 from pakko.scheduling import ReminderService
 from pakko.search.decision import SearchPolicy
 from pakko.summarization.service import SummarizationService
@@ -188,6 +189,55 @@ async def test_invalid_control_response_does_not_stop_ordinary_answer(chat):
     llm.structured_response.side_effect = ModelResponseError("Incomplete control response")
     assert "Ответ" in (await say("Расскажи о причине приливов."))
     assert await repository.user_preferences(5) == (None, None)
+
+
+@pytest.mark.parametrize(
+    "chat", [{"enable_deep_research": True, "enable_answer_verification": False}], indirect=True
+)
+@pytest.mark.parametrize(
+    "phrase",
+    [
+        "Собери дайджест новостей об ИИ за последние сутки",
+        "Собери новости об исследованиях ИИ за последние сутки",
+        "Put together an AI news digest for the last 24 hours.",
+        "Can you tell me the AI news from the last 24 hours?",
+    ],
+)
+async def test_one_off_news_digest_falls_back_to_regular_web_search(chat, phrase):
+    say, repository, llm, scheduler, _ = chat
+    plan(llm, {"operation": "research", "query": phrase})
+    llm.create_response.return_value = LLMResult("Дайджест готов.", LLMUsage(), "model")
+
+    replies = await say(phrase)
+
+    assert replies == ["Дайджест готов."]
+    llm.create_response.assert_awaited_once()
+    request = llm.create_response.await_args.kwargs
+    assert request["search_policy"] is SearchPolicy.REQUIRED
+    assert not request["budget"].research
+    route = await repository.conversation(5, None, None)
+    assert [row.content for row in await repository.list_messages(route.context_id)] == [
+        phrase,
+        "Дайджест готов.",
+    ]
+    assert not await scheduler.list_reminders(5)
+
+
+@pytest.mark.parametrize("chat", [{"enable_deep_research": True}], indirect=True)
+async def test_explicit_research_keeps_the_research_route(chat):
+    say, _, llm, _, _ = chat
+    question = "Сравни публикации о водороде"
+    plan(llm, {"operation": "research", "query": question})
+    result = LLMResult("Исследование готово.", LLMUsage(), "model")
+    with patch.object(ResearchService, "run", AsyncMock(return_value=result)) as run:
+        replies = await say(f"Проведи глубокое исследование. {question}")
+
+    assert "Исследование готово." in replies
+    run.assert_awaited_once()
+    _, budget = run.await_args.args
+    assert run.await_args.args[0] == question
+    assert budget.research
+    llm.create_response.assert_not_awaited()
 
 
 async def test_semantic_timezone_followup_uses_original_reminder(chat):
