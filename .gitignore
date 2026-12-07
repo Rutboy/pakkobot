@@ -179,6 +179,7 @@ venv.bak/
 !/docs/conversational-control.md
 !/docs/conversational-control-audit.md
 !/docs/core-cleanup.md
+!/docs/integrated-release-validation.md
 !/docs/validation.md
 !/docs/release-candidate.md
 
