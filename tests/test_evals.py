@@ -1,6 +1,10 @@
 from collections import Counter
 
+import pytest
+
+from evals.blind import compare_reports
 from evals.run import BenchmarkSettings, aggregate, load_scenarios, matches
+from pakko.config import Settings, removed_env_keys
 
 
 def test_scenario_inventory_and_splits():
@@ -33,9 +37,43 @@ def test_deterministic_checks():
 
 
 def test_benchmark_settings_ignore_app_env(monkeypatch):
-    monkeypatch.setenv("SEARCH_STRATEGY", "always")
+    monkeypatch.setenv("ENABLE_WEB_SEARCH", "false")
     settings = BenchmarkSettings(telegram_bot_token="123:test", openai_api_key="test")
-    assert settings.search_strategy == "adaptive"
+    assert settings.enable_web_search
+
+
+def test_obsolete_settings_report_only_names_and_allow_startup(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / ".env").write_text(
+        "search_strategy=always\nENABLE_ANSWER_VERIFICATION=false\n", encoding="utf-8"
+    )
+    monkeypatch.setenv("PROMPT_VERSION", "removed-value")
+    settings = Settings(telegram_bot_token="123:test", openai_api_key="test")
+    assert {"PROMPT_VERSION", "SEARCH_STRATEGY"} <= set(removed_env_keys())
+    assert not settings.enable_answer_verification
+
+
+def test_compare_reports_keeps_independent_runs_with_the_same_label():
+    current = {
+        "mode": "live",
+        "scenarios": [{"id": "test", "criterion": "Count the rows."}],
+        "runs": {"current": {"rows": [{"id": "test", "text": "2"}]}},
+    }
+    previous = {**current, "runs": {"current": {"rows": [{"id": "test", "text": "1"}]}}}
+    report = compare_reports(current, [previous])
+    assert report["runs"]["current"]["rows"][0]["text"] == "2"
+    assert report["runs"]["reference-1/current"]["rows"][0]["text"] == "1"
+
+
+def test_compare_reports_rejects_mismatched_cases():
+    current = {
+        "mode": "live",
+        "scenarios": [{"id": "test"}, {"id": "another"}],
+        "runs": {"current": {"rows": [{"id": "test"}, {"id": "another"}]}},
+    }
+    truncated = {**current, "runs": {"current": {"rows": [{"id": "test"}]}}}
+    with pytest.raises(ValueError, match="same evaluated cases"):
+        compare_reports(current, [truncated])
 
 
 def test_critical_judge_result_cannot_count_as_success():

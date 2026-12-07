@@ -36,6 +36,24 @@ def _digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def compare_reports(current, references):
+    cases = {case["id"]: case for case in current["scenarios"]}
+    runs = dict(current["runs"])
+    for index, reference in enumerate(references, 1):
+        if current["mode"] != reference["mode"]:
+            raise ValueError("Reports must use the same evaluation mode")
+        previous = {case["id"]: case for case in reference["scenarios"]}
+        if cases != previous:
+            raise ValueError("Reports must contain matching versions of the same scenarios")
+        runs.update({f"reference-{index}/{name}": run for name, run in reference["runs"].items()})
+    evaluated = {
+        frozenset(row["id"] for row in run["rows"] if not row.get("stub")) for run in runs.values()
+    }
+    if len(evaluated) != 1:
+        raise ValueError("Reports must contain the same evaluated cases")
+    return {**current, "runs": runs}
+
+
 def export_packet(report, output):
     rows = {
         profile: {row["id"]: row for row in run["rows"] if not row.get("stub")}
@@ -104,7 +122,8 @@ def reveal(output):
         saved["packet_sha256"] != _digest(output / "blind-packet.json")
     ):
         raise ValueError("Blind packet and locked scores do not match")
-    report = _read(output / "report.json")
+    comparison = output / "blind-report.json"
+    report = _read(comparison if comparison.exists() else output / "report.json")
     blind_case = {
         case["id"]: case["answers"] for case in _read(output / "blind-packet.json")["cases"]
     }
@@ -139,9 +158,17 @@ def main():
     parser.add_argument("action", choices=("export", "lock", "reveal"))
     parser.add_argument("directory", type=Path)
     parser.add_argument("--scores", type=Path)
+    parser.add_argument("--compare-report", type=Path, action="append", default=[])
     args = parser.parse_args()
+    if args.compare_report and args.action != "export":
+        parser.error("--compare-report applies to export")
     if args.action == "export":
-        export_packet(_read(args.directory / "report.json"), args.directory)
+        report = _read(args.directory / "report.json")
+        if args.compare_report:
+            report = compare_reports(report, [_read(path) for path in args.compare_report])
+        export_packet(report, args.directory)
+        if args.compare_report:
+            _write(args.directory / "blind-report.json", report)
     elif args.action == "lock":
         if not args.scores:
             parser.error("lock requires --scores")

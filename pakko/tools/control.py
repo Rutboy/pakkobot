@@ -188,23 +188,3 @@ CONTROL_ACTIONS = ToolRegistry(
         "document_info": "Show information about the most recent retained document.",
     },
 )
-
-CONTROL_FUNCTION_ARGUMENTS: dict[str, tuple[type[Arguments], str]] = {
-    "set_preference": (PreferenceIntent, "Change a personal or conversation preference."),
-    "manage_settings": (SettingsIntent, "Read or reset the user's or conversation's settings."),
-    "manage_memory": (MemoryIntent, "Read or manage the user's long-term memory."),
-    "manage_conversation": (ConversationIntent, "Manage or show status of the current dialogue."),
-    "use_saved_answer": (AnswerIntent, "Retrieve sources, export, or act on a prior answer."),
-    "manage_task": (TaskIntent, "Create, list, reschedule, pause, resume, or cancel a task."),
-}
-
-CONTROL_FUNCTIONS = [
-    {
-        "type": "function",
-        "name": name,
-        "description": description,
-        "parameters": arguments.model_json_schema(),
-        "strict": True,
-    }
-    for name, (arguments, description) in CONTROL_FUNCTION_ARGUMENTS.items()
-]

@@ -75,7 +75,7 @@ async def test_burst_drains_while_scheduled_generation_is_running(tmp_path):
             finally:
                 active -= 1
             text = "Interactive answer"
-        return LLMResult(text, LLMUsage(), settings.openai_model, [])
+        return LLMResult(text, LLMUsage(), settings.openai_model)
 
     llm.create_response.side_effect = generate
     summary = SummarizationService(settings, repo, llm)

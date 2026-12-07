@@ -30,7 +30,6 @@ class AnswerAssessment:
     invalid_annotations: int
     budget_exhausted: bool
     needs_more_research: bool
-    verification: "VerificationResult | None" = None
     review_calls: int = 0
     revision_accepted: bool = False
     review_seconds: float = 0
@@ -39,25 +38,6 @@ class AnswerAssessment:
     revision_cost_usd: float = 0
     consulted_count: int = 0
     search_state: str = "not_executed"
-
-
-class VerificationIssue(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    severity: Literal["minor", "major", "critical"]
-    category: Literal["safety", "factual", "logic", "coverage", "evidence", "constraints"]
-    description: str
-    suggested_fix: str
-
-
-class VerificationResult(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    verdict: Literal["pass", "revise", "insufficient_evidence"]
-    evidence_status: EvidenceStatus
-    semantic_complete: bool
-    issues: list[VerificationIssue]
-    needs_more_research: bool
 
 
 class DraftIssue(BaseModel):
@@ -91,7 +71,7 @@ def assess_result(
     search_failed: bool = False,
     budget_exhausted: bool = False,
 ) -> AnswerAssessment:
-    count = len(result.evidence.citations) or len(result.sources)
+    count = len(result.evidence.citations)
     requested = plan.search_policy == SearchPolicy.REQUIRED or plan.search_blocked
     return AnswerAssessment(
         evidence_status=(

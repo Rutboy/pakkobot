@@ -29,7 +29,6 @@ from pydantic import ValidationError
 
 from pakko.analytics import ProductEvent
 from pakko.assistant import AssistantService
-from pakko.assistant.service import CLEARED_NOTICE
 from pakko.capabilities import CAPABILITY_LABELS, visible_capabilities
 from pakko.config import Settings
 from pakko.control import PendingOperationManager, PendingState, PreferenceService
@@ -158,6 +157,7 @@ def operation_context(state: PendingState | None) -> dict[str, object] | None:
     return None
 
 
+CLEARED_NOTICE = "Контекст очищен. Начинаем новый диалог."
 _DIRECT_CONTEXT_CLEAR = {
     "сбрось контекст",
     "сбросить контекст",

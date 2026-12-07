@@ -205,7 +205,6 @@ class ResearchService:
                 "Не удалось собрать подтверждённые источники по этому вопросу.",
                 LLMUsage(),
                 settings.openai_model,
-                [],
                 status="incomplete",
             )
         budget.report(Stage.RESEARCH_REPORT)
@@ -241,7 +240,7 @@ class ResearchService:
                 )
         except OPTIONAL_ERRORS as exc:
             logger.info("research_synthesis_unavailable error=%s", type(exc).__name__)
-            result = LLMResult("", LLMUsage(), settings.openai_model, [], status="incomplete")
+            result = LLMResult("", LLMUsage(), settings.openai_model, status="incomplete")
         if result.status == "refused" or result.incomplete_reason == "content_filter":
             result.text = "Не удалось подготовить отчёт по этому запросу."
             return result

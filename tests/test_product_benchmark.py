@@ -36,7 +36,7 @@ async def store(tmp_path):
         openai_api_key="placeholder",
         database_path=tmp_path / "benchmark.db",
         enable_long_term_memory=True,
-        answer_verification="off",
+        enable_answer_verification=False,
     )
     repository = SQLiteMemoryRepository(settings.database_path)
     await repository.init()
@@ -86,7 +86,7 @@ async def test_personalization_context(store, mode, search, ttl, question, expec
         await repository.set_conversation_preference(route, "ttl_seconds", ttl)
     route = await repository.conversation(20, None, None, legacy_private=True)
     llm = AsyncMock(spec=OpenAIResponsesClient)
-    llm.create_response.return_value = LLMResult("Ответ", LLMUsage(), "model", [])
+    llm.create_response.return_value = LLMResult("Ответ", LLMUsage(), "model")
     memory = MemoryService(store.settings, repository)
     summary = SummarizationService(store.settings, repository, llm)
     assistant = AssistantService(store.settings, memory, llm, summary)

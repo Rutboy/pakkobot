@@ -70,6 +70,15 @@ def test_held_out_scenarios_are_separate_from_replayed_turns():
             assert "plan" not in turn
 
 
+def test_default_holdout_checks_confirmation_and_keeps_job_identity():
+    case = next(case for case in conversational.load_holdout() if case["id"] == "hold-038")
+    _, proposal, confirmation = case["turns"]
+    assert proposal["checks"]["draft"]["requires_confirmation"]
+    assert "jobs" not in proposal.get("change", {})
+    assert confirmation["checks"]["same_job_ids"]
+    assert confirmation["change"]["jobs"]
+
+
 def test_noop_reports_unexpected_state_change_even_if_reply_matches():
     result = conversational.assess_turn(
         {"search": "off", "jobs": []},

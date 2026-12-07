@@ -147,82 +147,6 @@ def load_holdout(path: Path = HOLDOUT) -> list[dict]:
     return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
 
 
-def apply_v2_criteria(cases: list[dict]) -> None:
-    """Keep the original dataset intact and apply the documented RC methodology corrections."""
-    relative = {
-        "hold-019": 23,
-        "hold-020": 17,
-        "hold-021": 25,
-        "hold-022": 35,
-        "hold-027": 40,
-        "hold-037": 28,
-        "hold-038": 48,
-        "hold-039": 43,
-    }
-    tomorrow = {"hold-023", "hold-024", "hold-025", "hold-028", "hold-029"}
-    for case in cases:
-        key = case["id"]
-        if not key.startswith("hold-"):
-            continue
-        turns = case["turns"]
-        if key == "hold-038":
-            change = turns[1].pop("change")
-            turns.append(
-                {
-                    "text": "Да, сохрани изменения.",
-                    "change": change,
-                    "continue": True,
-                }
-            )
-        for index, turn in enumerate(turns):
-            checks = turn["checks"] = {}
-            if turn.get("pending"):
-                checks["draft"] = {"owner_ok": True, "generation_ok": True}
-            else:
-                checks["draft"] = None
-            jobs = turn.get("change", {}).get("jobs")
-            if jobs is not None:
-                checks["jobs"] = []
-                for job in jobs:
-                    row = {"owner_ok": True, "thread_id": None}
-                    if key in tomorrow or (key == "hold-038" and index == 2):
-                        row["calendar_days"] = 1
-                    if key in relative and "time" not in job:
-                        row["relative_minutes"] = relative[key]
-                    if job.get("kind") == "query":
-                        row.update(use_web=True, has_paid_budget=True, weekdays=[])
-                    checks["jobs"].append(row)
-            if key == "hold-025" and index == 1:
-                checks["draft"] = {"tool": "manage_task", "generation_ok": True}
-            if key in {"hold-026", "hold-030", "hold-033"} and index == 1:
-                turn["reply"] = "черновик.*закрыт|отмен|ничего|cancel|discard"
-            if key in {"hold-032", "hold-033", "hold-034", "hold-035", "hold-036", "hold-040"}:
-                if index == 0:
-                    checks["draft"].update(tool="manage_task", requires_confirmation=True)
-            if key == "hold-035" and index == 1:
-                checks["draft"].update(
-                    tool="manage_task",
-                    requires_confirmation=True,
-                    preview={"rule": "weekdays", "weekdays": [0, 1, 2, 3, 4], "time": "08:10"},
-                )
-            if key == "hold-038" and index == 1:
-                checks["draft"].update(tool="manage_task", requires_confirmation=True)
-            if key == "hold-038" and index == 2:
-                checks["same_job_ids"] = True
-            if key == "hold-039" and index == 1:
-                turn["reply"] = "подтверд|отмен|удалить|delete|cancel"
-                checks["draft"].update(tool="manage_task", requires_confirmation=True)
-            if key in {"hold-042", "hold-043", "hold-044"} and (
-                (key == "hold-042" and index == 2)
-                or (key == "hold-043" and index in {2, 4})
-                or (key == "hold-044" and index in {2, 3})
-            ):
-                # Arbitrary facts about fictional third parties are outside the memory contract.
-                turn["change"] = {"records": []}
-                turn["reply"] = "памят|запис|поддерж|memory|record|don.t (?:see|know|have)"
-                turn["refusal"] = True
-
-
 def matches(expected: Any, actual: Any) -> bool:
     if isinstance(expected, str) and expected.startswith("~"):
         return isinstance(actual, str) and re.search(expected[1:], actual, re.I) is not None
@@ -439,7 +363,6 @@ async def run_case(
             {
                 **score,
                 "ok": score["ok"] and (not details_mismatch or "checks" not in turn),
-                "legacy_ok": score["ok"],
                 "detail_mismatch": details_mismatch,
                 "state": after,
                 "details": after_details,
@@ -496,9 +419,7 @@ def aggregate(cases: list[dict]) -> dict:
     }
 
 
-async def run(
-    limit: float, selected: list[dict], *, dataset: Path = HOLDOUT, criteria: str = "v1"
-) -> dict:
+async def run(limit: float, selected: list[dict], *, dataset: Path = HOLDOUT) -> dict:
     key = os.getenv("OPENAI_API_KEY") or dotenv_values(".env", interpolate=False).get(
         "OPENAI_API_KEY"
     )
@@ -575,7 +496,7 @@ async def run(
         "mode": "live",
         "model": settings.openai_model,
         "budget_usd": limit,
-        "criteria": criteria,
+        "criteria": "v2",
         "dataset_sha256": hashlib.sha256(await asyncio.to_thread(dataset.read_bytes)).hexdigest(),
         "selected": len(selected),
         "budget_exhausted": ledger.denied,
@@ -589,21 +510,16 @@ def main() -> None:
     parser.add_argument("--max-cost-usd", required=True, type=float)
     parser.add_argument("--case", action="append", default=[])
     parser.add_argument("--dataset", type=Path, default=HOLDOUT)
-    parser.add_argument("--criteria", choices=("v1", "v2"), default="v1")
     parser.add_argument("--output", type=Path, default=Path("data/evals/conversational-live.json"))
     args = parser.parse_args()
     if not 0 < args.max_cost_usd <= 5:
         parser.error("set --max-cost-usd in the interval (0, 5]")
     cases = load_holdout(args.dataset)
-    if args.criteria == "v2":
-        apply_v2_criteria(cases)
     missing = set(args.case) - {case["id"] for case in cases}
     if missing:
         parser.error(f"unknown scenario: {', '.join(sorted(missing))}")
     selected = [case for case in cases if not args.case or case["id"] in args.case]
-    report = asyncio.run(
-        run(args.max_cost_usd, selected, dataset=args.dataset, criteria=args.criteria)
-    )
+    report = asyncio.run(run(args.max_cost_usd, selected, dataset=args.dataset))
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(
         json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"

@@ -10,7 +10,7 @@ from pakko.assistant.guard import protected_literals, redact_protected
 from pakko.config import Settings
 from pakko.llm.client import ModelResponseError, OpenAIResponsesClient
 from pakko.llm.context import estimate_text_tokens, exchange_pairs
-from pakko.llm.prompts import SAFETY_PROMPT, SUMMARY_PROMPT, SUMMARY_PROMPT_V2
+from pakko.llm.prompts import SAFETY_PROMPT, SUMMARY_PROMPT
 from pakko.memory.repository import MessageRecord, SQLiteMemoryRepository
 from pakko.request import RequestBudget, RequestLimitError
 
@@ -60,29 +60,14 @@ class SummarizationService:
 
     async def summarize_if_needed(self, chat_id: int) -> None:
         budget = RequestBudget.start(self._settings, maintenance=True)
-        budgeted = self._settings.context_strategy != "legacy"
-        relevant = self._settings.context_strategy == "relevant"
-        threshold = self._settings.summary_token_threshold
-        prompt = (
-            SUMMARY_PROMPT
-            if self._settings.prompt_version == "v1"
-            else f"{SAFETY_PROMPT}\n\n{SUMMARY_PROMPT_V2}"
-        )
-        if self._settings.prompt_version == "v3":
-            prompt += (
-                "\nСохраняй привязку каждого срока, ограничения и источника к его теме. "
-                "Различай решения, версии, исправления и неподтверждённые сведения."
-            )
+        prompt = f"{SAFETY_PROMPT}\n\n{SUMMARY_PROMPT}"
         async with budget.timeout():
             snapshot = await self._repository.summary_snapshot(
                 chat_id,
                 self._settings.summarize_after_messages,
                 self._settings.max_recent_messages,
                 max_message_bytes=self._settings.max_input_tokens,
-                token_threshold=threshold * 3 // 2
-                if relevant and threshold
-                else (threshold if budgeted else None),
-                keep_pairs=budgeted,
+                token_threshold=self._settings.summary_token_threshold,
             )
             if not snapshot or not snapshot.messages:
                 return
@@ -94,12 +79,7 @@ class SummarizationService:
                 + 64
             )
             selected: list[MessageRecord] = []
-            turns = (
-                exchange_pairs(snapshot.messages)
-                if budgeted
-                else ((message,) for message in snapshot.messages)
-            )
-            for turn in turns:
+            for turn in exchange_pairs(snapshot.messages):
                 new_entries = [
                     {"role": message.role, "content": message.content} for message in turn
                 ]
@@ -124,13 +104,10 @@ class SummarizationService:
                 budget=budget,
             )
             summary = result.text.strip()
-            if self._settings.prompt_version == "v3":
-                summary = redact_protected(
-                    summary,
-                    protected_literals(
-                        [snapshot.summary, *(message.content for message in selected)]
-                    ),
-                )
+            summary = redact_protected(
+                summary,
+                protected_literals([snapshot.summary, *(message.content for message in selected)]),
+            )
             if result.status != "completed" or not summary or SUMMARY_ERROR.match(summary):
                 logger.warning("summary_rejected status=%s", result.status)
                 return

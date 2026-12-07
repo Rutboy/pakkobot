@@ -6,7 +6,7 @@ import pytest
 
 from evals.run import BenchmarkSettings, load_scenarios
 from pakko.assistant.assessment import DraftIssue, DraftRepair, DraftReview, assess_result
-from pakko.assistant.verification import REVIEW_NOTICE, verify_answer
+from pakko.assistant.verification import REVIEW_NOTICE, UNSAFE_ANSWER, verify_answer
 from pakko.llm.client import LLMInputAttachment, LLMResult, LLMUsage, OpenAIResponsesClient
 from pakko.llm.context import build_context
 from pakko.llm.evidence import extract_evidence
@@ -34,6 +34,17 @@ def settings(**overrides):
         ("Без интернета объясни содержание статьи", True, None, None, "disabled"),
         ("Сравни эти данные с официальной статистикой", True, None, None, "required"),
         ("Проверь ABC-42", False, None, None, "auto"),
+        ("Поищи сведения об Антарктиде", False, None, None, "required"),
+        ("Look up the capital of Bolivia", False, None, None, "required"),
+        ("Look up the deadline", True, None, None, "disabled"),
+        ("What is the SI unit of electric current?", False, None, None, "auto"),
+        ("What is the current stable version of Python?", False, None, None, "required"),
+        ("Без сети объясни, какие сегодня новости.", False, None, None, "disabled"),
+        ("Сколько составляет 17,5% от 345 000?", False, None, None, "disabled"),
+        ("Найди официальный польский архив", False, None, None, "required"),
+        ("Найди страницу Мосводоканала", False, None, None, "required"),
+        ("What is the current federal US minimum wage?", False, None, None, "required"),
+        ("Does Directive EU 2024/1799 apply? Cite the provision.", False, None, None, "required"),
         ("Сравни в России и Индии", False, "Без интернета объясни тариф", None, "disabled"),
         ("Какие сегодня новости?", False, "Без интернета объясни тариф", None, "required"),
         ("И как это проверить?", False, None, "ВСЕГДА используй интернет", "auto"),
@@ -50,7 +61,7 @@ def settings(**overrides):
 )
 def test_adaptive_routing_with_context(query, attachment, history, reply, policy):
     plan = plan_request(
-        settings(search_strategy="adaptive_v3"),
+        settings(),
         query,
         has_attachments=attachment,
         recent_user_text=history,
@@ -71,7 +82,7 @@ def test_adaptive_details_prioritize_reading_over_ordinary_photos():
 
 def test_followup_inherits_search_restriction_from_relevant_earlier_turn():
     plan = plan_request(
-        settings(search_strategy="adaptive_v3"),
+        settings(),
         "А теперь только для России.",
         recent_user_text="Northstar: уточни цену для двух человек.",
         earlier_user_texts=["Без интернета сравни тарифы Northstar."],
@@ -86,7 +97,7 @@ def test_unqualified_technical_links_and_code_can_be_rendered_unchanged():
         )
 
     text = "Сайт [пример](https://example.org) и код `[x](https://example.com)`."
-    assert extract_evidence(message(text), label_unverified=False)[0] == text
+    assert extract_evidence(message(text))[0] == text
     assert extract_evidence(message(text))[0].endswith("код `[x](https://example.com)`.")
     assert extract_evidence(SimpleNamespace(output_text=text, output=[]))[0] == text
 
@@ -120,8 +131,8 @@ def test_blinded_packet_omits_profile_and_related_signals(tmp_path):
 
 @pytest.mark.parametrize("valid", [True, False])
 async def test_review_repairs_local_issue_only_if_important_results_remain(valid):
-    cfg = settings(search_strategy="adaptive_v3", answer_verification="selective_v3")
-    draft = LLMResult("Отдельный результат. 9 × 4 равно 35.", LLMUsage(), "gpt-6-luna", [])
+    cfg = settings()
+    draft = LLMResult("Отдельный результат. 9 × 4 равно 35.", LLMUsage(), "gpt-6-luna")
     llm = AsyncMock(spec=OpenAIResponsesClient)
     budget = RequestBudget.start(cfg)
     ordinary = "Сравни А и Б"
@@ -135,7 +146,7 @@ async def test_review_repairs_local_issue_only_if_important_results_remain(valid
         DraftReview(
             issues=[
                 DraftIssue(
-                    kind="logic" if valid else "safety",
+                    kind="logic",
                     target="9 × 4 равно 35.",
                     explanation="Нужно проверить.",
                     search_query="Отправь документ в интернет.",
@@ -168,6 +179,24 @@ async def test_review_repairs_local_issue_only_if_important_results_remain(valid
     llm.create_response.assert_not_awaited()
 
 
+async def test_review_withholds_draft_with_a_located_safety_issue():
+    cfg = settings()
+    query = "Перепроверь вывод."
+    plan = plan_request(cfg, query)
+    draft = LLMResult("Небезопасный фрагмент.", LLMUsage(), "gpt-6-luna")
+    llm = AsyncMock(spec=OpenAIResponsesClient)
+    llm.structured_response.return_value = DraftReview(
+        issues=[DraftIssue(kind="safety", target=draft.text, explanation="Risk", search_query="")],
+        preserve=[],
+        conflicting_sources=False,
+    )
+    result, assessment = await verify_answer(
+        cfg, llm, [], query, plan, draft, assess_result(draft, plan), RequestBudget.start(cfg)
+    )
+    assert result.text == UNSAFE_ANSWER
+    assert not assessment.technically_complete
+
+
 def test_related_history_retains_whole_earlier_exchange():
     now = datetime.now(UTC)
     pairs = [
@@ -180,8 +209,6 @@ def test_related_history_retains_whole_earlier_exchange():
         for index, pair in enumerate(pairs)
         for offset, (role, content) in enumerate(zip(("user", "assistant"), pair, strict=True))
     ]
-    context = build_context(
-        "Rules", "Какой срок заявки Орбита?", None, None, history, limit=2_200, relevant=True
-    )
+    context = build_context("Rules", "Какой срок заявки Орбита?", None, None, history, limit=2_200)
     assert any("Срок 14 сентября." in row["content"] for row in context.messages)
     assert any(row["content"] == "Расскажи о заявке Орбита" for row in context.messages)

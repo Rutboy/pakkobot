@@ -50,15 +50,13 @@ async def test_research_isolates_workers_and_uses_only_collected_citations(
                     "Finding",
                     LLMUsage(),
                     "model",
-                    [],
-                    True,
+                    web_search_used=True,
                     evidence=EvidenceBundle((source,), (Citation("local", 0, 0, 7, "Finding"),)),
                 )
             return LLMResult(
                 "Coverage is broad. [[S1]] Extra [[S90]] https://unconfirmed.example/page",
                 LLMUsage(),
                 "model",
-                [],
             )
 
     result = await ResearchService(settings, Client()).run("Compare broadband", budget)

@@ -25,9 +25,6 @@ class MemoryService:
         self._settings = settings
         self._repository = repository
 
-    async def load_context(self, chat_id: int) -> ChatContext:
-        return (await self.load_context_with_status(chat_id)).context
-
     async def load_context_with_status(
         self,
         chat_id: int,
@@ -91,23 +88,3 @@ class MemoryService:
 
     async def is_current(self, chat_id: int, generation: str) -> bool:
         return await self._repository.is_current(chat_id, generation)
-
-    async def clear_chat(self, chat_id: int) -> None:
-        await self._repository.clear_chat(chat_id)
-
-    @staticmethod
-    def is_clear_intent(text: str) -> bool:
-        normalized = text.strip().lower()
-        clear_phrases = {
-            "очисти память",
-            "очистить память",
-            "сбрось контекст",
-            "сбросить контекст",
-            "новый диалог",
-            "начать заново",
-            "clear memory",
-            "reset context",
-            "new chat",
-            "new conversation",
-        }
-        return normalized in clear_phrases

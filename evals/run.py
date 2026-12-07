@@ -31,6 +31,7 @@ from pakko.llm.client import (
     OpenAIResponsesClient,
     WebSearchUnavailable,
 )
+from pakko.llm.prompts import PROMPT_REVISION
 from pakko.memory.repository import SQLiteMemoryRepository
 from pakko.memory.service import MemoryService
 from pakko.model_profiles import MODEL_PROFILES
@@ -39,49 +40,6 @@ from pakko.summarization.service import SummarizationService
 
 ROOT = Path(__file__).parent
 CRITERIA_VERSION = "2026-12-06.1"
-BASELINE = {
-    "search_strategy": "always",
-    "reasoning_strategy": "fixed",
-    "prompt_version": "v1",
-    "citation_strategy": "legacy",
-    "answer_verification": "off",
-    "context_strategy": "legacy",
-}
-PROFILES = {
-    "baseline": BASELINE,
-    "prompt": {**BASELINE, "prompt_version": "v2"},
-    "search": {**BASELINE, "search_strategy": "adaptive"},
-    "reasoning": {**BASELINE, "reasoning_strategy": "adaptive"},
-    "citations": {**BASELINE, "citation_strategy": "structured"},
-    "verification": {**BASELINE, "answer_verification": "selective"},
-    "context": {**BASELINE, "context_strategy": "budgeted"},
-    "adaptive": {},
-    "adaptive-v3": {
-        "search_strategy": "adaptive_v3",
-        "reasoning_strategy": "adaptive_v3",
-        "answer_verification": "selective_v3",
-        "context_strategy": "relevant",
-        "image_detail": "adaptive",
-        "prompt_version": "v3",
-    },
-    "routing21": {"search_strategy": "adaptive_v3"},
-    "verification21": {"answer_verification": "selective_v3"},
-    "context21": {"context_strategy": "relevant"},
-    "prompt21": {"prompt_version": "v3"},
-    "image21": {"image_detail": "adaptive"},
-    "tools-ordinary": {},
-    "tools-gpt54": MODEL_PROFILES["gpt-5.4"].benchmark_settings(),
-    "tools-gpt54-mini": MODEL_PROFILES["gpt-5.4-mini"].benchmark_settings(),
-    "tools-research": {"enable_deep_research": True},
-    "tools-code": {"enable_code_interpreter": True},
-    **{
-        f"effort-{effort}": {
-            "reasoning_strategy": "fixed",
-            "openai_reasoning_effort": effort,
-        }
-        for effort in ("low", "medium", "high")
-    },
-}
 DATASETS = {
     "original": "scenarios.txt",
     "quality-holdout": "quality-holdout.txt",
@@ -245,6 +203,16 @@ def read_attempts(path: Path, user_id: int) -> dict:
 def mock_create(case: Scenario):
     async def create(**params):
         format_name = params.get("text", {}).get("format", {}).get("name")
+        if format_name == "DraftReview":
+            return SimpleNamespace(
+                status="completed",
+                model=params["model"],
+                output=[],
+                output_text=json.dumps(
+                    {"issues": [], "preserve": [], "conflicting_sources": False}
+                ),
+                usage=SimpleNamespace(input_tokens=12, output_tokens=20),
+            )
         if format_name in {"ResearchPlan", "Coverage"}:
             data = (
                 {
@@ -545,65 +513,34 @@ async def run(args: argparse.Namespace) -> dict:
         )
         if not key:
             raise ValueError("OPENAI_API_KEY is required for a live run")
-    config = json.loads((ROOT / "baseline.json").read_text(encoding="utf-8"))
-    adaptive_config = json.loads((ROOT / "adaptive-profile.json").read_text(encoding="utf-8"))
     path = args.output / "ledger.sqlite3"
     repository = SQLiteMemoryRepository(path)
     await repository.init()
-    profiles = {}
-    for profile in args.profile:
-        values = {
-            **(
-                adaptive_config
-                if profile
-                in {
-                    "adaptive",
-                    "adaptive-v3",
-                    "routing21",
-                    "verification21",
-                    "context21",
-                    "prompt21",
-                    "image21",
-                    "tools-ordinary",
-                    "tools-research",
-                    "tools-code",
-                    "tools-gpt54",
-                    "tools-gpt54-mini",
-                }
-                or profile.startswith("effort-")
-                else config
-            )["settings"],
-            **PROFILES[profile],
-            **(PROFILES["adaptive-v3"] if profile.startswith("tools-") else {}),
-            "enable_exact_tools": profile.startswith("tools-"),
-            "enable_structured_documents": profile.startswith("tools-"),
-            "telegram_bot_token": "0:eval",
-            "openai_api_key": key,
-            "database_path": path,
-            "global_daily_budget_usd": args.max_cost_usd,
-            "global_monthly_budget_usd": args.max_cost_usd,
-        }
-        settings = BenchmarkSettings(**values)
-        profiles[profile] = (
-            settings,
-            RequestSlots(settings),
-            OpenAIResponsesClient(settings, repository),
-        )
-    runs: dict[str, dict[str, Any]] = {
-        profile: {
-            "model": settings.openai_model,
-            "configuration": settings.model_dump(
-                mode="json",
-                exclude={"telegram_bot_token", "openai_api_key", "database_path"},
-            ),
-            "rows": [],
-        }
-        for profile, (settings, _, _) in profiles.items()
+    settings = BenchmarkSettings(
+        **MODEL_PROFILES[args.model].benchmark_settings(),
+        enable_exact_tools=args.exact_tools,
+        enable_structured_documents=args.structured_documents,
+        enable_deep_research=args.deep_research,
+        enable_code_interpreter=args.code_interpreter,
+        telegram_bot_token="0:eval",
+        openai_api_key=key,
+        database_path=path,
+        global_daily_budget_usd=args.max_cost_usd,
+        global_monthly_budget_usd=args.max_cost_usd,
+    )
+    slots = RequestSlots(settings)
+    client = OpenAIResponsesClient(settings, repository)
+    run_data: dict[str, Any] = {
+        "model": settings.openai_model,
+        "configuration": settings.model_dump(
+            mode="json", exclude={"telegram_bot_token", "openai_api_key", "database_path"}
+        ),
+        "prompt_version": PROMPT_REVISION,
+        "rows": [],
     }
     reviews = []
     judge_client = None
     if args.judge:
-        primary = next(iter(profiles.values()))[0]
         judge_options = (
             json.loads(args.judge_config.read_text(encoding="utf-8")) if args.judge_config else {}
         )
@@ -619,7 +556,7 @@ async def run(args: argparse.Namespace) -> dict:
         judge_client = OpenAIResponsesClient(
             BenchmarkSettings(
                 **{
-                    **primary.model_dump(),
+                    **settings.model_dump(),
                     **judge_options,
                 }
             ),
@@ -627,25 +564,17 @@ async def run(args: argparse.Namespace) -> dict:
         )
 
     async def evaluate_case(case_index, case):
-        eligible = {}
-        for offset, profile in enumerate(args.profile):
-            settings, slots, client = profiles[profile]
-            user_id = 1 + case_index * (len(profiles) + 1) + offset
-            row = await run_case(case, settings, repository, client, slots, user_id, args.live)
-            runs[profile]["rows"].append(row)
-            if not row["stub"] and row["task_success"] is not False and row["text"]:
-                eligible[profile] = row
+        user_id = 1 + 2 * case_index
+        row = await run_case(case, settings, repository, client, slots, user_id, args.live)
+        run_data["rows"].append(row)
+        eligible = not row["stub"] and row["task_success"] is not False and bool(row["text"])
         if judge_client and eligible:
-            # Choose the first completed profile pair by CLI order, consistently across cases.
-            pair = dict(list(eligible.items())[:2])
-            profile = next(iter(pair))
-            settings, slots, client = profiles[profile]
-            user_id = 1 + case_index * (len(profiles) + 1) + len(profiles)
+            user_id += 1
             budget = RequestBudget.start(settings, user_id=user_id)
             try:
                 async with budget.timeout(), slots.acquire(user_id, user_id, budget):
                     await repository.admit_message(user_id, 1, user_id, settings)
-                    outcome = await review(judge_client, budget, asdict(case), pair)
+                    outcome = await review(judge_client, budget, asdict(case), {"current": row})
             except (
                 APIError,
                 ValueError,
@@ -658,24 +587,20 @@ async def run(args: argparse.Namespace) -> dict:
                 if isinstance(exc, APIStatusError):
                     outcome["error"] += f":{exc.status_code}"
             reviews.append({**outcome, **read_attempts(path, user_id)})
-        return bool(eligible)
+        return eligible
 
     try:
         first_ok = await evaluate_case(0, cases[0])
-        errors = [run["rows"][0]["error"] for run in runs.values()]
         unavailable = (
             args.live
             and not first_ok
-            and all(
-                error
-                in {
-                    "APIConnectionError",
-                    "AuthenticationError:401",
-                    "PermissionDeniedError:403",
-                    "NotFoundError:404",
-                }
-                for error in errors
-            )
+            and run_data["rows"][0]["error"]
+            in {
+                "APIConnectionError",
+                "AuthenticationError:401",
+                "PermissionDeniedError:403",
+                "NotFoundError:404",
+            }
         )
         if not unavailable:
             jobs = (
@@ -691,16 +616,13 @@ async def run(args: argparse.Namespace) -> dict:
     finally:
         if judge_client:
             await judge_client.close()
-        for _, _, client in profiles.values():
-            await client.close()
-    for profile, (settings, _, _) in profiles.items():
-        rows = runs[profile]["rows"]
-        order = {case.id: index for index, case in enumerate(cases)}
-        rows.sort(key=lambda row: order[row["id"]])
-        evaluated = [row for row in rows if not row["stub"]] if args.live else rows
-        runs[profile]["metrics"] = aggregate(evaluated) if evaluated else {}
-        runs[profile]["simulated_cases"] = [row["id"] for row in rows if row["stub"]]
-        runs[profile]["prompt_version"] = getattr(settings, "prompt_version", "v1")
+        await client.close()
+    rows = run_data["rows"]
+    order = {case.id: index for index, case in enumerate(cases)}
+    rows.sort(key=lambda row: order[row["id"]])
+    evaluated = [row for row in rows if not row["stub"]] if args.live else rows
+    run_data["metrics"] = aggregate(evaluated) if evaluated else {}
+    run_data["simulated_cases"] = [row["id"] for row in rows if row["stub"]]
     with closing(sqlite3.connect(path)) as database:
         total_cost = (
             database.execute("SELECT COALESCE(SUM(cost_microusd), 0) FROM llm_attempts").fetchone()[
@@ -730,7 +652,7 @@ async def run(args: argparse.Namespace) -> dict:
         if judge_client
         else None,
         "scenarios": [asdict(case) for case in cases],
-        "runs": runs,
+        "runs": {"current": run_data},
     }
 
 
@@ -744,14 +666,19 @@ def main() -> None:
     parser.add_argument(
         "--output", type=Path, required=True, help="New directory for run artifacts"
     )
-    parser.add_argument("--profile", choices=PROFILES, action="append")
+    parser.add_argument("--model", choices=MODEL_PROFILES, default="gpt-6-luna")
+    parser.add_argument("--exact-tools", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument(
+        "--structured-documents", action=argparse.BooleanOptionalAction, default=True
+    )
+    parser.add_argument("--deep-research", action="store_true")
+    parser.add_argument("--code-interpreter", action="store_true")
     parser.add_argument("--split", choices=("all", "dev", "holdout"), default="all")
     parser.add_argument("--category", help="Filter dataset by scenario category")
     parser.add_argument("--case", action="append")
     parser.add_argument("--limit", type=int)
     parser.add_argument("--jobs", type=int, choices=(1, 2, 3), default=1)
     args = parser.parse_args()
-    args.profile = list(dict.fromkeys(args.profile or ["baseline", "adaptive"]))
     if args.limit is None:
         args.limit = len(set(args.case)) if args.case else (10 if args.live else 250)
     if args.limit < 1:
@@ -762,8 +689,8 @@ def main() -> None:
         parser.error("--max-cost-usd applies to live runs")
     if args.judge_config and not args.judge:
         parser.error("--judge-config requires --judge")
-    if args.judge and (not args.live or len(args.profile) > 2):
-        parser.error("--judge requires --live with one or two profiles")
+    if args.judge and not args.live:
+        parser.error("--judge requires --live")
     try:
         args.output.mkdir(parents=True, exist_ok=False)
         report = asyncio.run(run(args))

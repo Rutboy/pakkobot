@@ -11,11 +11,10 @@
 
 Для сравнения результатов зафиксирован снимок конфигурации в коммите
 `ac02c75fca985f5eac273818327523349c139f46`. На этом снимке pytest прошёл 302
-теста, а офлайн-профили обычного поиска и Deep Research выполнили по 8 из 8
-сценариев. Профили `tools-*` в Benchmark используют параметры `adaptive-v3`,
-чтобы сравнения воспроизводились. [Снимок конфигурации](https://github.com/Rutboy/pakkobot/blob/ac02c75fca985f5eac273818327523349c139f46/.env.example) · [Сравнение инструментов](tools-benchmark.md)
+теста, а проверка обычного поиска и Deep Research выполнила по 8 из 8
+сценариев. Исторический прогон воспроизводится на указанном коммите. [Снимок конфигурации](https://github.com/Rutboy/pakkobot/blob/ac02c75fca985f5eac273818327523349c139f46/.env.example) · [Сравнение инструментов](tools-benchmark.md)
 
-При обновлении с SQLite-схемы 4 применяется схема 5. Миграция добавляет две необязательные метки
+При обновлении со схемы 4 мигратор последовательно применяет версии до 7. Схема 5 добавляет две необязательные метки
 происхождения в `messages` и отдельные таблицы состояния и записей профиля,
 исключений автоматического извлечения, гостевой дедупликации, напоминаний
 и технических событий. Прежняя история, настройки маршрутов и финансовый ledger
@@ -122,17 +121,17 @@ uv run --no-sync mypy pakko
 uv lock --check --offline
 docker compose build pakko
 uv run --no-sync python -m evals.run --output data/evals/check-original
-uv run --no-sync python -m evals.run --dataset quality-holdout --profile baseline --profile adaptive --profile adaptive-v3 --output data/evals/check-quality-holdout
-uv run --no-sync python -m evals.run --dataset regression --profile baseline --profile adaptive --profile adaptive-v3 --output data/evals/check-regression
-uv run --no-sync python -m evals.run --dataset tools --profile tools-ordinary --profile tools-research --profile tools-code --output data/evals/check-tools
-uv run --no-sync python -m evals.run --dataset research-holdout --profile tools-ordinary --profile tools-research --output data/evals/check-research
+uv run --no-sync python -m evals.run --dataset quality-holdout --output data/evals/check-quality-holdout
+uv run --no-sync python -m evals.run --dataset regression --output data/evals/check-regression
+uv run --no-sync python -m evals.run --dataset tools --output data/evals/check-tools
+uv run --no-sync python -m evals.run --dataset research-holdout --deep-research --output data/evals/check-research
 ```
 
 ## Эксперименты и дальнейшая проверка
 
 Модельные профили фиксируют возможности, поддерживаемые усилия, пределы контекста
-и цены. Кандидаты `tools-gpt54` и `tools-gpt54-mini` доступны в Benchmark
-с отдельными тарифами. Офлайн успешность проверяет совместимость маршрута
+и цены. GPT-5.4 и GPT-5.4 mini доступны в Benchmark через `--model gpt-5.4`
+и `--model gpt-5.4-mini` с отдельными тарифами. Офлайн-прогон проверяет совместимость маршрута
 раннера, поэтому GPT-6 Luna остаётся основной моделью. Для следующего платного
 сравнения используйте один и тот же набор, ограничение `--max-cost-usd`
 и независимую оценку точности, полноты, цитирования, времени и стоимости

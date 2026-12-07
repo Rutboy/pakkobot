@@ -36,7 +36,7 @@ async def test_guest_uses_one_special_reply_and_empty_personal_context(
         enable_guest_mode=enabled,
         enable_long_term_memory=True,
         enable_web_search=False,
-        answer_verification="off",
+        enable_answer_verification=False,
         access_mode="users",
         allowed_user_ids={5} if allow else {6},
     )
@@ -47,7 +47,7 @@ async def test_guest_uses_one_special_reply_and_empty_personal_context(
     await memory.long_term.set_mode(5, "explicit")
     await memory.long_term.remember(5, "мой проект называется PRIVATEPROFILE")
     llm = AsyncMock(spec=OpenAIResponsesClient)
-    llm.create_response.return_value = LLMResult("A public answer", LLMUsage(), "model", [])
+    llm.create_response.return_value = LLMResult("A public answer", LLMUsage(), "model")
     assistant = AssistantService(
         settings, memory, llm, SummarizationService(settings, repository, llm)
     )
@@ -84,7 +84,7 @@ async def test_guest_global_ledger_prevents_provider_call(tmp_path):
         enable_guest_mode=True,
         global_daily_budget_usd=0.005,
         enable_web_search=False,
-        answer_verification="off",
+        enable_answer_verification=False,
     )
     repository = SQLiteMemoryRepository(settings.database_path)
     await repository.init()

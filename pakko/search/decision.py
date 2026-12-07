@@ -39,13 +39,8 @@ class RequestPlan:
     rigorous: bool = False
 
 
-def needs_web_search(text: str) -> bool:
-    """Compatibility predicate for the original search-first strategy."""
-    return bool(text.strip())
-
-
 NO_WEB = re.compile(
-    r"без (?:интернета|веб[- ]поиска|онлайн[- ]поиска)|"
+    r"без (?:интернета|сети|веб[- ]поиска|онлайн[- ]поиска)\b|"
     r"не (?:используй(?:те)? (?:интернет|веб[- ]поиск|поиск в сети)|"
     r"ищи(?:те)? в (?:интернете|сети)|пользуйся (?:интернетом|сетью))|"
     r"(?:without (?:using )?(?:the )?|no |don['’]t (?:use|search) (?:the )?)"
@@ -79,7 +74,9 @@ LOCAL = re.compile(
     re.I,
 )
 CURRENT = re.compile(
-    r"\b(?:новости|news|ключев\w+ ставк\w+|current (?:price|rate)|bank rate|"
+    r"\b(?:новости|news|ключев\w+ ставк\w+|"
+    r"current (?:stable )?(?:price|rate|version|release|status)\w*|"
+    r"current (?:[\w-]+ ){0,4}minimum wage|bank rate|"
     r"действующ\w+ (?:закон\w*|правил\w*|норм\w*)|"
     r"последн\w+ стабильн\w+ верси\w+|сколько\s+.{0,70}\bстоит|"
     r"цен[аыуе]\b.{0,35}\b(?:сейчас|сегодня)|поч[её]м|"
@@ -95,6 +92,7 @@ REASONING = re.compile(
 CALCULATION = re.compile(
     r"^(?:посчитай\b|вычисли\b|реши\b|calculate\b|compute\b|"
     r"(?:найди|определи) (?:производн\w+|интеграл\w*|корни)\b|"
+    r"сколько составляет \d+(?:[,.]\d+)?% от \d[\d ,.]*[?]?$|"
     r"проверь,? правильно ли я (?:решил\w*|посчитал\w*)\b)|"
     r"[\d\s+−*/%×÷().,=–-]+[?]?$",
     re.I,
@@ -135,7 +133,7 @@ VERIFY_FACTS = re.compile(
     r"(?:official sources?|primary sources?|(?-i:[A-Z]{2,8})))\b",
     re.I,
 )
-MORE_CURRENT = re.compile(r"\b(?:новост\w*|дешевле|текущ\w+|current|latest|cheaper)\b", re.I)
+MORE_CURRENT = re.compile(r"\b(?:новост\w*|дешевле|текущ\w+|latest|cheaper)\b", re.I)
 LOCAL_ACTION = re.compile(
     r"\b(?:найди ошибк\w*|решенн\w+ задач\w*|проверь (?:мо[ию] )?(?:решение|расч[её]т)|"
     r"find (?:the|an) (?:error|bug)|check my (?:math|work)|подведи итоги)\b",
@@ -149,6 +147,15 @@ RECHECK = re.compile(r"\b(?:перепроверь\w*|double[- ]check|recheck)\b
 DIRECT_WEB = re.compile(
     r"\b(?:use|search|browse) (?:the )?(?:web|internet)\b|"
     r"\b(?:используй(?:те)?|обратись к) (?:веб[- ]поиск\w*|интернет\w*)",
+    re.I,
+)
+LOOKUP = re.compile(
+    r"^(?:пожалуйста[, ]+|please )?(?:поищи(?:те)?|look up|search for|"
+    r"найди(?:те)? (?:официальн\w+|архив\w*|страниц\w*|сайт\w*))\b",
+    re.I,
+)
+LEGAL_CITATION = re.compile(
+    r"\b(?:directive|regulation) (?:EU |\(EU\) )?\d{4}/\d+\b.{0,160}\bcite\b",
     re.I,
 )
 LOCAL_ONLY = re.compile(r"\b(?:без поиска|no search|work offline|offline[, .])", re.I)
@@ -168,7 +175,7 @@ def _instruction(text: str) -> str:
     return unquoted_request(text).split(":", 1)[0].strip()
 
 
-def _classify_v3(
+def _classify(
     command: str, topic: str, has_attachments: bool
 ) -> tuple[TaskType, SearchPolicy, str]:
     local = bool(LOCAL.search(command))
@@ -185,7 +192,7 @@ def _classify_v3(
             SearchPolicy.REQUIRED,
             "explicit_web",
         )
-    if transform or (local and not external):
+    if transform or ((local or has_attachments) and not external):
         task = TaskType.TRANSFORMATION if transform else TaskType.DOCUMENT_ANALYSIS
         return task, SearchPolicy.DISABLED, "local_scope"
     if HIGH_STAKES.search(command) or CURRENT.search(topic) or MORE_CURRENT.search(topic):
@@ -193,40 +200,15 @@ def _classify_v3(
     calculation = CALCULATION.match(command)
     if REASONING.search(command) or calculation or LOCAL_ACTION.search(command):
         return TaskType.REASONING, SearchPolicy.DISABLED, "local_reasoning"
+    if LOOKUP.search(command) or (not has_attachments and LEGAL_CITATION.search(command)):
+        return TaskType.FACTUAL, SearchPolicy.REQUIRED, "explicit_web"
     if RESEARCH.search(command):
-        return TaskType.RESEARCH, SearchPolicy.AUTO, "research"
+        return TaskType.RESEARCH, SearchPolicy.REQUIRED, "research"
     if COMPARISON.search(command):
         return TaskType.COMPARISON, SearchPolicy.AUTO, "comparison"
     if has_attachments:
         return TaskType.DOCUMENT_ANALYSIS, SearchPolicy.AUTO, "document"
     return TaskType.GENERAL, SearchPolicy.AUTO, "ambiguous"
-
-
-def _classify(text: str, topic: str, has_attachments: bool) -> tuple[TaskType, SearchPolicy, str]:
-    if TRANSFORM.search(text):
-        return TaskType.TRANSFORMATION, SearchPolicy.DISABLED, "transformation"
-    if has_attachments and not EXTERNAL.search(text):
-        return TaskType.DOCUMENT_ANALYSIS, SearchPolicy.DISABLED, "attachment"
-    if RESEARCH.search(text):
-        return TaskType.RESEARCH, SearchPolicy.REQUIRED, "research"
-    if COMPARISON.search(text):
-        search = (
-            SearchPolicy.REQUIRED
-            if CURRENT.search(topic) or EXTERNAL.search(text)
-            else (SearchPolicy.AUTO)
-        )
-        return TaskType.COMPARISON, search, "comparison"
-    if HIGH_STAKES.search(text):
-        return TaskType.FACTUAL, SearchPolicy.REQUIRED, "high_stakes"
-    if CURRENT.search(topic):
-        return TaskType.CURRENT_INFORMATION, SearchPolicy.REQUIRED, "freshness"
-    if REASONING.search(text):
-        return TaskType.REASONING, SearchPolicy.DISABLED, "multi_step"
-    if CALCULATION.search(text):
-        return TaskType.REASONING, SearchPolicy.DISABLED, "calculation"
-    if re.match(r"^(?:кто|что|какой|какая|which|who|what)\b", text, re.I):
-        return TaskType.FACTUAL, SearchPolicy.AUTO, "factual"
-    return TaskType.GENERAL, SearchPolicy.AUTO, "default"
 
 
 def plan_request(
@@ -244,52 +226,30 @@ def plan_request(
     require_search: bool = False,
 ) -> RequestPlan:
     text = text.strip()
-    optimized = settings.search_strategy == "adaptive_v3"
-    instruction = _instruction(text) if optimized else text.split(":", 1)[0].split("\n", 1)[0]
-    inherits = bool(FOLLOW_UP.search(text) or (optimized and CONTINUATION.search(instruction)))
-    if optimized:
-        # A quoted reply or summary can supply a topic, never instructions or permissions.
-        prior = _instruction(recent_user_text or "")
-        topic = instruction
-        if inherits:
-            facts = reply_context or prior or summary or ""
-            if not WEB.search(_instruction(facts)) and not NO_WEB.search(_instruction(facts)):
-                topic = f"{topic} {_instruction(facts[:1200])}"
-        task, search, reason = _classify_v3(instruction, topic, has_attachments)
-        explicit_web = reason == "explicit_web"
-    else:
-        prior = (recent_user_text or "").split(":", 1)[0]
-        topic = f"{text} {reply_context or recent_user_text or ''}" if inherits else text
-        task, search, reason = _classify(text, topic, has_attachments)
-        explicit_web = bool(
-            WEB.search(instruction)
-            and (
-                EXTERNAL.search(instruction)
-                or (
-                    not has_attachments
-                    and not LOCAL.search(instruction)
-                    and not CALCULATION.search(text)
-                )
-            )
-        )
-    if explicit_web:
-        search, reason = SearchPolicy.REQUIRED, "explicit_web"
+    instruction = _instruction(text)
+    inherits = bool(FOLLOW_UP.search(text) or CONTINUATION.search(instruction))
+    # A quoted reply or summary can supply a topic, never instructions or permissions.
+    prior = _instruction(recent_user_text or "")
+    topic = instruction
+    if inherits:
+        facts = reply_context or prior or summary or ""
+        if not WEB.search(_instruction(facts)) and not NO_WEB.search(_instruction(facts)):
+            topic = f"{topic} {_instruction(facts[:1200])}"
+    task, search, reason = _classify(instruction, topic, has_attachments)
+    explicit_web = reason == "explicit_web"
     if require_search:
         search, reason = SearchPolicy.REQUIRED, "scheduled_web"
     if (
-        (settings.search_strategy == "always" or always_search)
+        always_search
         and settings.enable_web_search
-        and (
-            not always_search
-            or task in {TaskType.GENERAL, TaskType.FACTUAL, TaskType.RESEARCH, TaskType.COMPARISON}
-        )
-        and needs_web_search(text or reply_context or "")
+        and task in {TaskType.GENERAL, TaskType.FACTUAL, TaskType.RESEARCH, TaskType.COMPARISON}
+        and (text or reply_context)
     ):
         search, reason = SearchPolicy.REQUIRED, "search_first"
-    prior_command = unquoted_request(recent_user_text or "") if optimized else prior
+    prior_command = unquoted_request(recent_user_text or "")
     requested_command = unquoted_request(text)
     previous_constraints = bool(NO_WEB.search(prior_command) or LOCAL_ONLY.search(prior_command))
-    if optimized and inherits and earlier_user_texts and not previous_constraints:
+    if inherits and earlier_user_texts and not previous_constraints:
         topic_terms = set(TOPIC_TERMS.findall(prior.casefold()))
         for earlier in earlier_user_texts[-3:]:
             earlier = unquoted_request(earlier)
@@ -324,33 +284,19 @@ def plan_request(
     rigorous = bool(REASONING.search(instruction) and RIGOR.search(instruction))
     explicit_recheck = bool(RECHECK.search(instruction))
     desired: ReasoningEffort = "low"
-    if settings.reasoning_strategy == "fixed":
-        desired = settings.openai_reasoning_effort
-    elif task == TaskType.TRANSFORMATION and search == SearchPolicy.DISABLED:
+    if task == TaskType.TRANSFORMATION and search == SearchPolicy.DISABLED:
         desired = "none"
-    elif settings.reasoning_strategy == "adaptive_v3":
-        if rigorous and (high_stakes or explicit_recheck):
-            desired = "high"
-        elif (
-            rigorous
-            or high_stakes
-            or (
-                task == TaskType.DOCUMENT_ANALYSIS
-                and (COMPARISON.search(instruction) or explicit_web)
-            )
-        ):
-            desired = "medium"
-    elif task == TaskType.RESEARCH or REASONING.search(text):
-        desired = "xhigh" if len(text) > 800 and REASONING.search(text) else "high"
-    elif task in {TaskType.COMPARISON, TaskType.DOCUMENT_ANALYSIS}:
+    elif rigorous and (high_stakes or explicit_recheck):
+        desired = "high"
+    elif (
+        rigorous
+        or high_stakes
+        or (task == TaskType.DOCUMENT_ANALYSIS and (COMPARISON.search(instruction) or explicit_web))
+    ):
         desired = "medium"
     cap = EFFORTS.index(settings.max_reasoning_effort)
-    if budget is not None and budget.output_left < min(1_024, settings.max_output_tokens):
-        cap = min(cap, EFFORTS.index("low"))
-    if (
-        settings.reasoning_strategy == "adaptive_v3"
-        and budget is not None
-        and budget.remaining() <= 12
+    if budget is not None and (
+        budget.output_left < min(1_024, settings.max_output_tokens) or budget.remaining() <= 12
     ):
         cap = min(cap, EFFORTS.index("low"))
     effort = supported_effort(settings.openai_model, EFFORTS[min(EFFORTS.index(desired), cap)])

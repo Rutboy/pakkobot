@@ -52,7 +52,7 @@ async def chat(tmp_path, request):
     repository = SQLiteMemoryRepository(settings.database_path)
     await repository.init()
     llm = AsyncMock(spec=OpenAIResponsesClient)
-    llm.create_response.return_value = LLMResult("Ответ", LLMUsage(), settings.openai_model, [])
+    llm.create_response.return_value = LLMResult("Ответ", LLMUsage(), settings.openai_model)
     llm.structured_response.return_value = ControlPlan(actions=[], answer="")
     memory = MemoryService(settings, repository)
     assistant = AssistantService(
