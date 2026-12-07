@@ -988,15 +988,18 @@ class SQLiteMemoryRepository:
         *,
         message_id: int = 0,
         dedup_seconds: int = 0,
+        idle_before: datetime | None = None,
     ) -> bool:
         async with self._transaction() as db:
             if not await self._claim_message(db, chat_id, message_id, self._now(), dedup_seconds):
                 return False
-            await db.execute(
-                "DELETE FROM chats WHERE chat_id = ? AND (? IS NULL OR generation = ?)",
-                (chat_id, generation, generation),
+            cutoff = idle_before.isoformat() if idle_before is not None else None
+            cursor = await db.execute(
+                """DELETE FROM chats WHERE chat_id = ? AND (? IS NULL OR generation = ?)
+                   AND (? IS NULL OR last_activity_at <= ?)""",
+                (chat_id, generation, generation, cutoff, cutoff),
             )
-            return True
+            return idle_before is None or cursor.rowcount == 1
 
     async def summary_snapshot(
         self,

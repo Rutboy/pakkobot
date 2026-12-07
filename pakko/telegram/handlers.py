@@ -1,10 +1,11 @@
 import asyncio
 import logging
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from sqlite3 import Error as SQLiteError
 from time import monotonic
-from typing import cast
+from typing import Any, cast
 from uuid import uuid4
 
 from aiogram import Bot, Router
@@ -22,6 +23,7 @@ from aiogram.types import (
     MessageGenerationStopped,
     MessageOriginChannel,
     ReplyParameters,
+    TelegramObject,
     User,
 )
 from openai import APIConnectionError, APIError, APIStatusError
@@ -29,6 +31,7 @@ from pydantic import ValidationError
 
 from pakko.analytics import ProductEvent
 from pakko.assistant import AssistantService
+from pakko.assistant.service import PreparedAnswer
 from pakko.capabilities import CAPABILITY_LABELS, visible_capabilities
 from pakko.config import Settings
 from pakko.control import PendingOperationManager, PendingState, PreferenceService
@@ -40,7 +43,12 @@ from pakko.llm.client import (
     WebSearchUnavailable,
 )
 from pakko.memory.long_term import LongTermMemory
-from pakko.memory.repository import Conversation, LinkedAnswer, SQLiteMemoryRepository
+from pakko.memory.repository import (
+    Conversation,
+    DeliveryReceipt,
+    LinkedAnswer,
+    SQLiteMemoryRepository,
+)
 from pakko.request import (
     BusyError,
     RateLimitError,
@@ -53,7 +61,7 @@ from pakko.request import (
 )
 from pakko.research import RESEARCH_INTENT
 from pakko.scheduling import ReminderService, TaskError
-from pakko.search.decision import contains_private_data, unquoted_request
+from pakko.search.decision import ABOUT_PREVIOUS_REPLY, contains_private_data, unquoted_request
 from pakko.telegram.actions import FOLLOW_UP, register_actions, send_sources
 from pakko.telegram.albums import Albums
 from pakko.telegram.attachments import (
@@ -68,10 +76,19 @@ from pakko.telegram.control import (
     cached_answer_intent,
     direct_instruction,
     direct_settings_read,
+    grounded_control_request,
     obvious_information_request,
     operation_refusal,
+    original_answer_request,
+    supports_control_request,
 )
-from pakko.telegram.delivery import _deliver, _notify, send_artifact
+from pakko.telegram.delivery import (
+    _deliver,
+    _notify,
+    control_delivery,
+    control_reply,
+    send_artifact,
+)
 from pakko.telegram.guest import register_guest
 from pakko.telegram.localization import profile_language, task_ui, ui
 from pakko.telegram.personal_memory import (
@@ -384,6 +401,93 @@ def build_router(
             settings.default_ui_language,
         )
 
+    async def remember_control_replies(
+        handler: Callable[[TelegramObject, dict[str, Any]], Awaitable[Any]],
+        event: TelegramObject,
+        data: dict[str, Any],
+    ) -> Any:
+        if not isinstance(event, Message):
+            return await handler(event, data)
+        sender, source = event.from_user, event.text
+        if (
+            sender is None
+            or sender.is_bot
+            or event.sender_chat is not None
+            or not source
+            or not has_direct_text(event)
+            or contains_private_data([source])
+            or (
+                event.chat.type != "private"
+                and not _is_reply_to_bot(event, settings.telegram_bot_username)
+                and not is_addressed_to_bot(
+                    source, settings.telegram_bot_username, _message_entities(event)
+                )
+            )
+        ):
+            return await handler(event, data)
+        try:
+            initial = await conversation_for(event, sender.id)
+        except SQLiteError:
+            return await handler(event, data)
+        if initial.private:
+            return await handler(event, data)
+        try:
+            initial_context = await repository.get_context(initial.context_id, 0)
+            cutoff = datetime.now(UTC) - timedelta(seconds=initial.effective_ttl(settings))
+            if (
+                initial_context.last_activity_at <= cutoff
+                and pending.get(initial.context_id) is None
+                and await repository.clear_chat(
+                    initial.context_id, initial_context.generation, idle_before=cutoff
+                )
+            ):
+                initial_context = await repository.get_context(initial.context_id, 0)
+        except SQLiteError:
+            return await handler(event, data)
+
+        async def deliver(
+            message: Message, text: str, options: dict[str, Any], history: tuple[str, str] | None
+        ) -> Message:
+            prepared = None
+            if (
+                message.chat.id == event.chat.id
+                and message.message_id == event.message_id
+                and not contains_private_data([text])
+            ):
+                try:
+                    route = await conversation_for(message, sender.id)
+                    if route.context_id == initial.context_id and not route.private:
+                        context = await repository.get_context(route.context_id, 0)
+                        if context.generation == initial_context.generation and (
+                            datetime.now(UTC) - context.last_activity_at
+                        ).total_seconds() < route.effective_ttl(settings):
+                            prepared = PreparedAnswer(
+                                "", context.generation, user_text=history[0] if history else source
+                            )
+                except SQLiteError:
+                    logger.warning("control_context_unavailable")
+            sent = await message.answer(text, **options)
+            if prepared is not None and isinstance(sent, Message) and sent.text:
+                try:
+                    if not contains_private_data([sent.text]):
+                        await assistant.record_delivery(
+                            initial.context_id,
+                            prepared,
+                            history[1] if history else sent.text,
+                            receipt=DeliveryReceipt(sender.id, (sent.message_id,)),
+                        )
+                except SQLiteError:
+                    logger.warning("control_delivery_not_recorded")
+            return sent
+
+        token = control_delivery.set(deliver)
+        try:
+            return await handler(event, data)
+        finally:
+            control_delivery.reset(token)
+
+    router.message.middleware.register(remember_control_replies)
+
     def callback_allowed(query: CallbackQuery) -> bool:
         return isinstance(query.message, Message) and _is_allowed_user(
             query.message.chat.id, query.from_user, settings
@@ -415,7 +519,7 @@ def build_router(
             for name, enabled in allowed.items()
             if enabled
         )
-        await message.answer("\n".join(lines), parse_mode=None)
+        await control_reply(message, "\n".join(lines), parse_mode=None)
 
     async def continue_operation(
         message: Message,
@@ -564,7 +668,7 @@ def build_router(
                 if document
                 else ui(lang, "Нет сохранённого документа.", "No retained document is available.")
             )
-            await message.answer(result, parse_mode=None)
+            await control_reply(message, result, parse_mode=None)
             return None
         if name == "research":
             if (
@@ -572,12 +676,13 @@ def build_router(
                 or not settings.enable_web_search
                 or route.search == "off"
             ):
-                await message.answer(
+                await control_reply(
+                    message,
                     ui(
                         lang,
                         "Глубокое исследование сейчас недоступно.",
                         "Deep Research is unavailable here.",
-                    )
+                    ),
                 )
                 return None
             question = intent.query.strip()
@@ -1125,6 +1230,8 @@ def build_router(
                         leading_only=True,
                     )
                     instruction = direct_instruction(direct_text)
+                    if ABOUT_PREVIOUS_REPLY.fullmatch(instruction):
+                        instruction = ""
                     active_operation = pending.get(conversation.context_id)
                     if active_operation and (
                         active_operation.owner != user_id
@@ -1168,7 +1275,9 @@ def build_router(
                     if SHOW_CAPABILITIES.fullmatch(instruction):
                         cached = ConversationIntent(operation="capabilities")
                     executed = False
-                    rejected = False
+                    blocked = False
+                    accepted_sources: dict[str, str] = {}
+                    continuation_answer = ""
                     operation = continued.following if continued else None
                     if operation is None:
                         if cached:
@@ -1177,15 +1286,64 @@ def build_router(
                             instruction
                             and not obvious_information_request(instruction)
                             and budget.calls_left > 1
+                            and budget.remaining() > 5
                         ):
                             try:
-                                operation = await assistant.interpret_control(
-                                    instruction,
-                                    budget,
-                                    timezone=conversation.effective_timezone,
-                                    pending=operation_context(active_operation),
-                                )
-                            except (ModelResponseError, ValidationError) as exc:
+                                async with budget.timeout(cap=12, reserve=5):
+                                    proposed = await assistant.interpret_control(
+                                        instruction,
+                                        budget,
+                                        timezone=conversation.effective_timezone,
+                                        pending=operation_context(active_operation),
+                                    )
+                                if proposed.intent != "answer":
+                                    candidates = [
+                                        (item, clause)
+                                        for item, source in zip(
+                                            proposed.actions, proposed.requests, strict=False
+                                        )
+                                        if (clause := grounded_control_request(instruction, source))
+                                        and (
+                                            active_operation is not None
+                                            or not isinstance(item, PendingInput)
+                                        )
+                                        and supports_control_request(clause, item)
+                                    ]
+                                    if candidates:
+                                        actions = [item for item, _ in candidates]
+                                        accepted_sources = {
+                                            item.model_dump_json(): clause
+                                            for item, clause in candidates
+                                        }
+                                        if proposed.intent == "clarify":
+                                            await control_reply(
+                                                message,
+                                                ui(
+                                                    lang,
+                                                    "Что нужно изменить и к какой задаче или "
+                                                    "диалогу относится запрос?",
+                                                    "What should I change, and which task or "
+                                                    "conversation should it apply to?",
+                                                ),
+                                                parse_mode=None,
+                                            )
+                                            blocked = True
+                                            executed = True
+                                            selected = []
+                                        else:
+                                            selected = actions
+                                            blocked = len(actions) < len(proposed.actions)
+                                        operation = ControlPlan(
+                                            actions=selected,
+                                            answer=proposed.answer,
+                                            answer_requires_actions=proposed.answer_requires_actions,
+                                        )
+                            except (
+                                APIError,
+                                ModelResponseError,
+                                ValidationError,
+                                TimeoutError,
+                            ) as exc:
                                 logger.warning(
                                     "control_plan_unavailable error=%s", type(exc).__name__
                                 )
@@ -1196,18 +1354,33 @@ def build_router(
                         and isinstance(detail := operation.actions[0], PendingInput)
                     ):
                         if operation_refusal(instruction, detail):
-                            await message.answer(task_ui(lang, "expired_action"), parse_mode=None)
-                            return
-                        try:
-                            resumed = await continue_operation(
-                                message, conversation, lang, active_operation, detail
+                            await control_reply(
+                                message, task_ui(lang, "expired_action"), parse_mode=None
                             )
-                        except (TaskError, ValueError, SQLiteError) as exc:
-                            await tasks.error(message, lang, exc)
+                            resumed = None
+                        else:
+                            try:
+                                resumed = await continue_operation(
+                                    message, conversation, lang, active_operation, detail
+                                )
+                            except (TaskError, ValueError, SQLiteError) as exc:
+                                await tasks.error(message, lang, exc)
+                                resumed = None
+                        if resumed is not None and resumed.following is not None:
+                            if operation.answer and not operation.answer_requires_actions:
+                                current = " ".join(instruction.casefold().split())
+                                remainder = operation.answer.strip()
+                                if " ".join(remainder.casefold().split()) in current:
+                                    continuation_answer = original_answer_request(
+                                        user_text, remainder
+                                    )
+                            instruction, operation = resumed.source, resumed.following
+                            accepted_sources.clear()
+                        elif operation.answer and not operation.answer_requires_actions:
+                            operation = ControlPlan(actions=[], answer=operation.answer)
+                            executed = True
+                        else:
                             return
-                        if resumed is None or resumed.following is None:
-                            return
-                        instruction, operation = resumed.source, resumed.following
                         conversation = await conversation_for(message, user_id)
                         lang = language_for(message, conversation)
                     if operation is not None:
@@ -1218,17 +1391,21 @@ def build_router(
                             if fingerprint in seen:
                                 continue
                             seen.add(fingerprint)
-                            refusal = operation_refusal(instruction, item)
+                            refusal = operation_refusal(
+                                instruction, item, source=accepted_sources.get(fingerprint, "")
+                            )
                             if refusal is not None:
-                                rejected = rejected or refusal == "incompatible"
                                 if refusal == "incompatible":
-                                    await message.answer(
+                                    blocked = True
+                                    executed = True
+                                    await control_reply(
+                                        message,
                                         ui(
                                             lang,
-                                            "Уточните действие и его область. Предложенное "
-                                            "изменение не выполнено.",
-                                            "Please clarify the action and its scope. The proposed "
-                                            "change was not made.",
+                                            "Запрос ограничивает это действие или его область. "
+                                            "Изменение не применено.",
+                                            "Your request restricts this action or its scope. "
+                                            "The change was not applied.",
                                         ),
                                         parse_mode=None,
                                     )
@@ -1241,6 +1418,7 @@ def build_router(
                             if isinstance(item, TaskIntent):
                                 if item.operation == "none":
                                     continue
+                                prior_draft = tasks.current(conversation)
                                 try:
                                     await tasks.apply_intent(
                                         message,
@@ -1252,11 +1430,15 @@ def build_router(
                                         resolve_target=resolve_target,
                                     )
                                 except (TaskError, SQLiteError) as exc:
+                                    blocked = True
                                     await tasks.error(message, lang, exc)
+                                draft = tasks.current(conversation)
+                                blocked |= draft is not None and draft is not prior_draft
                             elif isinstance(item, MemoryIntent):
                                 await personal_memory.apply(
                                     message, conversation, lang, item, resolve_target=resolve_target
                                 )
+                                blocked |= operation.answer_requires_actions
                             elif isinstance(item, AnswerIntent):
                                 follow = await answer_control(
                                     message,
@@ -1268,26 +1450,32 @@ def build_router(
                                 )
                                 if follow:
                                     generated = follow
+                                else:
+                                    blocked = True
                             elif isinstance(item, ConversationIntent):
                                 if item.operation == "conversation_status":
                                     await show_status(message, conversation, lang)
                                 elif item.operation == "capabilities":
                                     await show_capabilities(message, conversation, lang)
                                 elif item.operation == "partial_clear":
-                                    await message.answer(
+                                    blocked = True
+                                    await control_reply(
+                                        message,
                                         ui(
                                             lang,
                                             "Можно очистить только весь контекст текущего диалога.",
                                             "I can clear the entire current context. Clear it?",
-                                        )
+                                        ),
                                     )
                                 elif not await can_manage(message, user_id):
-                                    await message.answer(
+                                    blocked = True
+                                    await control_reply(
+                                        message,
                                         ui(
                                             lang,
                                             "Общим диалогом управляют администраторы чата.",
                                             "Chat admins manage the shared conversation.",
-                                        )
+                                        ),
                                     )
                                 else:
                                     previous = conversation.context_id
@@ -1313,7 +1501,12 @@ def build_router(
                                     if changed:
                                         pending.discard(previous)
                                         active.invalidate(previous, except_request=request)
-                                        return
+                                        conversation = await conversation_for(message, user_id)
+                                        lang = language_for(message, conversation)
+                                        reply_context = None
+                                        executed = True
+                                        break
+                                    blocked = True
                             elif isinstance(item, (PreferenceIntent, SettingsIntent)):
                                 before = conversation.context_id
                                 outcome = await preferences.apply(
@@ -1324,7 +1517,10 @@ def build_router(
                                     permitted=await can_manage(message, user_id),
                                     following=ControlPlan(
                                         actions=operation.actions[index + 1 :],
-                                        answer=operation.answer,
+                                        answer=operation.answer
+                                        if operation.answer_requires_actions
+                                        else "",
+                                        answer_requires_actions=operation.answer_requires_actions,
                                     )
                                     if index + 1 < len(operation.actions) or operation.answer
                                     else None,
@@ -1339,7 +1535,10 @@ def build_router(
                                     "needs_confirmation",
                                     "temporary_error",
                                 }:
-                                    return
+                                    blocked = True
+                                    executed = True
+                                    break
+                                blocked |= outcome.status != "success"
                                 if item.operation == "set_timezone":
                                     if outcome.status != "success":
                                         executed = True
@@ -1354,19 +1553,33 @@ def build_router(
                                     ):
                                         await tasks.handle_text(message, zone, conversation, lang)
                             executed = True
-                        if rejected:
+                        if (
+                            blocked
+                            and operation.answer_requires_actions
+                            and not continuation_answer
+                        ):
                             return
                         if executed:
-                            rest = operation.answer.strip()
+                            rest = (
+                                ""
+                                if blocked and operation.answer_requires_actions
+                                else operation.answer.strip()
+                            )
                             if generated and generated.name == "research":
                                 research_after = generated
                             elif generated and generated.link:
                                 action = (generated.name, generated.link)
                                 user_text, reply_context = generated.question, generated.context
-                            elif not rest or rest.casefold() not in instruction.casefold():
-                                return
+                            elif not rest or " ".join(rest.casefold().split()) not in " ".join(
+                                instruction.casefold().split()
+                            ):
+                                if not continuation_answer:
+                                    return
+                                user_text = continuation_answer
                             else:
-                                user_text = rest
+                                user_text = original_answer_request(user_text, rest)
+                                if continuation_answer:
+                                    user_text += f"\n\n{continuation_answer}"
                 capabilities = ""
                 if direct_task_text and CAPABILITY_QUESTION.search(user_text):
                     capabilities = describe_capabilities(

@@ -4,7 +4,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
 from sqlite3 import Error as SQLiteError
 from time import monotonic
-from typing import cast
+from typing import Any, cast
 from uuid import uuid4
 
 from aiogram import Router
@@ -27,9 +27,23 @@ from pakko.control import (
 from pakko.memory.long_term import LongTermMemory, MemoryMode, MemoryRecord, parse_claim, topics
 from pakko.memory.repository import Conversation
 from pakko.telegram.actions import inline_button
+from pakko.telegram.delivery import control_reply
 from pakko.telegram.localization import memory_ui, profile_language, settings_ui, task_ui, ui
 from pakko.telegram.triggers import explicit_reply_id, has_direct_text
 from pakko.tools.control import MemoryIntent
+
+
+async def memory_reply(
+    message: Message, text: str, *, context_text: str | None = None, **options: Any
+) -> Message:
+    # A working-memory receipt must not keep another copy of a deletable profile record.
+    return await control_reply(
+        message,
+        text,
+        history=("Управление долговременной памятью.", context_text or text),
+        **options,
+    )
+
 
 logger = logging.getLogger(__name__)
 MODES = {"off": "off", "explicit": "explicit", "automatic": "automatic_memory"}
@@ -116,7 +130,7 @@ class MemoryControls:
         version: int,
     ) -> None:
         if route.private:
-            await message.answer(memory_ui(lang, "save_disabled"))
+            await memory_reply(message, memory_ui(lang, "save_disabled"))
             return
         token = uuid4().hex[:16]
         intent = MemoryIntent(operation="memory_clear", target="", value="")
@@ -130,7 +144,8 @@ class MemoryControls:
                 token=token,
             ),
         )
-        sent = await message.answer(
+        sent = await memory_reply(
+            message,
             memory_ui(lang, "clear_question"),
             reply_markup=keyboard(
                 [
@@ -161,11 +176,11 @@ class MemoryControls:
             or not await self.store.repository.pending_is_current(route, state.generation)
             or self.pending.get(route.context_id, MemoryPending) is not state
         ):
-            await message.answer(task_ui(lang, "expired_action"), parse_mode=None)
+            await memory_reply(message, task_ui(lang, "expired_action"), parse_mode=None)
             return
         if discard:
             self.pending.discard(route.context_id, MemoryPending)
-            await message.answer(task_ui(lang, "draft_discarded"), parse_mode=None)
+            await memory_reply(message, task_ui(lang, "draft_discarded"), parse_mode=None)
         else:
             await self._purge(message, route, lang, state)
 
@@ -188,7 +203,7 @@ class MemoryControls:
             if self.pending.get(route.context_id) is None:
                 await self._wait(route, state)
             raise
-        await message.answer(memory_ui(lang, "cleared" if deleted else "changed"))
+        await memory_reply(message, memory_ui(lang, "cleared" if deleted else "changed"))
 
     async def continue_text(
         self,
@@ -223,10 +238,10 @@ class MemoryControls:
         stale_reply = reply_id is not None and reply_id != state.prompt_id
         if decision == "cancel":
             if stale_reply:
-                await message.answer(task_ui(lang, "expired_action"), parse_mode=None)
+                await memory_reply(message, task_ui(lang, "expired_action"), parse_mode=None)
                 return True
             self.pending.discard(route.context_id, MemoryPending)
-            await message.answer(task_ui(lang, "draft_discarded"), parse_mode=None)
+            await memory_reply(message, task_ui(lang, "draft_discarded"), parse_mode=None)
             return True
         if state.choices:
             index = SELECTIONS.get(key, -1)
@@ -235,7 +250,7 @@ class MemoryControls:
             if not 0 <= index < len(state.choices):
                 return False
             if stale_reply:
-                await message.answer(task_ui(lang, "expired_action"), parse_mode=None)
+                await memory_reply(message, task_ui(lang, "expired_action"), parse_mode=None)
                 return True
             self.pending.discard(route.context_id, MemoryPending)
             await self._select_record(message, route, lang, state, state.choices[index])
@@ -245,7 +260,7 @@ class MemoryControls:
             if mode is None:
                 return False
             if stale_reply:
-                await message.answer(task_ui(lang, "expired_action"), parse_mode=None)
+                await memory_reply(message, task_ui(lang, "expired_action"), parse_mode=None)
                 return True
             self.pending.discard(route.context_id, MemoryPending)
             await self.apply(message, route, lang, state.intent.model_copy(update={"value": mode}))
@@ -253,7 +268,7 @@ class MemoryControls:
         if decision != "confirm":
             return False
         if stale_reply:
-            await message.answer(task_ui(lang, "expired_action"), parse_mode=None)
+            await memory_reply(message, task_ui(lang, "expired_action"), parse_mode=None)
             return True
         if state.record is not None:
             self.pending.discard(route.context_id, MemoryPending)
@@ -282,9 +297,9 @@ class MemoryControls:
                 await self._wait(route, state)
             raise
         if not saved:
-            await message.answer(memory_ui(lang, "changed"))
+            await memory_reply(message, memory_ui(lang, "changed"))
             return True
-        await message.answer(self._mode_label(lang, mode), parse_mode=None)
+        await memory_reply(message, self._mode_label(lang, mode), parse_mode=None)
         await self.store.repository.product_event(self.store.settings, ProductEvent.MEMORY_ENABLED)
         if state.intent.operation == "memory_save":
             await self.apply(message, route, lang, state.intent)
@@ -301,25 +316,26 @@ class MemoryControls:
     ) -> None:
         owner = private_owner(message)
         if owner is None or route.private:
-            await message.answer(
-                memory_ui(lang, "save_disabled") if route.private else task_ui(lang, "private")
+            await memory_reply(
+                message,
+                memory_ui(lang, "save_disabled") if route.private else task_ui(lang, "private"),
             )
             return
         if not self.store.settings.enable_long_term_memory:
-            await message.answer(settings_ui(lang, "unavailable"))
+            await memory_reply(message, settings_ui(lang, "unavailable"))
             return
         state = await self.store.state(owner)
         pending = MemoryPending(
             owner, monotonic() + PENDING_OPERATION_SECONDS, intent, state.version
         )
         if intent.operation == "memory_status":
-            await message.answer(self._mode_label(lang, state.mode), parse_mode=None)
+            await memory_reply(message, self._mode_label(lang, state.mode), parse_mode=None)
         elif intent.operation == "memory_mode":
             mode = _MODE_TEXT.get(intent.value.strip().casefold())
             if mode == "off" or mode == state.mode:
                 changed = await self.store.set_mode(owner, mode, context_id=route.context_id)
-                await message.answer(
-                    self._mode_label(lang, mode) if changed else memory_ui(lang, "changed")
+                await memory_reply(
+                    message, self._mode_label(lang, mode) if changed else memory_ui(lang, "changed")
                 )
             else:
                 active = await self._wait(
@@ -328,12 +344,13 @@ class MemoryControls:
                 if mode:
                     self._attach_prompt(route, active, await self._consent(message, lang, mode))
                 else:
-                    sent = await message.answer(
+                    sent = await memory_reply(
+                        message,
                         ui(
                             lang,
                             "Как включить память — только по просьбе или автоматически?",
                             "Which mode should I use, only on request or automatic?",
-                        )
+                        ),
                     )
                     self._attach_prompt(route, active, sent)
         elif intent.operation == "memory_save":
@@ -347,10 +364,15 @@ class MemoryControls:
                     return
                 record = await self.store.remember(owner, intent.value, context_id=route.context_id)
             except ValueError:
-                await message.answer(memory_ui(lang, "invalid"), parse_mode=None)
+                await memory_reply(message, memory_ui(lang, "invalid"), parse_mode=None)
             else:
-                await message.answer(
-                    memory_ui(lang, "saved", content=record.content), parse_mode=None
+                await memory_reply(
+                    message,
+                    memory_ui(lang, "saved", content=record.content),
+                    context_text=ui(
+                        lang, "Запись сохранена в памяти.", "A memory record was saved."
+                    ),
+                    parse_mode=None,
                 )
         elif intent.operation == "memory_clear":
             await self.request_purge(message, route, lang, owner, state.version)
@@ -361,7 +383,7 @@ class MemoryControls:
             await self.store.repository.product_event(self.store.settings, ProductEvent.EXPORT)
         elif intent.operation == "memory_exclude":
             await self.store.exclude_conversation(owner, route.context_id)
-            await message.answer(memory_ui(lang, "excluded"))
+            await memory_reply(message, memory_ui(lang, "excluded"))
         else:
             records = await self.store.list_records(owner)
             matches = self._find(records, intent.target) if intent.target else records
@@ -378,15 +400,24 @@ class MemoryControls:
             if intent.operation == "memory_list":
                 selected = matches[:10]
                 text = "\n".join(f"• {item.content}" for item in selected)
-                await message.answer(text or memory_ui(lang, "none"), parse_mode=None)
+                await memory_reply(
+                    message,
+                    text or memory_ui(lang, "none"),
+                    context_text=ui(lang, "Показаны записи памяти.", "Memory records were shown.")
+                    if text
+                    else None,
+                    parse_mode=None,
+                )
             elif not records:
-                await message.answer(memory_ui(lang, "none"))
+                await memory_reply(message, memory_ui(lang, "none"))
             elif not intent.target or len(matches) != 1:
                 choices = tuple((matches or records)[:9])
                 active = await self._wait(route, replace(pending, choices=choices))
                 lines = [ui(lang, "Какую запись выбрать?", "Which record should I use?")]
                 lines.extend(f"{i}. {item.content}" for i, item in enumerate(choices, 1))
-                sent = await message.answer("\n".join(lines)[:3900], parse_mode=None)
+                sent = await memory_reply(
+                    message, "\n".join(lines)[:3900], context_text=lines[0], parse_mode=None
+                )
                 self._attach_prompt(route, active, sent)
             else:
                 await self._select_record(message, route, lang, pending, matches[0])
@@ -397,7 +428,8 @@ class MemoryControls:
 
     async def _consent(self, message: Message, lang: str, mode: MemoryMode) -> Message:
         question = ui(lang, "Подтверждаете включение?", "Confirm enabling this mode?")
-        return await message.answer(
+        return await memory_reply(
+            message,
             f"{self._mode_label(lang, mode)}\n{settings_ui(lang, 'long_term_info')}\n{question}",
             parse_mode=None,
         )
@@ -426,7 +458,9 @@ class MemoryControls:
         if state.intent.operation == "memory_delete":
             active = await self._wait(route, replace(state, choices=(), record=record))
             question = ui(lang, "Удалить эту запись из памяти?", "Delete this memory record?")
-            sent = await message.answer(f"{question}\n{record.content}", parse_mode=None)
+            sent = await memory_reply(
+                message, f"{question}\n{record.content}", context_text=question, parse_mode=None
+            )
             self._attach_prompt(route, active, sent)
         else:
             await self._change_record(
@@ -454,7 +488,9 @@ class MemoryControls:
                 context_id=route.context_id,
                 generation=generation,
             )
-            await message.answer(memory_ui(lang, "record_deleted" if deleted else "record_changed"))
+            await memory_reply(
+                message, memory_ui(lang, "record_deleted" if deleted else "record_changed")
+            )
         elif intent.operation == "memory_edit":
             try:
                 updated = await self.store.remember(
@@ -466,10 +502,13 @@ class MemoryControls:
                     generation=generation,
                 )
             except ValueError:
-                await message.answer(memory_ui(lang, "record_changed"))
+                await memory_reply(message, memory_ui(lang, "record_changed"))
             else:
-                await message.answer(
-                    memory_ui(lang, "saved", content=updated.content), parse_mode=None
+                await memory_reply(
+                    message,
+                    memory_ui(lang, "saved", content=updated.content),
+                    context_text=ui(lang, "Запись обновлена.", "The memory record was updated."),
+                    parse_mode=None,
                 )
 
 
@@ -526,9 +565,9 @@ def register_personal_memory(
     async def require_private(message: Message) -> int | None:
         owner = private_owner(message)
         if owner is None:
-            await message.answer(task_ui(await language(message, owner), "private"))
+            await memory_reply(message, task_ui(await language(message, owner), "private"))
         elif not store.settings.enable_long_term_memory:
-            await message.answer(settings_ui(await language(message, owner), "unavailable"))
+            await memory_reply(message, settings_ui(await language(message, owner), "unavailable"))
             return None
         return owner
 
@@ -578,14 +617,14 @@ def register_personal_memory(
                 (settings_ui(lang, "clear_memory"), "pm:clear"),
             ]
         )
-        await message.answer("\n".join(lines), parse_mode=None, reply_markup=keyboard(*rows))
+        await memory_reply(message, "\n".join(lines), parse_mode=None, reply_markup=keyboard(*rows))
 
     async def save(message: Message, owner: int, content: str, *, key: str | None = None) -> None:
         lang = await language(message, owner)
         try:
             route = await conversation_for(message, owner)
             if route.private:
-                await message.answer(memory_ui(lang, "save_disabled"))
+                await memory_reply(message, memory_ui(lang, "save_disabled"))
                 return
             if key is not None:
                 record_id, sep, revision = key.partition(":")
@@ -607,7 +646,12 @@ def register_personal_memory(
                 record = await store.remember(
                     owner, content, context_id=route.context_id, message_id=message.message_id
                 )
-            await message.answer(memory_ui(lang, "saved", content=record.content), parse_mode=None)
+            await memory_reply(
+                message,
+                memory_ui(lang, "saved", content=record.content),
+                context_text=ui(lang, "Запись сохранена в памяти.", "A memory record was saved."),
+                parse_mode=None,
+            )
         except ValueError as exc:
             await message.answer(
                 memory_ui(lang, "invalid") if lang == "en" else str(exc),
@@ -615,7 +659,7 @@ def register_personal_memory(
             )
         except SQLiteError as exc:
             logger.warning("memory_write_failed error=%s", type(exc).__name__)
-            await message.answer(memory_ui(lang, "save_failed"))
+            await memory_reply(message, memory_ui(lang, "save_failed"))
 
     @router.message(Command("memory"))
     async def menu(message: Message, command: CommandObject) -> None:
@@ -662,10 +706,12 @@ def register_personal_memory(
             None,
         )
         if matched_record is None:
-            await message.answer(memory_ui(lang, "none"))
+            await memory_reply(message, memory_ui(lang, "none"))
         else:
-            await message.answer(
+            await memory_reply(
+                message,
                 f"{memory_ui(lang, 'record_delete')}\n{matched_record.content}",
+                context_text=memory_ui(lang, "record_delete"),
                 parse_mode=None,
                 reply_markup=keyboard(
                     [(task_ui(lang, "delete"), _action(matched_record, "delete"))]
@@ -734,16 +780,17 @@ def register_personal_memory(
                 record_id, revision = args[0], int(args[1])
                 if action == "delete":
                     deleted = await store.delete(owner, record_id, revision=revision)
-                    await message.answer(
-                        memory_ui(lang, "record_deleted" if deleted else "record_changed")
+                    await memory_reply(
+                        message, memory_ui(lang, "record_deleted" if deleted else "record_changed")
                     )
                 elif action == "confirm":
                     route = await conversation_for(message, owner)
                     confirmed = not route.private and await store.confirm(
                         owner, record_id, revision, context_id=route.context_id
                     )
-                    await message.answer(
-                        memory_ui(lang, "record_confirmed" if confirmed else "record_unconfirmed")
+                    await memory_reply(
+                        message,
+                        memory_ui(lang, "record_confirmed" if confirmed else "record_unconfirmed"),
                     )
                 elif action in {"view", "edit"}:
                     records = await store.list_records(owner)
@@ -756,9 +803,10 @@ def register_personal_memory(
                         None,
                     )
                     if record is None:
-                        await message.answer(memory_ui(lang, "record_changed"))
+                        await memory_reply(message, memory_ui(lang, "record_changed"))
                     elif action == "edit":
-                        await message.answer(
+                        await memory_reply(
+                            message,
                             f"{memory_ui(lang, 'record_fix')}\n"
                             f"/memory edit {record.id}:{record.revision} {record.content}",
                             parse_mode=None,
@@ -777,4 +825,4 @@ def register_personal_memory(
                         )
         except SQLiteError as exc:
             logger.warning("memory_callback_failed error=%s", type(exc).__name__)
-            await message.answer(memory_ui(lang, "failure"))
+            await memory_reply(message, memory_ui(lang, "failure"))

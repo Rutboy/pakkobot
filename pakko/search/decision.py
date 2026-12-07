@@ -175,6 +175,15 @@ def _instruction(text: str) -> str:
     return unquoted_request(text).split(":", 1)[0].strip()
 
 
+ABOUT_PREVIOUS_REPLY = re.compile(
+    r"^(?:что это(?: вообще)?(?:,? (?:блять|блин),?)? (?:значит|означает)|"
+    r"(?:а )?почему(?: (?:сейчас )?(?:нужно|требуется) (?:это )?уточнен\w*)?|"
+    r"(?:а )?како\w* был[ао]? до этого|what does (?:that|this) mean|"
+    r"why did you say (?:that|this)|what was it before)[?.! ]*$",
+    re.I,
+)
+
+
 def _classify(
     command: str, topic: str, has_attachments: bool
 ) -> tuple[TaskType, SearchPolicy, str]:
@@ -237,6 +246,13 @@ def plan_request(
             topic = f"{topic} {_instruction(facts[:1200])}"
     task, search, reason = _classify(instruction, topic, has_attachments)
     explicit_web = reason == "explicit_web"
+    explains_context = bool(
+        not (has_attachments or explicit_web)
+        and (recent_user_text or reply_context or summary)
+        and ABOUT_PREVIOUS_REPLY.fullmatch(instruction)
+    )
+    if explains_context:
+        task, search, reason = TaskType.TRANSFORMATION, SearchPolicy.DISABLED, "context_explanation"
     if require_search:
         search, reason = SearchPolicy.REQUIRED, "scheduled_web"
     if (
@@ -314,7 +330,7 @@ def plan_request(
         search_blocked,
         high_stakes,
         has_attachments,
-        bool(CURRENT.search(topic) or MORE_CURRENT.search(topic)),
+        not explains_context and bool(CURRENT.search(topic) or MORE_CURRENT.search(topic)),
         explicit_recheck,
         rigorous,
     )

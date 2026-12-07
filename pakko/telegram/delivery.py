@@ -1,8 +1,10 @@
 import asyncio
 import logging
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextvars import ContextVar
 from sqlite3 import Error as SQLiteError
 from time import monotonic
+from typing import Any
 
 from aiogram.enums import ParseMode
 from aiogram.exceptions import TelegramAPIError, TelegramBadRequest, TelegramRetryAfter
@@ -21,6 +23,18 @@ from pakko.telegram.rich import rich_html
 from pakko.telegram.status import RequestStatus
 
 logger = logging.getLogger(__name__)
+
+control_delivery: ContextVar[
+    Callable[[Message, str, dict[str, Any], tuple[str, str] | None], Awaitable[Message]] | None
+] = ContextVar("control_delivery", default=None)
+
+
+async def control_reply(
+    message: Message, text: str, *, history: tuple[str, str] | None = None, **options: Any
+) -> Message:
+    if deliver := control_delivery.get():
+        return await deliver(message, text, options, history)
+    return await message.answer(text, **options)
 
 
 async def send_artifact(

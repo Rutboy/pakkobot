@@ -16,7 +16,7 @@ from pakko.request import RequestSlots
 from pakko.scheduling import ReminderService, ReminderSpec
 from pakko.summarization.service import SummarizationService
 from pakko.telegram.handlers import build_router
-from pakko.tools.control import ControlPlan
+from pakko.tools.control import ControlInterpretation
 
 
 async def test_private_controls_ignore_quoted_commands_and_unauthorized_callbacks(tmp_path):
@@ -32,7 +32,9 @@ async def test_private_controls_ignore_quoted_commands_and_unauthorized_callback
     repository = SQLiteMemoryRepository(settings.database_path)
     await repository.init()
     llm = AsyncMock(spec=OpenAIResponsesClient)
-    llm.structured_response.return_value = ControlPlan(actions=[], answer="")
+    llm.structured_response.return_value = ControlInterpretation(
+        actions=[], answer="", intent="answer", requests=[], answer_requires_actions=False
+    )
     llm.create_response.return_value = LLMResult("Ответ на цитату.", LLMUsage(), "model")
     memory = MemoryService(settings, repository)
     assistant = AssistantService(
@@ -109,7 +111,9 @@ async def test_daily_news_requires_confirmation_and_preserves_intent_after_timez
     repository = SQLiteMemoryRepository(settings.database_path)
     await repository.init()
     llm = AsyncMock(spec=OpenAIResponsesClient)
-    llm.structured_response.return_value = ControlPlan(actions=[], answer="")
+    llm.structured_response.return_value = ControlInterpretation(
+        actions=[], answer="", intent="answer", requests=[], answer_requires_actions=False
+    )
 
     def extract(messages, model, **kwargs):
         assert messages[-1]["content"] == "присылай главные новости об ИИ каждый день в 9 утра"
@@ -135,6 +139,9 @@ async def test_daily_news_requires_confirmation_and_preserves_intent_after_timez
                     }
                 ],
                 "answer": "",
+                "intent": "control",
+                "requests": [messages[-1]["content"]],
+                "answer_requires_actions": False,
             }
         )
 
@@ -240,7 +247,9 @@ async def test_settings_home_has_sections_without_flat_options(tmp_path):
     repository = SQLiteMemoryRepository(settings.database_path)
     await repository.init()
     llm = AsyncMock(spec=OpenAIResponsesClient)
-    llm.structured_response.return_value = ControlPlan(actions=[], answer="")
+    llm.structured_response.return_value = ControlInterpretation(
+        actions=[], answer="", intent="answer", requests=[], answer_requires_actions=False
+    )
     assistant = AssistantService(
         settings,
         MemoryService(settings, repository),
@@ -387,7 +396,9 @@ async def test_task_selection_handles_direct_text_but_skips_translation(
     await repository.init()
     await repository.set_user_preference(5, "timezone", "UTC")
     llm = AsyncMock(spec=OpenAIResponsesClient)
-    llm.structured_response.return_value = ControlPlan(actions=[], answer="")
+    llm.structured_response.return_value = ControlInterpretation(
+        actions=[], answer="", intent="answer", requests=[], answer_requires_actions=False
+    )
     llm.create_response.return_value = LLMResult(
         "Translated text",
         LLMUsage(),
@@ -418,6 +429,9 @@ async def test_task_selection_handles_direct_text_but_skips_translation(
                     }
                 ],
                 "answer": "",
+                "intent": "control",
+                "requests": [messages[-1]["content"]],
+                "answer_requires_actions": False,
             }
         )
 
@@ -477,7 +491,9 @@ async def test_natural_management_requires_confirmation_before_task_is_changed(t
         now,
     )
     llm = AsyncMock(spec=OpenAIResponsesClient)
-    llm.structured_response.return_value = ControlPlan(actions=[], answer="")
+    llm.structured_response.return_value = ControlInterpretation(
+        actions=[], answer="", intent="answer", requests=[], answer_requires_actions=False
+    )
     client_intents = {
         "Какие у меня есть напоминания?": ("list_reminders", ""),
         "Перенеси напоминание про отчёт на завтра": ("update_reminder", "tomorrow"),
@@ -508,6 +524,9 @@ async def test_natural_management_requires_confirmation_before_task_is_changed(t
                     }
                 ],
                 "answer": "",
+                "intent": "control",
+                "requests": [messages[-1]["content"]],
+                "answer_requires_actions": False,
             }
         )
 
