@@ -20,7 +20,7 @@ from pakko.scheduling import ReminderService, ReminderSpec
 from pakko.summarization.service import SummarizationService
 from pakko.telegram.handlers import build_router
 from pakko.telegram.reminders import deliver_reminder
-from pakko.tools.control import ControlPlan
+from pakko.tools.control import ControlInterpretation
 
 
 async def test_burst_drains_while_scheduled_generation_is_running(tmp_path):
@@ -59,7 +59,9 @@ async def test_burst_drains_while_scheduled_generation_is_running(tmp_path):
     interactive_release, queue_saturated = asyncio.Event(), asyncio.Event()
     active = peak = 0
     llm = AsyncMock(spec=OpenAIResponsesClient)
-    llm.structured_response.return_value = ControlPlan(actions=[], answer="")
+    llm.structured_response.return_value = ControlInterpretation(
+        actions=[], answer="", intent="answer", requests=[], answer_requires_actions=False
+    )
 
     async def generate(messages, *, budget, **kwargs):
         nonlocal active, peak

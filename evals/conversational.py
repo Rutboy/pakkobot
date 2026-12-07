@@ -97,6 +97,14 @@ class ObservedClient(OpenAIResponsesClient):
         super().__init__(settings, ledger)
         self.operations: list[str] = []
         self.proposals: list[dict] = []
+        self.search_results: list[tuple[bool, tuple[str, ...]]] = []
+
+    async def create_response(self, *args, **kwargs):
+        result = await super().create_response(*args, **kwargs)
+        self.search_results.append(
+            (result.web_search_used, tuple(source.url for source in result.evidence.sources))
+        )
+        return result
 
     async def structured_response(self, messages, response_model, **kwargs):
         result = await super().structured_response(messages, response_model, **kwargs)
@@ -332,6 +340,7 @@ async def run_case(
         session.messages.clear()
         client.operations.clear()
         client.proposals.clear()
+        client.search_results.clear()
         previous_cost = ledger.report()
         message = Message(
             message_id=index,
@@ -359,10 +368,18 @@ async def run_case(
             before, after, {**turn, "change": expected}, list(session.messages.values())
         )
         details_mismatch = assess_details(before_details, after_details, turn)
+        searched = any(used for used, _ in client.search_results)
+        urls = {url for _, sources in client.search_results for url in sources}
+        delivered_sources = sorted(
+            url for url in urls if any(url in reply for reply in session.messages.values())
+        )
+        search_ok = ("search" not in turn or turn["search"] == searched) and len(
+            delivered_sources
+        ) >= turn.get("min_sources", 0)
         rows.append(
             {
                 **score,
-                "ok": score["ok"] and (not details_mismatch or "checks" not in turn),
+                "ok": score["ok"] and search_ok and (not details_mismatch or "checks" not in turn),
                 "detail_mismatch": details_mismatch,
                 "state": after,
                 "details": after_details,
@@ -374,6 +391,9 @@ async def run_case(
                 else None,
                 "model_operations": client.operations.copy(),
                 "model_proposals": client.proposals.copy(),
+                "web_search_used": searched,
+                "delivered_sources": delivered_sources,
+                "search_ok": search_ok,
                 "latency_ms": round(elapsed, 2),
                 **{
                     key: round(value - previous_cost[key], 6) for key, value in current_cost.items()
@@ -447,8 +467,8 @@ async def run(limit: float, selected: list[dict], *, dataset: Path = HOLDOUT) ->
             chat_requests_per_minute=30,
             # Scheduler preflight checks its configured reserve without running any jobs here.
             # EvalLedger independently caps all actual provider attempts for the whole suite.
-            global_daily_budget_usd=max(limit, 0.30),
-            global_monthly_budget_usd=max(limit, 0.30),
+            global_daily_budget_usd=max(limit + 0.15, 0.30),
+            global_monthly_budget_usd=max(limit + 0.15, 0.30),
         )
         repository = SQLiteMemoryRepository(settings.database_path)
         await repository.init()

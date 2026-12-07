@@ -72,7 +72,7 @@ from pakko.tools.calculator import Computation, direct_calculation
 from pakko.tools.control import (
     CONTROL_ACTIONS,
     CONVERSATIONAL_CONTROL_PROMPT,
-    ControlPlan,
+    ControlInterpretation,
     EntityChoice,
 )
 from pakko.tools.registry import tools_for_question
@@ -101,8 +101,8 @@ WEB_SEARCH_UNAVAILABLE_PROMPT = """Веб-поиск недоступен из-�
 Ответь без веб-поиска: используй доступный контекст, знания модели и осторожные выводы.
 Не отказывайся от ответа только из-за отсутствия веб-проверки.
 Если вопрос зависит от свежих данных, кратко скажи пользователю,
-что интернет-проверка сейчас не сработала,
-и явно отдели уверенные факты от предположений."""
+что интернет-проверка сейчас не сработала. При отсутствии свежих источников
+ограничься доступными сведениями с явной датой, не составляй сводку из предположений."""
 
 EMPTY_RESPONSE_FALLBACK = (
     "Я не получил содержательный ответ от модели. Попробуйте переформулировать запрос "
@@ -165,7 +165,7 @@ class AssistantService:
         *,
         timezone: str | None = None,
         pending: dict[str, Any] | None = None,
-    ) -> ControlPlan:
+    ) -> ControlInterpretation:
         instructions = (
             f"{CONVERSATIONAL_CONTROL_PROMPT}\n{CONTROL_ACTIONS.describe_actions()}\n"
             f"For task items only:\n{task_extraction_prompt(datetime.now(UTC), timezone)}"
@@ -195,7 +195,7 @@ class AssistantService:
         messages.append({"role": "user", "content": text})
         return await self._llm.structured_response(
             messages,
-            ControlPlan,
+            ControlInterpretation,
             budget=budget,
             output_limit=1200,
         )
@@ -490,6 +490,19 @@ class AssistantService:
             current_plan.fresh or current_plan.search_policy == SearchPolicy.REQUIRED
         ):
             plan = replace(plan, search_policy=SearchPolicy.DISABLED, search_blocked=False)
+        if plan.search_blocked and plan.fresh and not (reply_context or input_attachments):
+            notice = f"{SEARCH_NOTICE} Для актуального ответа нужны свежие источники."
+            return PreparedAnswer(
+                notice,
+                context.generation,
+                user_text=(
+                    None if stateless or (conversation and conversation.private) else user_text
+                ),
+                search_policy=SearchPolicy.DISABLED,
+                assessment=assess_result(LLMResult(notice, LLMUsage(), "local"), plan),
+                model="local",
+                task=plan.task_type,
+            )
         if (
             self._settings.enable_exact_tools
             and plan.search_policy == SearchPolicy.AUTO

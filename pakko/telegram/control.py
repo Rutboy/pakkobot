@@ -15,7 +15,8 @@ from pakko.control import (
     pending_decision,
 )
 from pakko.memory.repository import Conversation
-from pakko.search.decision import TRANSFORM, unquoted_request
+from pakko.search.decision import ABOUT_PREVIOUS_REPLY, TRANSFORM, unquoted_request
+from pakko.telegram.delivery import control_reply
 from pakko.telegram.localization import settings_ui, task_ui, ui
 from pakko.telegram.personal_memory import private_owner
 from pakko.telegram.settings_menu import duration
@@ -35,7 +36,8 @@ from pakko.tools.scheduling import TaskIntent
 _INDIRECT = re.compile(
     r"^(?:перескажи|процитируй|представь|что если|если бы|как сказать|как написать|"
     r"как перевести|скажи,? что значит|проанализируй (?:эту фразу|текст)|"
-    r"в (?:документе|файле|статье|цитате) (?:сказано|написано|говорится)|"
+    r"(?:вот|приведи|покажи) пример|"
+    r"в (?:документе|файле|статье|цитате|инструкции) (?:сказано|написано|говорится)|"
     r"quote|imagine|what if|how (?:would|do) (?:you|i) say|analy[sz]e this (?:text|sentence)|"
     r"(?:the |this )?(?:document|article|message) says|example)\b",
     re.I,
@@ -51,6 +53,28 @@ _READ_ONLY = re.compile(
 _INFORMATION_QUESTION = re.compile(
     r"^(?:что такое|как (?:работа\w*|устроен\w*|реализова\w*)|зачем|"
     r"how (?:is|are|does)|why|what does|what is (?!my\b|our\b|your\b|the current\b))\b",
+    re.I,
+)
+_INFORMATION_DELIVERABLE = re.compile(
+    r"^(?:собери|подготовь|найди|сравни|составь|проверь|расскажи|объясни|"
+    r"сделай (?:отч[её]т|обзор)|compile|prepare|find|compare|draft|explain|"
+    r"put together|tell me|can you tell)\b",
+    re.I,
+)
+_FUTURE_DELIVERY = re.compile(
+    r"\b(?:кажд\w+|ежедневно|еженедельно|по будням|завтра|через|every|daily|weekly|"
+    r"tomorrow|in \d+|at \d{1,2}:\d{2})\b",
+    re.I,
+)
+_APP_SETTINGS_TARGET = re.compile(
+    r"\b(?:пакко|pakko|мо[ийея]\w*|у меня|этого чата|этого диалога|my|this chat)\b",
+    re.I,
+)
+_RESEARCH_REQUEST = re.compile(
+    r"\bисследуй(?:те)?\b|\b(?:проведи|сделай|запусти)(?:те)? "
+    r"(?:(?:глубокое|углубл[её]нное) )?исследование\b|"
+    r"^deep research\b|\b(?:conduct|do|run|start) (?:a )?deep research\b|"
+    r"\bresearch (?:this|further|in depth)\b",
     re.I,
 )
 _NEGATED_WRITE = re.compile(
@@ -233,7 +257,23 @@ class PreferenceControls:
         if intent.operation == "set_language" and outcome.status == "success" and outcome.fields:
             value = outcome.fields[0][1]
             lang = value if value in {"ru", "en"} and isinstance(value, str) else lang
-        sent = await message.answer(render_setting(outcome, intent, lang), parse_mode=None)
+        text = render_setting(outcome, intent, lang)
+        if intent.operation == "set_timezone" and outcome.status == "success":
+            previous = route.user_timezone if intent.scope == "user" else route.effective_timezone
+            text += "\n" + (
+                ui(
+                    lang,
+                    f"Прежний часовой пояс — {previous}.",
+                    f"Previous time zone was {previous}.",
+                )
+                if previous
+                else ui(
+                    lang,
+                    "Прежний часовой пояс не был задан.",
+                    "There was no previous time zone configured.",
+                )
+            )
+        sent = await control_reply(message, text, parse_mode=None)
         if (
             state
             and self.pending.get(route.context_id, PreferencePending) is state
@@ -270,10 +310,10 @@ class PreferenceControls:
         stale_reply = reply_id is not None and reply_id != state.prompt_id
         if decision == "cancel":
             if stale_reply:
-                await message.answer(task_ui(lang, "expired_action"), parse_mode=None)
+                await control_reply(message, task_ui(lang, "expired_action"), parse_mode=None)
                 return replace(state, following=None)
             self.pending.discard(route.context_id, PreferencePending)
-            await message.answer(task_ui(lang, "draft_discarded"), parse_mode=None)
+            await control_reply(message, task_ui(lang, "draft_discarded"), parse_mode=None)
             return replace(state, following=None)
         confirmed = state.confirmed
         intent = state.intent
@@ -287,7 +327,7 @@ class PreferenceControls:
         elif state.mode != "retry" or key not in _RETRY:
             return None
         if stale_reply:
-            await message.answer(task_ui(lang, "expired_action"), parse_mode=None)
+            await control_reply(message, task_ui(lang, "expired_action"), parse_mode=None)
             return replace(state, following=None)
         self.pending.discard(route.context_id, PreferencePending)
         outcome = await self.apply(
@@ -385,6 +425,56 @@ def cached_answer_intent(text: str) -> AnswerIntent | None:
     return None
 
 
+def supports_control_request(
+    text: str,
+    action: PreferenceIntent
+    | SettingsIntent
+    | ConversationIntent
+    | MemoryIntent
+    | AnswerIntent
+    | TaskIntent
+    | PendingInput,
+) -> bool:
+    if _NEGATED_WRITE.match(text) or ABOUT_PREVIOUS_REPLY.fullmatch(text):
+        return False
+    if not _INFORMATION_DELIVERABLE.match(text):
+        return True
+    if isinstance(action, AnswerIntent):
+        return action.operation != "research" or bool(_RESEARCH_REQUEST.search(text))
+    if isinstance(action, SettingsIntent) and action.operation == "get_settings":
+        return bool(_APP_SETTINGS_TARGET.search(text))
+    return isinstance(action, TaskIntent) and bool(_FUTURE_DELIVERY.search(text))
+
+
+def grounded_control_request(instruction: str, source: str) -> str:
+    source = source.strip().rstrip(".!?;,").strip()
+    if not source:
+        return ""
+    boundary = r"(?:[\n.,!?;]|\b(?:и|затем|and|then)\b)"
+    return (
+        source
+        if re.search(
+            rf"(?:^|{boundary})\s*{re.escape(source)}(?=\s*(?:$|{boundary}))",
+            instruction,
+            re.I,
+        )
+        else ""
+    )
+
+
+def original_answer_request(text: str, remainder: str) -> str:
+    words = remainder.split()
+    if not words:
+        return remainder
+    expected = " ".join(words).casefold().rstrip(".!?")
+    for match in re.finditer(re.escape(words[0]), text, re.I):
+        suffix = text[match.start() :]
+        plain = " ".join(unquoted_request(suffix).split()).casefold().rstrip(".!?")
+        if plain == expected:
+            return suffix.strip()
+    return remainder
+
+
 def operation_refusal(
     text: str,
     action: PreferenceIntent
@@ -394,18 +484,16 @@ def operation_refusal(
     | AnswerIntent
     | TaskIntent
     | PendingInput,
-) -> Literal["incompatible", "one_turn"] | None:
+    *,
+    source: str = "",
+) -> Literal["incompatible", "ordinary_answer"] | None:
     """Reject explicit contradictions without requiring a trigger for a write."""
     if isinstance(action, AnswerIntent):
-        if action.operation == "research" and (
-            _READ_ONLY.match(text)
-            or not re.search(
-                r"исследуй|исследован\w*|deep research|research (?:this|further|in depth)",
-                text,
-                re.I,
-            )
-        ):
-            return "incompatible"
+        if action.operation == "research":
+            if not _RESEARCH_REQUEST.search(source or text):
+                return "ordinary_answer"
+            if _READ_ONLY.match(source or text):
+                return "incompatible"
         return None
     if isinstance(action, SettingsIntent) and action.operation == "get_settings":
         return None
@@ -435,7 +523,7 @@ def operation_refusal(
     clauses = _CLAUSE_BREAK.split(relevant)
     if (
         not relevant
-        or _READ_ONLY.match(relevant)
+        or _READ_ONLY.match(source or relevant)
         or any(_NEGATED_WRITE.search(clause) for clause in clauses)
     ):
         return "incompatible"
@@ -449,7 +537,7 @@ def operation_refusal(
         return "incompatible"
     if isinstance(action, PreferenceIntent):
         if action.operation in {"set_search", "set_detail"} and _SINGLE_RESPONSE.search(text):
-            return "one_turn"
+            return "ordinary_answer"
         if action.scope == "user" and _LOCAL_SCOPE.search(text):
             return "incompatible"
         if action.operation == "set_timezone":

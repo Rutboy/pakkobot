@@ -40,6 +40,7 @@ from pakko.search.decision import (
     unquoted_request,
 )
 from pakko.telegram.actions import inline_button
+from pakko.telegram.delivery import control_reply
 from pakko.telegram.localization import profile_language, settings_ui, task_ui, ui
 from pakko.telegram.personal_memory import private_owner
 from pakko.telegram.reminders import KEY, RELATIVE, parse_local_time, parse_natural, parse_spec
@@ -72,7 +73,14 @@ _DRAFT_RULES = {
     "каждый день": "daily",
     "ежедневно": "daily",
     "daily": "daily",
+    "every day": "daily",
 }
+_STATED_SCHEDULE = re.compile(
+    r"\b(" + "|".join(map(re.escape, _DRAFT_RULES)) + r")\s+(?:в|at)\s+"
+    r"(\d{1,2}:\d{2}(?:\s+(?:утра|вечера|am|pm))?|\d{1,2}\s+(?:утра|вечера|am|pm))"
+    r"[.!]?$",
+    re.I,
+)
 
 
 def draft_parameter(text: str, intent: TaskIntent | None) -> str | None:
@@ -383,7 +391,8 @@ class TaskControls:
         expected: PendingTask | None = None,
     ) -> None:
         state = await self.remember(state, expected=expected)
-        sent = await message.answer(
+        sent = await control_reply(
+            message,
             task_ui(lang, label),
             parse_mode=None,
             reply_markup=ForceReply(),
@@ -411,7 +420,7 @@ class TaskControls:
             route, message.from_user.language_code if message.from_user else None
         )
         if not has_direct_text(message) or owner is None:
-            await message.answer(task_ui(lang, "private"), parse_mode=None)
+            await control_reply(message, task_ui(lang, "private"), parse_mode=None)
             return
         try:
             self.require(route, owner)
@@ -476,12 +485,13 @@ class TaskControls:
         else:
             code = "failure"
             logger.warning("task_operation_failed error=%s", type(exc).__name__)
-        await message.answer(task_ui(lang, code), parse_mode=None)
+        await control_reply(message, task_ui(lang, code), parse_mode=None)
 
     async def saved(self, message: Message, job: Reminder, lang: str) -> None:
         label = "reminder_saved" if job.spec.kind == "reminder" else "saved"
         when = task_date(job.due, job.spec.timezone, lang)
-        await message.answer(
+        await control_reply(
+            message,
             f"{task_ui(lang, label)}\n{task_ui(lang, 'next')} — {when} · {job.spec.timezone}",
             parse_mode=None,
         )
@@ -540,10 +550,10 @@ class TaskControls:
         stale_reply = state is not None and reply_id is not None and reply_id != state.prompt_id
         if state and pending_reply == "cancel":
             if stale_reply:
-                await message.answer(task_ui(lang, "expired_action"), parse_mode=None)
+                await control_reply(message, task_ui(lang, "expired_action"), parse_mode=None)
                 return True
             self.pending.discard(route.context_id, PendingTask)
-            await message.answer(task_ui(lang, "draft_discarded"), parse_mode=None)
+            await control_reply(message, task_ui(lang, "draft_discarded"), parse_mode=None)
             return True
         if state and state.mode in {"confirm", "delete"} and owner is not None:
             if pending_reply == "confirm":
@@ -573,7 +583,7 @@ class TaskControls:
                 selected = named[0] if len(named) == 1 else None
             if selected is not None:
                 if stale_reply:
-                    await message.answer(task_ui(lang, "expired_action"), parse_mode=None)
+                    await control_reply(message, task_ui(lang, "expired_action"), parse_mode=None)
                     return True
                 try:
                     await self.apply_intent(
@@ -623,7 +633,7 @@ class TaskControls:
                 await self.panel(message, owner, lang, page=0, edit=False)
                 return True
             if state is not None and stale_reply:
-                await message.answer(task_ui(lang, "expired_action"), parse_mode=None)
+                await control_reply(message, task_ui(lang, "expired_action"), parse_mode=None)
                 return True
             if state and state.mode == "personal_zone" and owner is not None:
                 value = parse_timezone(text)
@@ -642,7 +652,9 @@ class TaskControls:
                     raise
                 if not changed:
                     raise TaskError("expired_action")
-                await message.answer(task_ui(lang, "timezone_set", zone=value), parse_mode=None)
+                await control_reply(
+                    message, task_ui(lang, "timezone_set", zone=value), parse_mode=None
+                )
                 if state.on_saved is not None:
                     await state.on_saved()
                 return True
@@ -882,7 +894,7 @@ class TaskControls:
                     name = option.spec.title or option.spec.content[:100]
                     due = task_date(option.due, option.spec.timezone, lang)
                     lines.append(f"{index}. {name} · {due}")
-                sent = await message.answer("\n".join(lines), parse_mode=None)
+                sent = await control_reply(message, "\n".join(lines), parse_mode=None)
                 if self.current(route) is active and isinstance(sent, Message):
                     self.pending.put(route.context_id, replace(active, prompt_id=sent.message_id))
                 return
@@ -913,7 +925,7 @@ class TaskControls:
                     "Task paused." if paused else "Task resumed.",
                 )
             )
-            await message.answer(text, parse_mode=None)
+            await control_reply(message, text, parse_mode=None)
         elif intent.operation != "none":
             if (
                 (job or (state and state.spec))
@@ -952,6 +964,11 @@ class TaskControls:
     ) -> None:
         if error := self.service.kind_error(job.spec.kind if job else intent.kind):
             raise TaskError(error)
+        if intent.missing == "schedule" and (stated := _STATED_SCHEDULE.search(original.strip())):
+            cadence, clock = stated.groups()
+            local_time = parse_local_time(clock)
+            if local_time and _DRAFT_RULES[cadence.casefold()] == intent.rule:
+                intent = intent.model_copy(update={"missing": "", "time": local_time})
         if intent.missing and intent.missing != "target":
             await self.prompt(
                 message,
@@ -1102,7 +1119,8 @@ class TaskControls:
             ),
             expected=expected,
         )
-        sent = await message.answer(
+        sent = await control_reply(
+            message,
             "\n\n".join(lines),
             parse_mode=None,
             reply_markup=InlineKeyboardMarkup(
@@ -1203,7 +1221,7 @@ class TaskControls:
     ) -> Message | None:
         keyboard = InlineKeyboardMarkup(inline_keyboard=rows) if rows else None
         if not edit:
-            return await message.answer(text, reply_markup=keyboard, parse_mode=None)
+            return await control_reply(message, text, reply_markup=keyboard, parse_mode=None)
         try:
             await message.edit_text(text, reply_markup=keyboard, parse_mode=None)
         except TelegramBadRequest as exc:
@@ -1266,7 +1284,7 @@ class TaskControls:
                     context_generation=state.generation,
                 ):
                     raise TaskError("changed")
-                await message.answer(task_ui(lang, "cancelled"), parse_mode=None)
+                await control_reply(message, task_ui(lang, "cancelled"), parse_mode=None)
                 return
             if state.mode != "confirm" or state.spec is None:
                 raise TaskError("expired_action")
