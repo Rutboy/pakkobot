@@ -67,6 +67,7 @@ from pakko.search.decision import (
     SearchPolicy,
     TaskType,
     contains_private_data,
+    contains_public_search_span,
     plan_request,
     private_search_source,
     public_search_date_range,
@@ -1280,6 +1281,7 @@ class AssistantService:
             return None, None
         parameters: dict[str, list[str]] = {}
         period = None
+        period_from_current = False
         for item in decision.parameters:
             index = item.turn - turn_offset
             if not 0 <= index < len(sources):
@@ -1293,21 +1295,23 @@ class AssistantService:
                 or private_search_source(source)
                 or protected_literals([source])
                 or redact_protected(phrase, protected) != phrase
-                or not re.search(rf"(?<!\w){re.escape(phrase)}(?!\w)", unquoted_request(source))
+                or not contains_public_search_span(source, phrase)
             ):
                 return None, None
             if item.kind == "period":
                 if period is not None:
                     return None, None
                 period = (phrase, day)
+                period_from_current = index == len(sources) - 1
             else:
                 parameters.setdefault(item.kind, []).append(phrase)
         if not parameters.get("topic"):
             return None, None
         payload: dict[str, Any] = {"parameters": parameters, "local_date": local_date.isoformat()}
-        current_range = public_search_date_range([(unquoted_request(user_text), local_date)])
-        if current_range is not None:
-            return payload, current_range
+        if not period_from_current:
+            current_range = public_search_date_range([(unquoted_request(user_text), local_date)])
+            if current_range is not None:
+                return payload, current_range
         if period is not None:
             phrase, day = period
             payload["period"] = {"text": phrase, "local_date": day.isoformat()}

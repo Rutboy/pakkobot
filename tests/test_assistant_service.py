@@ -403,23 +403,32 @@ async def test_public_search_keeps_original_day_when_delivery_crosses_midnight(
         ("Сократи таблицу и проверь актуальные цены.", "search", "focus", "цены", True),
         ("Что приготовить из баклажанов?", "independent", "", "", False),
         ("¿Y el horario de ferris de Cádiz?", "new_search", "topic", "ferris de Cádiz", True),
+        ("山陽の方はどう？", "search", "scope", "山陽", True),
+        ("Проверь QWEN_INTERNAL_NAME.", "search", "scope", "QWEN", False),
+        ("Вместо последних 3 дней возьми за ноябрь.", "search", "period", "за ноябрь", True),
     ],
 )
 async def test_public_search_applies_only_grounded_semantic_parameters(
     tmp_path, message, mode, kind, phrase, web
 ) -> None:
     settings = make_settings()
+    japanese = message == "山陽の方はどう？"
+    source, topic = (
+        ("最近の東海道新幹線の運行情報を公式サイトで調べて。要点だけ。", "新幹線")
+        if japanese
+        else ("Собери новости о моделях ИИ за последние 3 дня.", "моделях ИИ")
+    )
     repo = SQLiteMemoryRepository(tmp_path / "context.sqlite3")
     await repo.init()
     context = await repo.get_context(123, 0)
     assert await repo.append_exchange(
         123,
-        "Собери новости о моделях ИИ за последние 3 дня.",
+        source,
         "Вот список известных вариантов. ANSWER_CANARY_22",
         context.generation,
         public_search_owner=1,
     )
-    parameters = [{"kind": "topic", "turn": 0, "text": "моделях ИИ"}] if mode == "search" else []
+    parameters = [{"kind": "topic", "turn": 0, "text": topic}] if mode == "search" else []
     if kind:
         parameters.append({"kind": kind, "turn": 1, "text": phrase})
     provider = AsyncMock(spec=OpenAIResponsesClient)
@@ -452,11 +461,13 @@ async def test_public_search_applies_only_grounded_semantic_parameters(
     if web:
         messages = calls[0].args[0]
         payload = json.loads(messages[-1]["content"])
-        assert payload["parameters"]["topic"] == (
-            [phrase] if mode == "new_search" else ["моделях ИИ"]
-        )
+        assert payload["parameters"]["topic"] == ([phrase] if mode == "new_search" else [topic])
         assert "ANSWER_CANARY_22" not in str(messages)
-        assert ("date_range" in payload) == (mode == "search")
+        assert ("date_range" in payload) == (
+            mode == "search" and not japanese and phrase != "за ноябрь"
+        )
+        if phrase == "за ноябрь":
+            assert payload["period"]["text"] == phrase
         assert answer.continues_public_search == (mode == "search")
         if kind in {"scope", "focus"}:
             assert payload["parameters"][kind] == [phrase]
