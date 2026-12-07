@@ -734,6 +734,7 @@ class SQLiteMemoryRepository:
         memory_source: tuple[int, int] | None = None,
         public_search_owner: int | None = None,
         continues_public_search: bool = False,
+        user_created_at: datetime | None = None,
     ) -> bool:
         now = self._now().isoformat()
         async with self._transaction() as db:
@@ -751,7 +752,13 @@ class SQLiteMemoryRepository:
                 """INSERT INTO messages(chat_id, role, content, created_at,
                                         public_search_owner, continues_public_search)
                    VALUES (?, 'user', ?, ?, ?, ?)""",
-                (chat_id, user_text, now, public_search_owner, int(continues_public_search)),
+                (
+                    chat_id,
+                    user_text,
+                    user_created_at.astimezone(UTC).isoformat() if user_created_at else now,
+                    public_search_owner,
+                    int(continues_public_search),
+                ),
             )
             if memory_source is not None:
                 await db.execute(
@@ -854,6 +861,8 @@ class SQLiteMemoryRepository:
         user_id: int,
         message_id: int,
         settings: Settings,
+        *,
+        assistant_message_id: int | None = None,
     ) -> bool:
         ttl = conversation.effective_ttl(settings)
         if ttl <= 0:
@@ -869,8 +878,17 @@ class SQLiteMemoryRepository:
                        JOIN messages AS message ON message.id = receipt.assistant_message_id
                        WHERE receipt.context_id = ? AND receipt.telegram_message_id = ?
                        AND receipt.user_id = ? AND julianday(chat.last_activity_at) > julianday(?)
-                       AND julianday(message.created_at) > julianday(?)""",
-                    (conversation.context_id, message_id, user_id, context_cutoff, message_cutoff),
+                       AND julianday(message.created_at) > julianday(?)
+                       AND (? IS NULL OR message.id = ?)""",
+                    (
+                        conversation.context_id,
+                        message_id,
+                        user_id,
+                        context_cutoff,
+                        message_cutoff,
+                        assistant_message_id,
+                        assistant_message_id,
+                    ),
                 )
             )
 

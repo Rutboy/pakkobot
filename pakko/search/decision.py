@@ -144,30 +144,28 @@ CONTINUATION = re.compile(
     r"^(?:а |и |тогда |and |what about |теперь )|^сравни в [\w-]+ и [\w-]+[.?!]?$",
     re.I,
 )
-PUBLIC_SEARCH_FOLLOW_UP = re.compile(
-    r"^(?:а (?:по|что (?:насч[её]т|с)|в|для|за)\b|"
-    r"(?:а |и )?(?:за|на) (?:последн\w+ |прошл\w+ |эт[ио] )?"
-    r"(?:выходн\w+|недел\w+|месяц\w*|год\w*|сутки|вчера|сегодня|\d+\b)|"
-    r"(?:what about|and (?:for|in|over|on)|over (?:the |last ))\b)",
-    re.I,
-)
-PUBLIC_SEARCH_WORDS = re.compile(
-    r"(?:а|и|по|что|с|насч[её]т|за|на|не|в|для|эт\w{1,2}|каки\w+|были?|есть|вышл\w*|"
-    r"ещ[её]|именно|только|нов(?:ых|ые|ым|ости|остей|остям)|модел\w*|релиз\w*|"
-    r"анонс\w*|запуск\w*|исследован\w*|инфраструктур\w*|регулирован\w*|"
-    r"рынк\w*|ии|последн\w*|прошл\w*|прошедш\w*|выходн\w*|сегодня|вчера|"
-    r"дня|дней|недел\w*|месяц\w*|год\w*|сутки|два|три|четыре|пять|шесть|семь|"
-    r"and|for|in|over|on|what|about|that|the|not|new|ai|model\w*|release\w*|"
-    r"research|announc\w*|last|past|weekend|days?|weeks?|two|three|four|five|six|seven|[0-9]{1,4})",
-    re.I,
-)
 RECENT_DAYS = re.compile(
     r"\bпоследн(?:ие|их) (\d{1,4}|два|три|четыре|пять|шесть|семь) (?:дня|дней)\b"
     r"|\b(?:last|past) (\d{1,4}|two|three|four|five|six|seven) days?\b",
     re.I,
 )
 RECENT_WEEKEND = re.compile(
-    r"\b(?:за (?:(прошлые|прошедшие|минувшие|эти) )?выходные|(last|this) weekend)\b",
+    r"\b(?:(?:за (?:(прошлые|прошедшие|минувшие|эти) )?|"
+    r"(прошлые|прошедшие|минувшие|эти) )выходные|(last|this|the) weekend)\b",
+    re.I,
+)
+RECENT_WEEK = re.compile(r"\b(?:за (?:последнюю )?неделю|(?:past|last) (?:one )?week)\b", re.I)
+PUBLIC_SEARCH_PRIVATE = re.compile(
+    r"[\w.+-]+@[\w.-]+\.[a-z]{2,}|(?:\+\d[ \d().-]{8,}\d)|"
+    r"\b(?:\d[ -]?){12,19}\b|\b(?:\d{1,3}\.){3}\d{1,3}\b|"
+    r"\b(?:мо(?:й|я|ё|е|ю|его|ему|им|ей|ем|ём|их|ими)|наш\w*|my|our)\s+"
+    r"(?:зарплат\w*|адрес\w*|телефон\w*|паспорт\w*|договор\w*|диагноз\w*|"
+    r"сотрудник\w*|клиент\w*|документ\w*|файл\w*|медкарт\w*|"
+    r"salary|address|phone|passport|contract|diagnosis|employee|client|document|"
+    r"appointment|(?:file|case|account|patient|record) (?:number|id))\b|"
+    r"\b(?:конфиденциальн\w*|внутренн\w+ документ\w*|личн\w+ заметк\w*|"
+    r"private (?:file|document|note)|confidential|internal document)\b|"
+    r"\b(?:снилс|инн|telegram handle)\s*[:=]",
     re.I,
 )
 OTHER_DATE_RANGE = re.compile(
@@ -218,27 +216,24 @@ def unquoted_request(text: str) -> str:
     return QUOTED.sub(" ", text).strip()
 
 
-def continues_public_search(text: str) -> bool:
-    # Only recognized edits to a public task may turn a non-standalone request into a web call.
-    numbers = re.findall(r"\d+", text)
-    return (
-        bool(PUBLIC_SEARCH_FOLLOW_UP.match(text))
-        and (not numbers or (len(numbers) == 1 and RECENT_DAYS.search(text) is not None))
-        and all(PUBLIC_SEARCH_WORDS.fullmatch(word) for word in re.findall(r"\w+", text))
-    )
+def private_search_source(text: str) -> bool:
+    return bool(PRIVATE.search(text) or PUBLIC_SEARCH_PRIVATE.search(text))
 
 
 def public_search_date_range(turns: list[tuple[str, date]]) -> tuple[date, date] | None:
     for request, local_date in reversed(turns):
         days_match = RECENT_DAYS.search(request)
         weekend_match = RECENT_WEEKEND.search(request)
+        week_match = RECENT_WEEK.search(request)
         if days_match and re.search(
             r"\b(?:не(?: за)?|not)\s+$", request[: days_match.start()], re.I
         ):
             days_match = None
         if weekend_match and re.search(r"\b(?:не|not)\s+$", request[: weekend_match.start()], re.I):
             weekend_match = None
-        if days_match and weekend_match:
+        if week_match and re.search(r"\b(?:не|not)\s+$", request[: week_match.start()], re.I):
+            week_match = None
+        if sum(match is not None for match in (days_match, weekend_match, week_match)) > 1:
             return None
         if days_match:
             value = (days_match[1] or days_match[2]).lower()
@@ -247,11 +242,13 @@ def public_search_date_range(turns: list[tuple[str, date]]) -> tuple[date, date]
                 return local_date - timedelta(days=days - 1), local_date
         if weekend_match:
             offset = (local_date.weekday() + 1) % 7
-            qualifier = (weekend_match[1] or weekend_match[2] or "").lower()
+            qualifier = next((value.lower() for value in weekend_match.groups() if value), "")
             if offset == 0 and qualifier in {"прошлые", "прошедшие", "минувшие", "last"}:
                 offset = 7
             sunday = local_date - timedelta(days=offset)
             return sunday - timedelta(days=1), sunday
+        if week_match:
+            return local_date - timedelta(days=6), local_date
         if OTHER_DATE_RANGE.search(request):
             # The user replaced the period. Leave other date expressions to the model.
             return None

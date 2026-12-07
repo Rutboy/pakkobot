@@ -4,13 +4,22 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+import pytest
+
 from pakko.assistant.service import SEARCH_NOTICE, AssistantService
 from pakko.config import Settings
-from pakko.llm.client import LLMInputAttachment, LLMResult, LLMUsage, WebSearchUnavailable
+from pakko.llm.client import (
+    LLMInputAttachment,
+    LLMResult,
+    LLMUsage,
+    OpenAIResponsesClient,
+    WebSearchUnavailable,
+)
 from pakko.llm.evidence import extract_evidence
 from pakko.memory.repository import ChatContext, SQLiteMemoryRepository
 from pakko.memory.service import LoadedContext, MemoryService
 from pakko.request import RequestBudget
+from pakko.tools.control import ContextualControlInterpretation
 
 
 class FakeMemory:
@@ -227,7 +236,31 @@ async def test_public_news_followups_search_with_only_the_same_users_public_cont
                 web_search_used=use_web_search,
             )
 
-    cfg = make_settings().model_copy(update={"max_recent_messages": 2})
+        async def structured_response(self, messages, schema, *, budget, **options):
+            text = messages[-1]["content"]
+            mode = "search" if text in turns else "restricted"
+            period_turn, period = (0, "последние 3 дня") if text == turns[1] else (2, "За выходные")
+            return schema.model_validate(
+                {
+                    "intent": "answer",
+                    "answer": text,
+                    "actions": [],
+                    "requests": [],
+                    "answer_requires_actions": False,
+                    "public_search": {
+                        "mode": mode,
+                        "parameters": [
+                            {"kind": "topic", "turn": 0, "text": "ИИ"},
+                            {"kind": "focus", "turn": 1, "text": "релизам новых моделей"},
+                            {"kind": "period", "turn": period_turn, "text": period},
+                        ]
+                        if mode == "search"
+                        else [],
+                    },
+                }
+            )
+
+    cfg = make_settings().model_copy(update={"max_recent_messages": 3})
     repo = SQLiteMemoryRepository(tmp_path / "search.sqlite3")
     await repo.init()
     memory = MemoryService(cfg, repo)
@@ -239,17 +272,16 @@ async def test_public_news_followups_search_with_only_the_same_users_public_cont
         "А по релизам новых моделей что?",
         "За выходные какие релизы были?",
     ]
-    for turn in turns:
+    for index, turn in enumerate(turns):
         budget = RequestBudget.start(cfg, user_id=1)
-        budget.calls_left = 1
+        budget.calls_left = 1 if index == 0 else 2
         budget.input_left = cfg.max_input_tokens
         answer = await assistant.prepare_answer(123, turn, budget=budget)
         assert await assistant.record_delivery(123, answer, answer.text)
 
     searches = [json.dumps(msgs, ensure_ascii=False) for msgs, web in provider.calls if web]
     assert len(searches) == 3
-    assert turns[0] in searches[1] and turns[1] in searches[1]
-    assert all(turn in searches[2] for turn in turns)
+    assert all(turn not in call for call in searches[1:] for turn in turns)
     assert all("PRIVATE_CANARY_42" not in call for call in searches)
 
     payloads = [json.loads(msgs[-1]["content"]) for msgs, web in provider.calls if web]
@@ -259,6 +291,7 @@ async def test_public_news_followups_search_with_only_the_same_users_public_cont
         "through": first_day.isoformat(),
     }
     assert payloads[0]["date_range"] == payloads[1]["date_range"] == three_days
+    assert payloads[2]["parameters"] == {"topic": ["ИИ"], "focus": ["релизам новых моделей"]}
 
     last_day = date.fromisoformat(payloads[2]["local_date"])
     sunday = last_day - timedelta(days=(last_day.weekday() + 1) % 7)
@@ -272,12 +305,13 @@ async def test_public_news_followups_search_with_only_the_same_users_public_cont
     assert all(not web for _, web in provider.calls)
 
     provider.calls.clear()
-    await assistant.prepare_answer(
+    private = await assistant.prepare_answer(
         123,
         "А по моей зарплате 183000 рублей чем лучше распорядиться?",
         budget=RequestBudget.start(cfg, user_id=1),
     )
     assert all(not web for _, web in provider.calls)
+    assert "без личных или закрытых данных" in private.text
 
 
 async def test_answer_uses_web_search_for_current_data() -> None:
@@ -290,6 +324,144 @@ async def test_answer_uses_web_search_for_current_data() -> None:
 
     assert answer.endswith("Sources disagree.")
     assert [use_web_search for _, use_web_search in llm.calls] == [True]
+
+
+async def test_public_search_keeps_original_day_when_delivery_crosses_midnight(
+    tmp_path, monkeypatch
+) -> None:
+    now = datetime(2026, 12, 7, 23, 59, tzinfo=UTC)
+
+    class FrozenDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now.astimezone(tz) if tz else now.replace(tzinfo=None)
+
+    monkeypatch.setattr("pakko.assistant.service.datetime", FrozenDateTime)
+    monkeypatch.setattr("pakko.memory.service.datetime", FrozenDateTime)
+    settings = make_settings()
+    repo = SQLiteMemoryRepository(tmp_path / "midnight.sqlite3")
+    monkeypatch.setattr(repo, "_now", lambda: now)
+    await repo.init()
+    provider = AsyncMock(spec=OpenAIResponsesClient)
+    provider.create_response.side_effect = lambda *args, **kwargs: make_result(
+        "Сводка с результатами.", web_search_used=kwargs["use_web_search"]
+    )
+    provider.structured_response.return_value = ContextualControlInterpretation.model_validate(
+        {
+            "intent": "answer",
+            "answer": "",
+            "actions": [],
+            "requests": [],
+            "answer_requires_actions": False,
+            "public_search": {
+                "mode": "search",
+                "parameters": [
+                    {"kind": "topic", "turn": 0, "text": "ИИ"},
+                    {"kind": "period", "turn": 0, "text": "последние 3 дня"},
+                ],
+            },
+        }
+    )
+    service = AssistantService(
+        settings, MemoryService(settings, repo), provider, FakeSummarization()
+    )  # type: ignore[arg-type]
+    root = await service.prepare_answer(
+        123,
+        "Собери новости об ИИ за последние 3 дня.",
+        budget=RequestBudget.start(settings, user_id=1),
+    )
+    now += timedelta(minutes=2)
+    assert await service.record_delivery(123, root, root.text)
+    await service.prepare_answer(
+        123, "А про Qwen?", budget=RequestBudget.start(settings, user_id=1)
+    )
+    payload = json.loads(provider.create_response.await_args.args[0][-1]["content"])
+    assert payload["date_range"] == {"from": "2026-12-05", "through": "2026-12-07"}
+
+
+@pytest.mark.parametrize(
+    ("message", "mode", "kind", "phrase", "web"),
+    [
+        ("А что у китайцев?", "search", "scope", "у китайцев", True),
+        ("А что выпустила Google?", "search", "scope", "Google", True),
+        ("А по Qwen есть что-нибудь?", "search", "scope", "Qwen", True),
+        ("А что насчёт Qwen?", "search", "scope", "Qwen", True),
+        ("А какие модели можно скачать?", "search", "focus", "можно скачать", True),
+        ("А что с открытыми весами?", "search", "focus", "с открытыми весами", True),
+        ("А по моделям с открытыми весами?", "search", "focus", "с открытыми весами", True),
+        ("А за неделю?", "search", "period", "за неделю", True),
+        ("А по стоимости?", "search", "focus", "стоимости", True),
+        ("Какая из них лучше?", "reuse", "", "", False),
+        ("А если у меня видеокарта на 12 ГБ?", "reuse", "", "", False),
+        ("Расскажи подробнее о второй.", "reuse", "", "", False),
+        ("Это точно актуально?", "search", "", "", True),
+        ("Нет, я спрашивал про прошлые выходные.", "search", "period", "прошлые выходные", True),
+        ("А что у китайцев?", "search", "scope", "ANSWER_CANARY_22", False),
+        ("А что с «QUOTED_CANARY_22»?", "search", "scope", "QUOTED_CANARY_22", False),
+        ("А в моём файле? user-canary@example.invalid", "search", "focus", "файле", False),
+        ("Check my file number PATIENT_CANARY_51.", "search", "focus", "PATIENT_CANARY_51", False),
+        ("Сократи таблицу и проверь актуальные цены.", "search", "focus", "цены", True),
+        ("Что приготовить из баклажанов?", "independent", "", "", False),
+        ("¿Y el horario de ferris de Cádiz?", "new_search", "topic", "ferris de Cádiz", True),
+    ],
+)
+async def test_public_search_applies_only_grounded_semantic_parameters(
+    tmp_path, message, mode, kind, phrase, web
+) -> None:
+    settings = make_settings()
+    repo = SQLiteMemoryRepository(tmp_path / "context.sqlite3")
+    await repo.init()
+    context = await repo.get_context(123, 0)
+    assert await repo.append_exchange(
+        123,
+        "Собери новости о моделях ИИ за последние 3 дня.",
+        "Вот список известных вариантов. ANSWER_CANARY_22",
+        context.generation,
+        public_search_owner=1,
+    )
+    parameters = [{"kind": "topic", "turn": 0, "text": "моделях ИИ"}] if mode == "search" else []
+    if kind:
+        parameters.append({"kind": kind, "turn": 1, "text": phrase})
+    provider = AsyncMock(spec=OpenAIResponsesClient)
+    provider.structured_response.return_value = ContextualControlInterpretation.model_validate(
+        {
+            "intent": "answer",
+            "actions": [],
+            "requests": [],
+            "answer": message,
+            "answer_requires_actions": False,
+            "public_search": {"mode": mode, "parameters": parameters},
+        }
+    )
+    provider.create_response.return_value = make_result("Ответ.", web_search_used=web)
+    assistant = AssistantService(
+        settings, MemoryService(settings, repo), provider, FakeSummarization()
+    )  # type: ignore[arg-type]
+    answer = await assistant.prepare_answer(
+        123, message, budget=RequestBudget.start(settings, user_id=1)
+    )
+
+    provider.structured_response.assert_awaited_once()
+    calls = [
+        call for call in provider.create_response.await_args_list if call.kwargs["use_web_search"]
+    ]
+    assert len(calls) == int(web)
+    if mode == "search" and not web:
+        assert "публичн" in answer.text.lower()
+        assert answer.public_search_owner is None
+    if web:
+        messages = calls[0].args[0]
+        payload = json.loads(messages[-1]["content"])
+        assert payload["parameters"]["topic"] == (
+            [phrase] if mode == "new_search" else ["моделях ИИ"]
+        )
+        assert "ANSWER_CANARY_22" not in str(messages)
+        assert ("date_range" in payload) == (mode == "search")
+        assert answer.continues_public_search == (mode == "search")
+        if kind in {"scope", "focus"}:
+            assert payload["parameters"][kind] == [phrase]
+    if mode in {"reuse", "independent"}:
+        assert answer.public_search_owner == (1 if mode == "reuse" else None)
 
 
 async def test_answer_respects_disabled_web_search_setting() -> None:

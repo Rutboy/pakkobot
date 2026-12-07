@@ -71,6 +71,7 @@ class MemoryService:
         memory_source: tuple[int, int] | None = None,
         public_search_owner: int | None = None,
         continues_public_search: bool = False,
+        user_created_at: datetime | None = None,
     ) -> bool:
         return await self._repository.append_exchange(
             chat_id,
@@ -83,6 +84,7 @@ class MemoryService:
             memory_source=memory_source,
             public_search_owner=public_search_owner,
             continues_public_search=continues_public_search,
+            user_created_at=user_created_at,
         )
 
     async def latest_document(
