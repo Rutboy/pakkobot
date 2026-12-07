@@ -1825,6 +1825,12 @@ async def _process_message(
         conversation=prompt_conversation,
         personal_message_id=message.message_id if verified_private_text else None,
         request_instructions=request_instructions,
+        allow_public_search_context=(
+            not action
+            and len(batch) == 1
+            and has_direct_text(message)
+            and (message.text or "").strip() == user_text.strip()
+        ),
     )
     if action and action[0] == "shorter" and action[1].sources and prepared.user_text:
         label = ui(language, "Источники исходного ответа", "Sources from the original answer")

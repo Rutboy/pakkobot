@@ -1,5 +1,5 @@
 import json
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -13,7 +13,7 @@ from pakko.llm.context import build_context, estimate_messages
 from pakko.llm.evidence import Citation, EvidenceBundle, Source, extract_evidence, source_url
 from pakko.memory.repository import MessageRecord
 from pakko.request import RequestBudget, RequestLimitError
-from pakko.search.decision import SearchPolicy, plan_request
+from pakko.search.decision import SearchPolicy, plan_request, public_search_date_range
 from pakko.telegram.formatting import plain_text_fallback, telegram_chunks
 from pakko.telegram.rich import rich_html
 
@@ -22,6 +22,17 @@ def settings(**overrides):
     return Settings(
         telegram_bot_token="123:test", openai_api_key="test", _env_file=None, **overrides
     )
+
+
+def test_public_date_range_honors_weekend_corrections():
+    sunday = date(2026, 12, 6)
+    previous = [("Новости ИИ за последние три дня", sunday)]
+    assert public_search_date_range(
+        [*previous, ("За выходные, а не за последние три дня, какие релизы были?", sunday)]
+    ) == (date(2026, 12, 5), sunday)
+    assert public_search_date_range(
+        [*previous, ("Какие релизы были за прошлые выходные?", sunday)]
+    ) == (date(2026, 11, 28), date(2026, 11, 29))
 
 
 @pytest.mark.parametrize(

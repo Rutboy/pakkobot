@@ -9,6 +9,7 @@ from pakko.memory.repository import (
     ChatContext,
     DeliveryReceipt,
     LinkedAnswer,
+    MessageRecord,
     SQLiteMemoryRepository,
 )
 
@@ -52,6 +53,11 @@ class MemoryService:
             )
         return LoadedContext(context=context)
 
+    async def recent_user_messages(self, chat_id: int, generation: str) -> list[MessageRecord]:
+        return await self._repository.recent_user_messages(
+            chat_id, generation, self._settings.max_recent_messages
+        )
+
     async def append_exchange(
         self,
         chat_id: int,
@@ -63,6 +69,8 @@ class MemoryService:
         receipt: DeliveryReceipt | None = None,
         document: DocumentSnapshot | None = None,
         memory_source: tuple[int, int] | None = None,
+        public_search_owner: int | None = None,
+        continues_public_search: bool = False,
     ) -> bool:
         return await self._repository.append_exchange(
             chat_id,
@@ -73,6 +81,8 @@ class MemoryService:
             receipt=receipt,
             document=document,
             memory_source=memory_source,
+            public_search_owner=public_search_owner,
+            continues_public_search=continues_public_search,
         )
 
     async def latest_document(

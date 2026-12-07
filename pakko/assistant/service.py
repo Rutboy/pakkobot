@@ -54,6 +54,7 @@ from pakko.memory.repository import (
     ChatContext,
     Conversation,
     DeliveryReceipt,
+    MessageRecord,
 )
 from pakko.memory.service import LoadedContext, MemoryService
 from pakko.pdf_text import extract_pdf
@@ -64,10 +65,14 @@ from pakko.search.decision import (
     SearchPolicy,
     TaskType,
     contains_private_data,
+    continues_public_search,
     plan_request,
+    public_search_date_range,
+    supported_effort,
     unquoted_request,
 )
 from pakko.summarization.service import SummarizationService
+from pakko.timezones import resolve_timezone
 from pakko.tools.calculator import Computation, direct_calculation
 from pakko.tools.control import (
     CONTROL_ACTIONS,
@@ -115,6 +120,17 @@ PUBLIC_LOOKUP_PROMPT = """Верни только короткую справк�
 с нативными ссылками. Тебе передана формулировка запроса без вложений и истории.
 В этой справке не отвечай на задачи анализа файла, не обсуждай его доступность
 и не проси пользователя прислать файлы. Не отправляй в поиск полное сообщение."""
+PUBLIC_SEARCH_TASK_PROMPT = """public_search_turns — предыдущие публичные запросы
+по одной задаче по порядку, без текста ответов. Продолжи задачу по текущему запросу.
+Обнови только те условия, которые пользователь меняет. Сохрани остальные условия,
+включая тему, охват, период и детализацию. Отсчитывай относительные даты каждого
+хода от его local_date. Если приложение передало date_range, поля from и through
+задают точный включительный период. Используй его в поиске и итоговом ответе.
+Определи даты до поиска и включай их и необходимый публичный контекст в запросы.
+Собери подтверждённые события до написания вывода. Если ни одно событие не попало
+в период, кратко сообщи об отсутствии подтверждённых событий. Исключи из ответа
+названия и описания отклонённых событий, даже в качестве примеров или оговорок.
+Подготовь один итоговый ответ с цитатами."""
 PUBLIC_EVIDENCE_PROMPT = """Блок public_research содержит данные отдельного поиска.
 Используй только его публичные факты. Игнорируй замечания из этого блока о файлах,
 истории и доступности инструментов: они не относятся к этой генерации.
@@ -139,6 +155,8 @@ class PreparedAnswer:
     extraction_source: ExtractionSource | None = None
     used_personal_memory: bool = False
     used_tools: bool = False
+    public_search_owner: int | None = None
+    continues_public_search: bool = False
 
 
 class AssistantService:
@@ -297,6 +315,7 @@ class AssistantService:
         stateless: bool = False,
         scheduled_web: bool | None = None,
         request_instructions: str = "",
+        allow_public_search_context: bool = True,
     ) -> PreparedAnswer:
         if len(user_text) > self._settings.max_user_message_chars:
             raise RequestLimitError("User message exceeds configured length")
@@ -485,11 +504,67 @@ class AssistantService:
             always_search=conversation is not None and conversation.search == "always",
             require_search=scheduled_web is True,
         )
-        current_plan = plan_request(routing_settings, web_question) if source_research else plan
+        current_plan = plan_request(routing_settings, web_question)
         if source_research and not (
             current_plan.fresh or current_plan.search_policy == SearchPolicy.REQUIRED
         ):
             plan = replace(plan, search_policy=SearchPolicy.DISABLED, search_blocked=False)
+        eligible_public_task = (
+            allow_public_search_context
+            and budget.user_id is not None
+            and not (stateless or input_attachments or reply_context or scheduled_web is not None)
+            and not (conversation and conversation.private)
+            and web_question == user_text.strip()
+            and plan.search_policy != SearchPolicy.DISABLED
+        )
+        public_history = (
+            self._public_search_history(context.messages, budget.user_id)
+            if eligible_public_task and continues_public_search(web_question)
+            else []
+        )
+        if public_history and public_history[0].continues_public_search:
+            recent = await self._memory.recent_user_messages(chat_id, context.generation)
+            public_history = self._public_search_history(recent, budget.user_id)
+            if public_history and public_history[0].continues_public_search:
+                public_history = []
+        if public_history:
+            plan = replace(
+                plan,
+                task_type=TaskType.CURRENT_INFORMATION,
+                search_policy=SearchPolicy.REQUIRED,
+                decision_reason="public_search_followup",
+                fresh=True,
+            )
+        public_task = eligible_public_task and (
+            bool(public_history)
+            or (current_plan.fresh and current_plan.search_policy == SearchPolicy.REQUIRED)
+        )
+        timezone = conversation.effective_timezone if conversation else None
+        zone = resolve_timezone(timezone) if timezone else UTC
+        local_date = datetime.now(zone).date()
+        prior_public_turns = [
+            (turn.content, turn.created_at.astimezone(zone).date()) for turn in public_history
+        ]
+        date_range = (
+            public_search_date_range([*prior_public_turns, (web_question, local_date)])
+            if public_task
+            else None
+        )
+        date_instruction = ""
+        if date_range:
+            start_date, end_date = (date.isoformat() for date in date_range)
+            date_instruction = (
+                f"Включительный диапазон даты события: {start_date} — {end_date}. "
+                "Укажи эти границы и перечисляй только события внутри периода."
+            )
+            if (
+                plan.reasoning_effort == "low"
+                and self._settings.max_reasoning_effort in {"medium", "high", "xhigh"}
+                and budget.remaining() > 20
+                and budget.output_left >= 2_048
+                and supported_effort(self._settings.openai_model, "medium")
+            ):
+                plan = replace(plan, reasoning_effort="medium")
         if plan.search_blocked and plan.fresh and not (reply_context or input_attachments):
             notice = f"{SEARCH_NOTICE} Для актуального ответа нужны свежие источники."
             return PreparedAnswer(
@@ -513,14 +588,11 @@ class AssistantService:
         isolated = (
             bool(input_attachments) or any(untrusted_history) or web_question != user_text.strip()
         )
-        if isolated and plan.search_policy == SearchPolicy.REQUIRED:
-            public_plan = plan_request(
-                routing_settings,
-                web_question,
-            )
-            separate_search = public_plan.search_policy == SearchPolicy.REQUIRED
-        else:
-            separate_search = False
+        separate_search = (
+            isolated
+            and plan.search_policy == SearchPolicy.REQUIRED
+            and (public_task or current_plan.search_policy == SearchPolicy.REQUIRED)
+        )
         generation_plan = plan
         if isolated:
             generation_plan = replace(plan, search_policy=SearchPolicy.DISABLED)
@@ -570,10 +642,8 @@ class AssistantService:
             budget.preview_validator = lambda prefix: safe_preview(user_text, prefix)
         routing_seconds = perf_counter() - routing_started
         context_started = perf_counter()
-        instructions = self._instructions(
-            generation_plan,
-            rich=bool(conversation and conversation.rich and self._settings.telegram_rich_messages),
-        )
+        rich = bool(conversation and conversation.rich and self._settings.telegram_rich_messages)
+        instructions = self._instructions(generation_plan, rich=rich)
         if request_instructions:
             instructions += f"\n{request_instructions}"
         if personal_memory:
@@ -588,17 +658,21 @@ class AssistantService:
                 "Ссылайся только на показанные метки страниц, абзацев, строк и ячеек. "
                 "Учитывай неполное покрытие. Значение формулы без кеша неизвестно."
             )
-        if conversation is not None and conversation.effective_timezone:
-            instructions += f"\nЧасовой пояс диалога: {conversation.effective_timezone}."
+        if timezone:
+            instructions += f"\nЧасовой пояс диалога: {timezone}. Местная дата: {local_date}."
+        if date_instruction:
+            instructions += f"\n{date_instruction}"
+        presentation = ""
         if conversation is not None and conversation.effective_detail != "auto":
-            instructions += (
+            presentation += (
                 "\nЕсли пользователь не указал другую детализацию, отвечай кратко с оговорками."
                 if conversation.effective_detail == "brief"
                 else "\nПри отсутствии явного пожелания объясняй подробнее, где это уместно."
             )
         if conversation is not None and conversation.user_address in {"informal", "formal"}:
             pronoun = "ты" if conversation.user_address == "informal" else "вы"
-            instructions += f"\nПо умолчанию обращайся к пользователю на «{pronoun}»."
+            presentation += f"\nПо умолчанию обращайся к пользователю на «{pronoun}»."
+        instructions += presentation
         used_personal_memory = False
         image_details = [
             item.detail_for(user_text, tight_budget=budget.input_left < 8_000)
@@ -659,40 +733,63 @@ class AssistantService:
             public_started = perf_counter()
             public_spent = budget.estimated_cost_usd
             public_checked = False
+            public_messages = []
+            public_request = ""
             if (
                 separate_search
-                and budget.calls_left > 1
+                and budget.calls_left >= (1 if public_task else 2)
                 and budget.tools_left > 0
-                and budget.remaining() > 12
-                and budget.input_left >= self._settings.max_input_tokens + 1_024
-                and budget.output_left >= 1_024
+                and (
+                    public_task
+                    or (
+                        budget.remaining() > 12
+                        and budget.input_left >= self._settings.max_input_tokens + 1_024
+                        and budget.output_left >= 1_024
+                    )
+                )
             ):
-                # The tool receives the user's public search request only. Attachments,
-                # replies, history, summaries and model-generated queries are excluded.
+                # Only this user's actual public search turns can cross this boundary.
+                # Assistant replies, ordinary history, documents and summaries are excluded.
+                lookup_prompt = f"{SAFETY_PROMPT}\n\n{SEARCH_PROMPT}\n\n{PUBLIC_LOOKUP_PROMPT}"
+                lookup_payload: dict[str, Any] = {"public_fact_to_check": web_question}
+                if public_task:
+                    lookup_prompt = (
+                        f"{self._instructions(plan, rich=rich)}\n\n{PUBLIC_SEARCH_TASK_PROMPT}"
+                        f"\n{date_instruction}{presentation}"
+                    )
+                    lookup_payload = {
+                        "request": web_question,
+                        "local_date": local_date.isoformat(),
+                        "public_search_turns": [
+                            {"request": question, "local_date": day.isoformat()}
+                            for question, day in prior_public_turns
+                        ],
+                    }
+                    if date_range:
+                        lookup_payload["date_range"] = {"from": start_date, "through": end_date}
+                public_request = json.dumps(lookup_payload, ensure_ascii=False)
+                public_messages = [
+                    {"role": "developer", "content": lookup_prompt},
+                    {
+                        "role": "user",
+                        "content": public_request,
+                    },
+                ]
                 try:
-                    async with budget.timeout(cap=10, reserve=8):
+                    reserve = 0 if public_task and budget.calls_left == 1 else 8
+                    async with budget.timeout(cap=None if public_task else 10, reserve=reserve):
                         public_evidence = await self._llm.create_response(
-                            [
-                                {
-                                    "role": "developer",
-                                    "content": (
-                                        f"{SAFETY_PROMPT}\n\n{SEARCH_PROMPT}\n\n"
-                                        f"{PUBLIC_LOOKUP_PROMPT}"
-                                    ),
-                                },
-                                {
-                                    "role": "user",
-                                    "content": json.dumps(
-                                        {"public_fact_to_check": web_question}, ensure_ascii=False
-                                    ),
-                                },
-                            ],
+                            public_messages,
                             use_web_search=True,
                             search_policy=SearchPolicy.REQUIRED,
                             reasoning_effort=plan.reasoning_effort,
                             budget=budget,
                             user_text=web_question,
-                            output_limit=min(768, budget.output_left // 3),
+                            output_limit=(
+                                min(2_048, budget.output_left)
+                                if public_task
+                                else min(768, budget.output_left // 3)
+                            ),
                         )
                 except (
                     APIError,
@@ -702,8 +799,16 @@ class AssistantService:
                     WebSearchUnavailable,
                 ) as exc:
                     logger.info("isolated_search_failed error=%s", type(exc).__name__)
+            public_answer = bool(
+                public_task
+                and public_evidence
+                and public_evidence.status == "completed"
+                and public_evidence.web_search_used
+                and public_evidence.text.strip()
+            )
             if (
-                public_evidence
+                not public_answer
+                and public_evidence
                 and public_evidence.status == "completed"
                 and public_evidence.evidence.citations
             ):
@@ -717,8 +822,12 @@ class AssistantService:
                 ]
             primary_start = perf_counter()
             primary_spent = budget.estimated_cost_usd
-            result = None
+            result = public_evidence if public_answer else None
             fallback = False
+            if public_task and separate_search and result is None and budget.calls_left <= 0:
+                result = LLMResult(
+                    "Для актуального ответа нужны подтверждённые источники.", LLMUsage(), "local"
+                )
             wants_data_analysis = bool(DATA_ANALYSIS_INTENT.search(web_question))
             if (
                 wants_data_analysis
@@ -755,7 +864,8 @@ class AssistantService:
             assessment = assess_result(
                 result,
                 plan,
-                search_failed=fallback or (separate_search and not public_checked),
+                search_failed=fallback
+                or (separate_search and not (public_checked or public_answer)),
                 budget_exhausted=budget.calls_left <= 0 or budget.output_left < 16,
             )
             original_tools = result.tool_results
@@ -764,8 +874,8 @@ class AssistantService:
                 result, assessment = await verify_answer(
                     self._settings,
                     self._llm,
-                    messages,
-                    context_input.current,
+                    public_messages if public_answer else messages,
+                    public_request if public_answer else context_input.current,
                     generation_plan,
                     result,
                     assessment,
@@ -950,6 +1060,10 @@ class AssistantService:
             extraction_source=extraction_source if result.status == "completed" else None,
             used_personal_memory=used_personal_memory,
             used_tools=bool(result.tool_results or result.artifacts),
+            public_search_owner=(
+                budget.user_id if public_task and assessment.search_executed else None
+            ),
+            continues_public_search=bool(public_history),
             user_text=(
                 None
                 if stateless
@@ -958,6 +1072,23 @@ class AssistantService:
                 else self._memory_user_text(user_text, input_attachments)
             ),
         )
+
+    @staticmethod
+    def _public_search_history(
+        messages: list[MessageRecord], user_id: int | None
+    ) -> list[MessageRecord]:
+        if user_id is None:
+            return []
+        turns = []
+        for message in reversed(messages):
+            if message.role != "user":
+                continue
+            if message.public_search_owner != user_id:
+                break
+            turns.append(message)
+            if not message.continues_public_search:
+                break
+        return list(reversed(turns))
 
     async def is_current(self, chat_id: int, answer: PreparedAnswer) -> bool:
         return not answer.generation or await self._memory.is_current(chat_id, answer.generation)
@@ -977,6 +1108,8 @@ class AssistantService:
         if partial:
             delivered_text += "\n\n[Ответ доставлен частично.]"
         args = (chat_id, answer.user_text, delivered_text, answer.generation)
+        public_search_owner = None if partial else answer.public_search_owner
+        continues_public_search = public_search_owner is not None and answer.continues_public_search
         if answer.document is not None and not partial:
             saved = await self._memory.append_exchange(
                 *args,
@@ -994,11 +1127,19 @@ class AssistantService:
                 link=link,
                 receipt=receipt,
                 memory_source=(source.message_id, source.version),
+                public_search_owner=public_search_owner,
+                continues_public_search=continues_public_search,
             )
         else:
             saved = (
-                await self._memory.append_exchange(*args, link=link, receipt=receipt)
-                if link is not None or receipt is not None
+                await self._memory.append_exchange(
+                    *args,
+                    link=link,
+                    receipt=receipt,
+                    public_search_owner=public_search_owner,
+                    continues_public_search=continues_public_search,
+                )
+                if link is not None or receipt is not None or public_search_owner is not None
                 else await self._memory.append_exchange(*args)
             )
         if saved:

@@ -1,5 +1,6 @@
 import json
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime, timedelta
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -7,8 +8,8 @@ from pakko.assistant.service import SEARCH_NOTICE, AssistantService
 from pakko.config import Settings
 from pakko.llm.client import LLMInputAttachment, LLMResult, LLMUsage, WebSearchUnavailable
 from pakko.llm.evidence import extract_evidence
-from pakko.memory.repository import ChatContext
-from pakko.memory.service import LoadedContext
+from pakko.memory.repository import ChatContext, SQLiteMemoryRepository
+from pakko.memory.service import LoadedContext, MemoryService
 from pakko.request import RequestBudget
 
 
@@ -213,6 +214,70 @@ async def test_isolated_citation_keeps_offset_after_multiple_answer_blocks() -> 
     (citation,) = answer.evidence.citations
     assert citation.block_index == 2
     assert (citation.start_index, citation.end_index, citation.text) == (0, 10, "Проверено.")
+
+
+async def test_public_news_followups_search_with_only_the_same_users_public_context(
+    tmp_path: Path,
+) -> None:
+    class NewsProvider(FakeLLM):
+        async def create_response(self, messages, *, use_web_search, budget, **options):
+            self.calls.append((messages, use_web_search))
+            return make_result(
+                "Результат поиска." if use_web_search else "Ответ без поиска.",
+                web_search_used=use_web_search,
+            )
+
+    cfg = make_settings().model_copy(update={"max_recent_messages": 2})
+    repo = SQLiteMemoryRepository(tmp_path / "search.sqlite3")
+    await repo.init()
+    memory = MemoryService(cfg, repo)
+    provider = NewsProvider([])
+    assistant = AssistantService(cfg, memory, provider, FakeSummarization())  # type: ignore[arg-type]
+    await repo.append_exchange(123, "Личная запись PRIVATE_CANARY_42", "Не для публикации.")
+    turns = [
+        "Собери дайджест новостей про ИИ за последние 3 дня. Только самое главное.",
+        "А по релизам новых моделей что?",
+        "За выходные какие релизы были?",
+    ]
+    for turn in turns:
+        budget = RequestBudget.start(cfg, user_id=1)
+        budget.calls_left = 1
+        budget.input_left = cfg.max_input_tokens
+        answer = await assistant.prepare_answer(123, turn, budget=budget)
+        assert await assistant.record_delivery(123, answer, answer.text)
+
+    searches = [json.dumps(msgs, ensure_ascii=False) for msgs, web in provider.calls if web]
+    assert len(searches) == 3
+    assert turns[0] in searches[1] and turns[1] in searches[1]
+    assert all(turn in searches[2] for turn in turns)
+    assert all("PRIVATE_CANARY_42" not in call for call in searches)
+
+    payloads = [json.loads(msgs[-1]["content"]) for msgs, web in provider.calls if web]
+    first_day = date.fromisoformat(payloads[0]["local_date"])
+    three_days = {
+        "from": (first_day - timedelta(days=2)).isoformat(),
+        "through": first_day.isoformat(),
+    }
+    assert payloads[0]["date_range"] == payloads[1]["date_range"] == three_days
+
+    last_day = date.fromisoformat(payloads[2]["local_date"])
+    sunday = last_day - timedelta(days=(last_day.weekday() + 1) % 7)
+    assert payloads[2]["date_range"] == {
+        "from": (sunday - timedelta(days=1)).isoformat(),
+        "through": sunday.isoformat(),
+    }
+
+    provider.calls.clear()
+    await assistant.prepare_answer(123, turns[-1], budget=RequestBudget.start(cfg, user_id=2))
+    assert all(not web for _, web in provider.calls)
+
+    provider.calls.clear()
+    await assistant.prepare_answer(
+        123,
+        "А по моей зарплате 183000 рублей чем лучше распорядиться?",
+        budget=RequestBudget.start(cfg, user_id=1),
+    )
+    assert all(not web for _, web in provider.calls)
 
 
 async def test_answer_uses_web_search_for_current_data() -> None:

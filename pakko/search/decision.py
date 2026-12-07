@@ -1,5 +1,6 @@
 import re
 from dataclasses import dataclass
+from datetime import date, timedelta
 from enum import StrEnum
 
 from pakko.config import ReasoningEffort, Settings
@@ -143,6 +144,52 @@ CONTINUATION = re.compile(
     r"^(?:а |и |тогда |and |what about |теперь )|^сравни в [\w-]+ и [\w-]+[.?!]?$",
     re.I,
 )
+PUBLIC_SEARCH_FOLLOW_UP = re.compile(
+    r"^(?:а (?:по|что (?:насч[её]т|с)|в|для|за)\b|"
+    r"(?:а |и )?(?:за|на) (?:последн\w+ |прошл\w+ |эт[ио] )?"
+    r"(?:выходн\w+|недел\w+|месяц\w*|год\w*|сутки|вчера|сегодня|\d+\b)|"
+    r"(?:what about|and (?:for|in|over|on)|over (?:the |last ))\b)",
+    re.I,
+)
+PUBLIC_SEARCH_WORDS = re.compile(
+    r"(?:а|и|по|что|с|насч[её]т|за|на|не|в|для|эт\w{1,2}|каки\w+|были?|есть|вышл\w*|"
+    r"ещ[её]|именно|только|нов(?:ых|ые|ым|ости|остей|остям)|модел\w*|релиз\w*|"
+    r"анонс\w*|запуск\w*|исследован\w*|инфраструктур\w*|регулирован\w*|"
+    r"рынк\w*|ии|последн\w*|прошл\w*|прошедш\w*|выходн\w*|сегодня|вчера|"
+    r"дня|дней|недел\w*|месяц\w*|год\w*|сутки|два|три|четыре|пять|шесть|семь|"
+    r"and|for|in|over|on|what|about|that|the|not|new|ai|model\w*|release\w*|"
+    r"research|announc\w*|last|past|weekend|days?|weeks?|two|three|four|five|six|seven|[0-9]{1,4})",
+    re.I,
+)
+RECENT_DAYS = re.compile(
+    r"\bпоследн(?:ие|их) (\d{1,4}|два|три|четыре|пять|шесть|семь) (?:дня|дней)\b"
+    r"|\b(?:last|past) (\d{1,4}|two|three|four|five|six|seven) days?\b",
+    re.I,
+)
+RECENT_WEEKEND = re.compile(
+    r"\b(?:за (?:(прошлые|прошедшие|минувшие|эти) )?выходные|(last|this) weekend)\b",
+    re.I,
+)
+OTHER_DATE_RANGE = re.compile(
+    r"\b(?:сегодня|вчера|на этой неделе|за (?:последн\w+|прошл\w+|\d+)|"
+    r"(?:с|до|после|между) \d{1,4}\b|this (?:week|month|year)|(?:past|last) \w+|"
+    r"(?:from|since|through|between|before|after) \d{1,4}\b|today|yesterday)\b",
+    re.I,
+)
+DAY_COUNTS = {
+    "два": 2,
+    "три": 3,
+    "четыре": 4,
+    "пять": 5,
+    "шесть": 6,
+    "семь": 7,
+    "two": 2,
+    "three": 3,
+    "four": 4,
+    "five": 5,
+    "six": 6,
+    "seven": 7,
+}
 RECHECK = re.compile(r"\b(?:перепроверь\w*|double[- ]check|recheck)\b", re.I)
 DIRECT_WEB = re.compile(
     r"\b(?:use|search|browse) (?:the )?(?:web|internet)\b|"
@@ -169,6 +216,46 @@ RIGOR = re.compile(
 
 def unquoted_request(text: str) -> str:
     return QUOTED.sub(" ", text).strip()
+
+
+def continues_public_search(text: str) -> bool:
+    # Only recognized edits to a public task may turn a non-standalone request into a web call.
+    numbers = re.findall(r"\d+", text)
+    return (
+        bool(PUBLIC_SEARCH_FOLLOW_UP.match(text))
+        and (not numbers or (len(numbers) == 1 and RECENT_DAYS.search(text) is not None))
+        and all(PUBLIC_SEARCH_WORDS.fullmatch(word) for word in re.findall(r"\w+", text))
+    )
+
+
+def public_search_date_range(turns: list[tuple[str, date]]) -> tuple[date, date] | None:
+    for request, local_date in reversed(turns):
+        days_match = RECENT_DAYS.search(request)
+        weekend_match = RECENT_WEEKEND.search(request)
+        if days_match and re.search(
+            r"\b(?:не(?: за)?|not)\s+$", request[: days_match.start()], re.I
+        ):
+            days_match = None
+        if weekend_match and re.search(r"\b(?:не|not)\s+$", request[: weekend_match.start()], re.I):
+            weekend_match = None
+        if days_match and weekend_match:
+            return None
+        if days_match:
+            value = (days_match[1] or days_match[2]).lower()
+            days = DAY_COUNTS.get(value, int(value) if value.isascii() and value.isdigit() else 0)
+            if days > 0:
+                return local_date - timedelta(days=days - 1), local_date
+        if weekend_match:
+            offset = (local_date.weekday() + 1) % 7
+            qualifier = (weekend_match[1] or weekend_match[2] or "").lower()
+            if offset == 0 and qualifier in {"прошлые", "прошедшие", "минувшие", "last"}:
+                offset = 7
+            sunday = local_date - timedelta(days=offset)
+            return sunday - timedelta(days=1), sunday
+        if OTHER_DATE_RANGE.search(request):
+            # The user replaced the period. Leave other date expressions to the model.
+            return None
+    return None
 
 
 def _instruction(text: str) -> str:

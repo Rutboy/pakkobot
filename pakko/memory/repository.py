@@ -239,6 +239,10 @@ MIGRATIONS = (
         )""",
         "CREATE INDEX delivered_files_expiry ON delivered_files(expires_at)",
     ),
+    (
+        "ALTER TABLE messages ADD COLUMN public_search_owner INTEGER",
+        "ALTER TABLE messages ADD COLUMN continues_public_search INTEGER NOT NULL DEFAULT 0",
+    ),
 )
 
 
@@ -248,6 +252,8 @@ class MessageRecord:
     content: str
     created_at: datetime
     id: int = 0
+    public_search_owner: int | None = None
+    continues_public_search: bool = False
 
 
 @dataclass(slots=True)
@@ -684,7 +690,8 @@ class SQLiteMemoryRepository:
             return None
         messages = list(
             await db.execute_fetchall(
-                """SELECT id, role, content, created_at FROM messages
+                """SELECT id, role, content, created_at, public_search_owner,
+                          continues_public_search FROM messages
                WHERE chat_id = ? ORDER BY id DESC LIMIT ?""",
                 (chat_id, limit),
             )
@@ -700,6 +707,20 @@ class SQLiteMemoryRepository:
     async def list_messages(self, chat_id: int) -> list[MessageRecord]:
         return (await self.get_context(chat_id, -1)).messages
 
+    async def recent_user_messages(
+        self, chat_id: int, generation: str, limit: int
+    ) -> list[MessageRecord]:
+        async with self._connection() as db:
+            rows = await db.execute_fetchall(
+                """SELECT m.id, m.role, m.content, m.created_at, m.public_search_owner,
+                          m.continues_public_search
+                   FROM messages m JOIN chats c ON c.chat_id = m.chat_id
+                   WHERE m.chat_id = ? AND c.generation = ? AND m.role = 'user'
+                   ORDER BY m.id DESC LIMIT ?""",
+                (chat_id, generation, limit),
+            )
+        return [self._message(row) for row in reversed(list(rows))]
+
     async def append_exchange(
         self,
         chat_id: int,
@@ -711,6 +732,8 @@ class SQLiteMemoryRepository:
         receipt: DeliveryReceipt | None = None,
         document: DocumentSnapshot | None = None,
         memory_source: tuple[int, int] | None = None,
+        public_search_owner: int | None = None,
+        continues_public_search: bool = False,
     ) -> bool:
         now = self._now().isoformat()
         async with self._transaction() as db:
@@ -724,7 +747,12 @@ class SQLiteMemoryRepository:
             if cursor.rowcount != 1:
                 return False
             insert = "INSERT INTO messages(chat_id, role, content, created_at) VALUES (?, ?, ?, ?)"
-            user = await db.execute(insert, (chat_id, "user", user_text, now))
+            user = await db.execute(
+                """INSERT INTO messages(chat_id, role, content, created_at,
+                                        public_search_owner, continues_public_search)
+                   VALUES (?, 'user', ?, ?, ?, ?)""",
+                (chat_id, user_text, now, public_search_owner, int(continues_public_search)),
+            )
             if memory_source is not None:
                 await db.execute(
                     """UPDATE messages SET memory_source_id=?, memory_source_version=?
@@ -1036,7 +1064,8 @@ class SQLiteMemoryRepository:
             # cannot pair a user message with the answer to another turn.
             messages = await db.execute_fetchall(
                 """WITH earlier AS (
-                     SELECT id, role, content, created_at,
+                     SELECT id, role, content, created_at, public_search_owner,
+                       continues_public_search,
                        LEAD(id) OVER turns AS next_id, LEAD(role) OVER turns AS next_role,
                        LEAD(LENGTH(CAST(content AS BLOB))) OVER turns AS next_bytes
                      FROM messages
@@ -1051,7 +1080,8 @@ class SQLiteMemoryRepository:
                        AND LENGTH(CAST(content AS BLOB)) + next_bytes <= ?
                      ORDER BY id LIMIT ?
                    )
-                   SELECT id, role, content, created_at FROM earlier
+                   SELECT id, role, content, created_at, public_search_owner,
+                          continues_public_search FROM earlier
                    WHERE id IN (SELECT id FROM pairs UNION ALL SELECT next_id FROM pairs)
                    ORDER BY id""",
                 (chat_id, chat_id, keep + keep % 2 - 1, max_message_bytes, minimum // 2),
@@ -1474,7 +1504,12 @@ class SQLiteMemoryRepository:
     @classmethod
     def _message(cls, row: aiosqlite.Row) -> MessageRecord:
         return MessageRecord(
-            row["role"], row["content"], cls._parse_dt(row["created_at"]), row["id"]
+            row["role"],
+            row["content"],
+            cls._parse_dt(row["created_at"]),
+            row["id"],
+            row["public_search_owner"],
+            bool(row["continues_public_search"]),
         )
 
     @staticmethod
