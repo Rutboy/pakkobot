@@ -220,14 +220,15 @@ def private_search_source(text: str) -> bool:
     return bool(PRIVATE.search(text) or PUBLIC_SEARCH_PRIVATE.search(text))
 
 
-def contains_public_search_span(source: str, phrase: str) -> bool:
+def contains_public_search_span(source: str, phrase: str, *, public_title: bool = False) -> bool:
     # CJK terms may be adjacent to other words without a separator. Keep the
     # word boundary for other scripts and at joins with alphanumeric identifiers.
     cjk = r"\u3040-\u30ff\u31f0-\u31ff\u3400-\u9fff\uac00-\ud7af\uf900-\ufaff\U00020000-\U000323af"
     outside_cjk = rf"[^\W{cjk}]"
     left = outside_cjk if re.fullmatch(rf"[{cjk}]", phrase[0]) else r"\w"
     right = outside_cjk if re.fullmatch(rf"[{cjk}]", phrase[-1]) else r"\w"
-    return bool(re.search(rf"(?<!{left}){re.escape(phrase)}(?!{right})", unquoted_request(source)))
+    content = source if public_title else unquoted_request(source)
+    return bool(re.search(rf"(?<!{left}){re.escape(phrase)}(?!{right})", content))
 
 
 def public_search_date_range(turns: list[tuple[str, date]]) -> tuple[date, date] | None:

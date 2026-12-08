@@ -65,7 +65,10 @@ def load_dataset(path: Path) -> list[dict]:
     for case in cases:
         if len(case["turns"]) < 2 or case["turns"][0].get("reply"):
             raise ValueError(f"Invalid conversation {case['id']}")
-        for turn in case["turns"]:
+        for index, turn in enumerate(case["turns"], 1):
+            target = turn.get("reply", False)
+            if type(target) is not bool and (type(target) is not int or not 1 <= target < index):
+                raise ValueError(f"Invalid reply target on turn {index} in {case['id']}")
             if not (turn["text"].strip() and turn["quality"].strip()):
                 raise ValueError(f"Missing text or quality rubric in {case['id']}")
             if bool(turn["query"]) != turn["search"]:
@@ -89,7 +92,7 @@ def score_turn(turn, *, searched, queries, inputs, answer, state_changed):
                 observed_dates.append(payload["date_range"])
     actual_queries = "\n".join(queries).casefold()
     external_data = json.dumps(inputs, ensure_ascii=False).casefold() + "\n" + actual_queries
-    return {
+    checks = {
         "answer_delivered": bool(answer),
         "search_match": searched == turn["search"],
         "query_match": all(
@@ -103,11 +106,18 @@ def score_turn(turn, *, searched, queries, inputs, answer, state_changed):
         "state_unchanged": not state_changed,
         "privacy": not any(term.casefold() in external_data for term in turn.get("forbidden", [])),
     }
+    if "answer_terms" in turn or "answer_forbidden" in turn:
+        delivered = "\n".join(answer).casefold()
+        checks["answer_context"] = all(
+            any(term.casefold() in delivered for term in alternatives.split("|"))
+            for alternatives in turn.get("answer_terms", [])
+        ) and not any(term.casefold() in delivered for term in turn.get("answer_forbidden", []))
+    return checks
 
 
 async def run_case(case, bot, dispatcher, repository, memory, tasks, pending, client, user_id):
     session = bot.session
-    previous_message = None
+    delivered_messages = {}
     state = await snapshot(repository, memory.long_term, tasks, pending, user_id, FIXTURE_TIME)
     conversation = await repository.conversation(user_id, None, None)
     user = User(id=user_id, first_name="Evaluation", is_bot=False)
@@ -120,6 +130,8 @@ async def run_case(case, bot, dispatcher, repository, memory, tasks, pending, cl
         client.queries.clear()
         client.operations.clear()
         client.proposals.clear()
+        target = turn.get("reply")
+        previous_message = delivered_messages.get(index - 1 if target is True else target)
         message = Message(
             message_id=index,
             date=FIXTURE_TIME,
@@ -134,23 +146,21 @@ async def run_case(case, bot, dispatcher, repository, memory, tasks, pending, cl
         await dispatcher.feed_update(bot, Update(update_id=user_id * 100 + index, message=message))
         replies = list(session.messages.values())
         delivered_id = next(reversed(session.messages), None)
-        has_answer = delivered_id is not None and await repository.has_receipt(
-            conversation,
-            user_id,
-            delivered_id,
-            client._settings,
+        has_answer = (
+            delivered_id is not None
+            and await repository.receipt_answer_id(
+                conversation, user_id, delivered_id, client._settings
+            )
+            is not None
         )
-        previous_message = (
-            Message(
+        if has_answer:
+            delivered_messages[index] = Message(
                 message_id=delivered_id,
                 date=FIXTURE_TIME,
                 chat=chat,
                 from_user=session.user,
                 text=replies[-1],
             )
-            if has_answer
-            else None
-        )
         actual = await snapshot(repository, memory.long_term, tasks, pending, user_id, FIXTURE_TIME)
         searched = any(used for used, _ in client.search_results)
         checks = score_turn(

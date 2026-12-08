@@ -172,6 +172,7 @@ class PublicSearchParameter(Arguments):
 class PublicSearchDecision(Arguments):
     mode: Literal["independent", "new_search", "reuse", "search", "restricted"]
     parameters: list[PublicSearchParameter] = Field(max_length=12)
+    resolved_request: str = Field(max_length=600)
 
 
 class ContextualControlInterpretation(ControlInterpretation):

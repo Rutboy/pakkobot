@@ -302,6 +302,7 @@ class RequestStatus:
         await asyncio.shield(self._cleanup)
 
     async def _finish(self) -> None:
+        self.request.accepts_stop = False
         await self.quiesce()
         message, self.status_message = self.status_message, None
         if message is None:
@@ -328,4 +329,9 @@ class RequestStatus:
                 logger.info("telegram_progress_delete_failed error=%s", type(exc).__name__)
             except TelegramAPIError as exc:
                 logger.info("telegram_progress_delete_failed error=%s", type(exc).__name__)
-                return
+                break
+        try:
+            async with asyncio.timeout(0.5):
+                await message.edit_reply_markup(reply_markup=None)
+        except (TimeoutError, TelegramAPIError, ClientDecodeError) as exc:
+            logger.info("telegram_progress_disable_stop_failed error=%s", type(exc).__name__)

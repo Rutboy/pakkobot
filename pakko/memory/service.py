@@ -53,9 +53,11 @@ class MemoryService:
             )
         return LoadedContext(context=context)
 
-    async def recent_user_messages(self, chat_id: int, generation: str) -> list[MessageRecord]:
-        return await self._repository.recent_user_messages(
-            chat_id, generation, self._settings.max_recent_messages
+    async def answer_history(
+        self, chat_id: int, generation: str, answer_id: int, user_id: int
+    ) -> list[MessageRecord]:
+        return await self._repository.answer_history(
+            chat_id, generation, answer_id, user_id, self._settings.max_recent_messages
         )
 
     async def append_exchange(
@@ -72,6 +74,9 @@ class MemoryService:
         public_search_owner: int | None = None,
         continues_public_search: bool = False,
         user_created_at: datetime | None = None,
+        public_search_titles: tuple[str, ...] = (),
+        public_search_parent: int | None = None,
+        public_search_spans: tuple[str, ...] | None = None,
     ) -> bool:
         return await self._repository.append_exchange(
             chat_id,
@@ -85,6 +90,9 @@ class MemoryService:
             public_search_owner=public_search_owner,
             continues_public_search=continues_public_search,
             user_created_at=user_created_at,
+            public_search_titles=public_search_titles,
+            public_search_parent=public_search_parent,
+            public_search_spans=public_search_spans,
         )
 
     async def latest_document(

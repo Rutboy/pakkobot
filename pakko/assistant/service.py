@@ -167,13 +167,21 @@ class PreparedAnswer:
     public_search_owner: int | None = None
     continues_public_search: bool = False
     public_search_requested_at: datetime | None = None
+    public_search_titles: tuple[str, ...] = ()
+    public_search_parent: int | None = None
+    public_search_spans: tuple[str, ...] | None = None
 
 
 @dataclass(frozen=True, slots=True)
 class PublicSearchContext:
-    generation: str
+    user_id: int
+    history: ChatContext
     turns: tuple[MessageRecord, ...]
     previous_answer: MessageRecord
+    previous_request: MessageRecord | None
+    titles: tuple[str, ...]
+    reply: str | None
+    anchored: bool
 
 
 class AssistantService:
@@ -201,6 +209,7 @@ class AssistantService:
         timezone: str | None = None,
         pending: dict[str, Any] | None = None,
         public_context: PublicSearchContext | None = None,
+        control_request: str | None = None,
     ) -> ControlInterpretation:
         instructions = (
             f"{CONVERSATIONAL_CONTROL_PROMPT}\n{CONTROL_ACTIONS.describe_actions()}\n"
@@ -239,11 +248,37 @@ class AssistantService:
                     "content": json.dumps(
                         {
                             "public_task_turns": [
-                                {"turn": index, "text": turn.content[:1200]}
+                                {
+                                    "turn": index,
+                                    "text": (
+                                        turn.content
+                                        if turn.public_search_spans is None
+                                        else "\n".join(turn.public_search_spans)
+                                    )[:1200],
+                                }
                                 for index, turn in enumerate(public_context.turns)
                             ],
                             "previous_answer": public_context.previous_answer.content[:3000],
+                            "previous_request": (
+                                public_context.previous_request.content[:1200]
+                                if public_context.previous_request
+                                else None
+                            ),
+                            "telegram_reply": (public_context.reply or "")[:1200],
+                            "reply_targets_previous_answer": public_context.anchored,
+                            "recent_dialogue": [
+                                {"role": item.role, "text": item.content[:600]}
+                                for item in public_context.history.messages[-8:]
+                            ],
+                            "summary": (public_context.history.summary or "")[:1500],
+                            "control_request": control_request,
                             "current_turn": len(public_context.turns),
+                            "public_sources": [
+                                {"turn": index, "title": title}
+                                for index, title in enumerate(
+                                    public_context.titles, len(public_context.turns) + 1
+                                )
+                            ],
                         },
                         ensure_ascii=False,
                     ),
@@ -510,9 +545,19 @@ class AssistantService:
                     task=TaskType.REASONING,
                     used_tools=True,
                 )
+        if public_context is not None and (
+            context.chat_id != public_context.history.chat_id
+            or public_context.user_id != budget.user_id
+            or context.generation != public_context.history.generation
+        ):
+            public_context, public_decision = None, None
         recent_user_turns = [
             message.content for message in context.messages if message.role == "user"
         ]
+        if public_context is not None and public_context.anchored:
+            recent_user_turns = [turn.content for turn in public_context.turns]
+            if not recent_user_turns and public_context.previous_request is not None:
+                recent_user_turns = [public_context.previous_request.content]
         recent_user_text = recent_user_turns[-1] if recent_user_turns else None
         routing_started = perf_counter()
         routing_settings = (
@@ -521,6 +566,10 @@ class AssistantService:
             else self._settings
         )
         untrusted_history = [context.summary, reply_context, *(m.content for m in context.messages)]
+        if public_context is not None and public_context.anchored:
+            untrusted_history.append(public_context.previous_answer.content)
+            if public_context.previous_request is not None:
+                untrusted_history.append(public_context.previous_request.content)
         web_question = unquoted_request(user_text)
         attachment_text = [
             item.fragments or item.data.decode("utf-8", errors="replace")
@@ -554,7 +603,7 @@ class AssistantService:
             and budget.user_id is not None
             and not (stateless or input_attachments or scheduled_web is not None)
             and not (conversation and conversation.private)
-            and (not reply_context or public_context is not None)
+            and (not reply_context or (public_context is not None and public_context.anchored))
         )
         timezone = conversation.effective_timezone if conversation else None
         zone = resolve_timezone(timezone) if timezone else UTC
@@ -562,11 +611,9 @@ class AssistantService:
         local_date = requested_at.astimezone(zone).date()
         if not eligible_public_task or (
             public_context is not None
+            and not public_context.anchored
             and (
-                context.generation != public_context.generation
-                or not context.messages
-                or context.messages[-1].id != public_context.previous_answer.id
-                or public_context.turns[-1].public_search_owner != budget.user_id
+                not context.messages or context.messages[-1].id != public_context.previous_answer.id
             )
         ):
             public_context, public_decision = None, None
@@ -594,6 +641,20 @@ class AssistantService:
                     private_context=private_context,
                     always_search=conversation is not None and conversation.search == "always",
                 )
+                if public_decision.mode == "independent" and plan.decision_reason not in {
+                    "explicit_web",
+                    "search_first",
+                    "explicit_no_web",
+                    "private_data",
+                    "globally_disabled",
+                    "tool_budget",
+                }:
+                    plan = replace(
+                        plan,
+                        search_policy=SearchPolicy.DISABLED,
+                        search_blocked=False,
+                        decision_reason="independent_answer",
+                    )
             if public_decision.mode == "reuse":
                 reuse_public_task = not (
                     private_search_source(user_text) or protected_literals([user_text])
@@ -616,14 +677,17 @@ class AssistantService:
                         "tool_budget": "Лимит веб-поиска для этого запроса исчерпан.",
                     }[plan.decision_reason]
                 elif plan.decision_reason not in {"explicit_no_web", "inherited_no_web"}:
-                    public_payload, date_range = self._public_followup_payload(
-                        public_decision, public_context, user_text, local_date, zone, protected
-                    )
-                    if public_payload is None:
-                        blocked_reason = (
-                            "Не удалось выделить подтверждённые публичные параметры поиска. "
-                            "Уточните тему или назовите нужный публичный объект."
+                    if budget.calls_left < 2 or budget.tools_left <= 0:
+                        blocked_reason = "Лимит веб-поиска для этого запроса исчерпан."
+                    else:
+                        public_payload, date_range = self._public_followup_payload(
+                            public_decision, public_context, user_text, local_date, zone, protected
                         )
+                        if public_payload is None:
+                            blocked_reason = (
+                                "Не удалось выделить публичные параметры "
+                                "для дополнительного поиска."
+                            )
         if not input_attachments and private_search_source(user_text):
             if plan.search_policy == SearchPolicy.REQUIRED:
                 blocked_reason = (
@@ -633,7 +697,7 @@ class AssistantService:
                 plan = replace(
                     plan, search_policy=SearchPolicy.DISABLED, decision_reason="private_data"
                 )
-        if blocked_reason:
+        if blocked_reason and public_decision is None:
             return PreparedAnswer(
                 blocked_reason,
                 context.generation,
@@ -682,7 +746,11 @@ class AssistantService:
                 and supported_effort(self._settings.openai_model, "medium")
             ):
                 plan = replace(plan, reasoning_effort="medium")
-        if plan.search_blocked and plan.fresh and not (reply_context or input_attachments):
+        if (
+            plan.search_blocked
+            and plan.fresh
+            and not (reply_context or input_attachments or public_context)
+        ):
             notice = f"{SEARCH_NOTICE} Для актуального ответа нужны свежие источники."
             return PreparedAnswer(
                 notice,
@@ -765,6 +833,14 @@ class AssistantService:
         instructions = self._instructions(generation_plan, rich=rich)
         if new_task:
             instructions += "\nЭто новая задача. Не переноси параметры предыдущего поиска."
+        if public_context is not None:
+            instructions += (
+                "\nИспользуй прежний диалог для понимания отсылок. В Telegram Reply "
+                "сначала учитывай выбранный обмен. Прежний ответ и рабочая интерпретация "
+                "служат контекстом, а их утверждения требуют проверки. Если новых "
+                "доказательств нет, ответь по имеющимся данным с оговоркой. Не спрашивай "
+                "повторно название, если объект однозначен из диалога."
+            )
         if request_instructions:
             instructions += f"\n{request_instructions}"
         if personal_memory:
@@ -815,6 +891,13 @@ class AssistantService:
                 for attachment in input_attachments
             ),
         )
+        task_context = {}
+        if public_decision is not None:
+            task_context["resolved_request"] = public_decision.resolved_request
+        if public_context is not None and public_context.anchored and not new_task:
+            task_context["reply_answer"] = public_context.previous_answer.content[:1800]
+            if public_context.previous_request is not None:
+                task_context["reply_request"] = public_context.previous_request.content[:900]
         context_input = build_context(
             instructions,
             user_text,
@@ -824,6 +907,7 @@ class AssistantService:
             limit=limit,
             attachment_reserve=attachment_reserve,
             personal_memory=personal_memory,
+            task_context=json.dumps(task_context, ensure_ascii=False) if task_context else None,
         )
         used_personal_memory = bool(
             personal_memory and context_input.messages[-1]["content"] == personal_memory
@@ -858,7 +942,7 @@ class AssistantService:
             public_request = ""
             if (
                 separate_search
-                and budget.calls_left >= (1 if public_task else 2)
+                and budget.calls_left >= (1 if public_root else 2)
                 and budget.tools_left > 0
                 and (
                     public_task
@@ -869,8 +953,7 @@ class AssistantService:
                     )
                 )
             ):
-                # Only this user's actual public search turns can cross this boundary.
-                # Assistant replies, ordinary history, documents and summaries are excluded.
+                # Only validated public parameters cross this boundary.
                 lookup_prompt = f"{SAFETY_PROMPT}\n\n{SEARCH_PROMPT}\n\n{PUBLIC_LOOKUP_PROMPT}"
                 lookup_payload: dict[str, Any] = {"public_fact_to_check": web_question}
                 if public_task:
@@ -927,12 +1010,17 @@ class AssistantService:
                     WebSearchUnavailable,
                 ) as exc:
                     logger.info("isolated_search_failed error=%s", type(exc).__name__)
-            public_answer = bool(
-                public_task
-                and public_evidence
+            public_web_completed = bool(
+                public_evidence
                 and public_evidence.status == "completed"
                 and public_evidence.web_search_used
                 and public_evidence.text.strip()
+            )
+            public_answer = bool(
+                public_task
+                and public_web_completed
+                and public_evidence
+                and (public_payload is None or public_evidence.evidence.citations)
             )
             if (
                 not public_answer
@@ -974,6 +1062,17 @@ class AssistantService:
                     logger.info("hosted_analysis_unavailable error=%s", type(exc).__name__)
             incomplete_hosted_analysis = result is not None and result.status == "incomplete"
             if result is None:
+                if public_payload is not None and separate_search:
+                    messages[-1:-1] = [
+                        {
+                            "role": "developer",
+                            "content": (
+                                "Дополнительный поиск не дал подтверждения. Ответь на "
+                                "текущий вопрос по прежнему диалогу, отметь, что удалось "
+                                "установить, и какие выводы остаются неопределёнными."
+                            ),
+                        },
+                    ]
                 if wants_data_analysis and input_attachments:
                     document_notes.append(
                         "Полный вычислительный анализ недоступен. Ответ опирается на "
@@ -993,7 +1092,7 @@ class AssistantService:
                 result,
                 plan,
                 search_failed=fallback
-                or (separate_search and not (public_checked or public_answer)),
+                or (separate_search and not (public_checked or public_web_completed)),
                 budget_exhausted=budget.calls_left <= 0 or budget.output_left < 16,
             )
             original_tools = result.tool_results
@@ -1009,6 +1108,10 @@ class AssistantService:
                     assessment,
                     budget,
                 )
+            if public_web_completed and not (public_checked or public_answer):
+                assessment.search_executed = True
+                assessment.search_succeeded = True
+                assessment.search_state = "executed"
             if (
                 original_tools
                 and assessment.revision_accepted
@@ -1138,7 +1241,9 @@ class AssistantService:
         text = result.text
         if result.status == "incomplete":
             text = f"Ответ получился неполным.\n\n{text}"
-        if (
+        if blocked_reason:
+            text = f"{blocked_reason}\n\n{text}"
+        elif (
             plan.search_blocked
             or assessment.search_failed
             or (
@@ -1181,8 +1286,42 @@ class AssistantService:
                     ),
                 )
         retain_public_task = (record_public_search and assessment.search_executed) or (
-            reuse_public_task and result.status == "completed"
+            (reuse_public_task or (public_payload is not None and not new_task))
+            and public_context is not None
+            and bool(public_context.turns)
+            and result.status == "completed"
         )
+        continues_public_search = (
+            retain_public_task
+            and not new_task
+            and public_context is not None
+            and bool(public_context.turns)
+            and (reuse_public_task or public_payload is not None)
+        )
+        public_search_titles: tuple[str, ...] = ()
+        if retain_public_task and result.status == "completed" and result.web_search_used:
+            public_search_titles = tuple(
+                dict.fromkeys(
+                    title[:240]
+                    for source in result.evidence.sources
+                    if (title := (source.title or "").strip())
+                    and "\n" not in title
+                    and "\r" not in title
+                    and not private_search_source(title)
+                    and not protected_literals([title])
+                    and redact_protected(title, protected) == title
+                )
+            )[:16]
+        public_search_spans: tuple[str, ...] | None = None
+        if retain_public_task and public_context is not None and public_decision is not None:
+            if public_payload is not None and public_web_completed:
+                public_search_spans = tuple(
+                    item.text.strip()
+                    for item in public_decision.parameters
+                    if item.turn == len(public_context.turns)
+                )
+            elif continues_public_search:
+                public_search_spans = ()
         return replace(
             prepared,
             text="\n\n".join([*document_notes, text]),
@@ -1192,9 +1331,15 @@ class AssistantService:
             used_personal_memory=used_personal_memory,
             used_tools=bool(result.tool_results or result.artifacts),
             public_search_owner=budget.user_id if retain_public_task else None,
-            continues_public_search=(public_payload is not None and not new_task)
-            or reuse_public_task,
+            continues_public_search=continues_public_search,
             public_search_requested_at=requested_at if retain_public_task else None,
+            public_search_titles=public_search_titles,
+            public_search_spans=public_search_spans,
+            public_search_parent=(
+                public_context.previous_answer.id
+                if continues_public_search and public_context is not None
+                else None
+            ),
             user_text=(
                 None
                 if stateless
@@ -1208,28 +1353,64 @@ class AssistantService:
         self,
         conversation: Conversation,
         user_id: int,
+        *,
+        reply_answer_id: int | None = None,
+        reply: str | None = None,
     ) -> PublicSearchContext | None:
         if conversation.private:
             return None
         loaded = await self._memory.load_context_with_status(
             conversation.context_id, conversation.ttl_seconds
         )
-        return await self._load_public_search_context(loaded.context, user_id)
+        return await self._load_public_search_context(
+            loaded.context, user_id, reply_answer_id=reply_answer_id, reply=reply
+        )
 
     async def _load_public_search_context(
         self,
         context: ChatContext,
         user_id: int | None,
+        *,
+        reply_answer_id: int | None = None,
+        reply: str | None = None,
     ) -> PublicSearchContext | None:
-        if not context.messages or context.messages[-1].role != "assistant":
+        if user_id is None:
             return None
-        turns = self._public_search_history(context.messages, user_id)
-        if turns and turns[0].continues_public_search:
-            recent = await self._memory.recent_user_messages(context.chat_id, context.generation)
-            turns = self._public_search_history(recent, user_id)
-        if not turns or turns[0].continues_public_search:
+        if reply_answer_id is None:
+            if not context.messages or context.messages[-1].role != "assistant":
+                return None
+            answer_id = context.messages[-1].id
+        else:
+            answer_id = reply_answer_id
+        records = await self._memory.answer_history(
+            context.chat_id, context.generation, answer_id, user_id
+        )
+        if not records:
             return None
-        return PublicSearchContext(context.generation, tuple(turns), context.messages[-1])
+        previous_answer = records[-1]
+        previous_request = records[-2] if len(records) >= 2 else None
+        turns = tuple(
+            item for item in records if item.role == "user" and item.public_search_owner == user_id
+        )
+        titles = (
+            tuple(
+                dict.fromkeys(
+                    title for item in reversed(records) for title in item.public_search_titles
+                )
+            )[:24]
+            if turns
+            else ()
+        )
+        return PublicSearchContext(
+            user_id,
+            context,
+            turns,
+            previous_answer,
+            previous_request,
+            titles,
+            reply,
+            reply_answer_id is not None,
+        )
 
     async def _route_search_followup(
         self,
@@ -1273,9 +1454,17 @@ class AssistantService:
         sources = (
             []
             if starts_new
-            else [(turn.content, turn.created_at.astimezone(zone).date()) for turn in context.turns]
+            else [
+                (
+                    (turn.content,)
+                    if turn.public_search_spans is None
+                    else turn.public_search_spans,
+                    turn.created_at.astimezone(zone).date(),
+                )
+                for turn in context.turns
+            ]
         )
-        sources.append((user_text, local_date))
+        sources.append(((user_text,), local_date))
         turn_offset = len(context.turns) if starts_new else 0
         if private_search_source(user_text) or protected_literals([user_text]):
             return None, None
@@ -1284,18 +1473,29 @@ class AssistantService:
         period_from_current = False
         for item in decision.parameters:
             index = item.turn - turn_offset
-            if not 0 <= index < len(sources):
+            title_index = index - len(sources)
+            if 0 <= index < len(sources):
+                fragments, day = sources[index]
+            elif (
+                not starts_new
+                and item.kind in {"topic", "scope"}
+                and 0 <= title_index < len(context.titles)
+            ):
+                fragments, day = (context.titles[title_index],), local_date
+            else:
                 return None, None
-            source, day = sources[index]
             phrase = item.text.strip()
             if (
                 not phrase
                 or "\n" in phrase
                 or "\r" in phrase
-                or private_search_source(source)
-                or protected_literals([source])
                 or redact_protected(phrase, protected) != phrase
-                or not contains_public_search_span(source, phrase)
+                or not any(
+                    not private_search_source(source)
+                    and not protected_literals([source])
+                    and contains_public_search_span(source, phrase, public_title=title_index >= 0)
+                    for source in fragments
+                )
             ):
                 return None, None
             if item.kind == "period":
@@ -1318,27 +1518,11 @@ class AssistantService:
             return payload, public_search_date_range([period])
         safe_sources = [
             (unquoted_request(source), day)
-            for source, day in sources
+            for fragments, day in sources
+            for source in fragments
             if not (private_search_source(source) or protected_literals([source]))
         ]
         return payload, public_search_date_range(safe_sources)
-
-    @staticmethod
-    def _public_search_history(
-        messages: list[MessageRecord], user_id: int | None
-    ) -> list[MessageRecord]:
-        if user_id is None:
-            return []
-        turns = []
-        for message in reversed(messages):
-            if message.role != "user":
-                continue
-            if message.public_search_owner != user_id:
-                break
-            turns.append(message)
-            if not message.continues_public_search:
-                break
-        return list(reversed(turns))
 
     async def is_current(self, chat_id: int, answer: PreparedAnswer) -> bool:
         return not answer.generation or await self._memory.is_current(chat_id, answer.generation)
@@ -1383,6 +1567,9 @@ class AssistantService:
                 public_search_owner=public_search_owner,
                 continues_public_search=continues_public_search,
                 user_created_at=user_created_at,
+                public_search_titles=answer.public_search_titles,
+                public_search_parent=answer.public_search_parent,
+                public_search_spans=answer.public_search_spans,
             )
         else:
             saved = (
@@ -1393,6 +1580,9 @@ class AssistantService:
                     public_search_owner=public_search_owner,
                     continues_public_search=continues_public_search,
                     user_created_at=user_created_at,
+                    public_search_titles=answer.public_search_titles if not partial else (),
+                    public_search_parent=answer.public_search_parent if not partial else None,
+                    public_search_spans=answer.public_search_spans if not partial else None,
                 )
                 if link is not None or receipt is not None or public_search_owner is not None
                 else await self._memory.append_exchange(*args)

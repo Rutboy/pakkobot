@@ -249,6 +249,7 @@ async def test_public_news_followups_search_with_only_the_same_users_public_cont
                     "answer_requires_actions": False,
                     "public_search": {
                         "mode": mode,
+                        "resolved_request": text,
                         "parameters": [
                             {"kind": "topic", "turn": 0, "text": "ИИ"},
                             {"kind": "focus", "turn": 1, "text": "релизам новых моделей"},
@@ -354,6 +355,7 @@ async def test_public_search_keeps_original_day_when_delivery_crosses_midnight(
             "requests": [],
             "answer_requires_actions": False,
             "public_search": {
+                "resolved_request": "Релизы моделей за исходный период",
                 "mode": "search",
                 "parameters": [
                     {"kind": "topic", "turn": 0, "text": "ИИ"},
@@ -372,10 +374,14 @@ async def test_public_search_keeps_original_day_when_delivery_crosses_midnight(
     )
     now += timedelta(minutes=2)
     assert await service.record_delivery(123, root, root.text)
+    provider.create_response.reset_mock()
     await service.prepare_answer(
         123, "А про Qwen?", budget=RequestBudget.start(settings, user_id=1)
     )
-    payload = json.loads(provider.create_response.await_args.args[0][-1]["content"])
+    search_call = next(
+        call for call in provider.create_response.await_args_list if call.kwargs["use_web_search"]
+    )
+    payload = json.loads(search_call.args[0][-1]["content"])
     assert payload["date_range"] == {"from": "2026-12-05", "through": "2026-12-07"}
 
 
@@ -439,7 +445,7 @@ async def test_public_search_applies_only_grounded_semantic_parameters(
             "requests": [],
             "answer": message,
             "answer_requires_actions": False,
-            "public_search": {"mode": mode, "parameters": parameters},
+            "public_search": {"mode": mode, "parameters": parameters, "resolved_request": message},
         }
     )
     provider.create_response.return_value = make_result("Ответ.", web_search_used=web)
@@ -473,6 +479,48 @@ async def test_public_search_applies_only_grounded_semantic_parameters(
             assert payload["parameters"][kind] == [phrase]
     if mode in {"reuse", "independent"}:
         assert answer.public_search_owner == (1 if mode == "reuse" else None)
+
+
+async def test_local_reuse_does_not_authorize_its_private_terms_for_later_lookup(tmp_path):
+    settings = make_settings()
+    repo = SQLiteMemoryRepository(tmp_path / "context.sqlite3")
+    await repo.init()
+    secret = "ProjectCitrineUnpublished"
+    await repo.append_exchange(
+        123, "Найди свежие новости об ИИ", "Предыдущая сводка", public_search_owner=1
+    )
+    provider = AsyncMock(spec=OpenAIResponsesClient)
+    provider.create_response.return_value = make_result("Ответ по контексту.")
+
+    def route(mode, parameters):
+        return ContextualControlInterpretation(
+            actions=[],
+            answer="",
+            intent="answer",
+            requests=[],
+            answer_requires_actions=False,
+            public_search={"mode": mode, "parameters": parameters, "resolved_request": ""},
+        )
+
+    provider.structured_response.side_effect = [
+        route("reuse", []),
+        route("search", [{"kind": "topic", "turn": 1, "text": secret}]),
+    ]
+    assistant = AssistantService(
+        settings, MemoryService(settings, repo), provider, FakeSummarization()
+    )
+    first = await assistant.prepare_answer(
+        123, f"Сократи для проекта {secret}", budget=RequestBudget.start(settings, user_id=1)
+    )
+    assert await assistant.record_delivery(123, first, first.text)
+    result = await assistant.prepare_answer(
+        123, "А что в интернете про это?", budget=RequestBudget.start(settings, user_id=1)
+    )
+    assert "Ответ по контексту" in result.text
+    assert all(
+        not call.kwargs["use_web_search"] for call in provider.create_response.await_args_list
+    )
+    assert secret in str(provider.create_response.await_args.args[0])
 
 
 async def test_answer_respects_disabled_web_search_setting() -> None:

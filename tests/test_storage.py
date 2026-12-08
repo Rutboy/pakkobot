@@ -105,6 +105,42 @@ async def test_migration_keeps_v4_history_routes_and_ledger(settings: Settings) 
         assert db.execute("PRAGMA integrity_check").fetchone() == ("ok",)
 
 
+async def test_public_answer_history_follows_legacy_and_explicit_links_inside_dialog(settings):
+    repo = SQLiteMemoryRepository(settings.database_path)
+    await repo.init()
+    context = await repo.get_context(31, 0)
+    assert await repo.append_exchange(
+        31, "Первый публичный вопрос", "Первый ответ", public_search_owner=31
+    )
+    assert await repo.append_exchange(64, "Чужой вопрос", "Чужой ответ", public_search_owner=31)
+    assert await repo.append_exchange(
+        31, "Уточнение", "Уточнённый ответ", public_search_owner=31, continues_public_search=True
+    )
+    records = await repo.list_messages(31)
+    reply_to = records[-1].id
+    assert await repo.append_exchange(31, "Новая тема", "Новый ответ")
+    assert await repo.append_exchange(
+        31,
+        "Возвращение к уточнению",
+        "Ответ на продолжение",
+        public_search_owner=31,
+        continues_public_search=True,
+        public_search_parent=reply_to,
+    )
+    answer_id = (await repo.list_messages(31))[-1].id
+    history = await repo.answer_history(31, context.generation, answer_id, 31, 10)
+    assert [row.content for row in history if row.role == "user"] == [
+        "Первый публичный вопрос",
+        "Уточнение",
+        "Возвращение к уточнению",
+    ]
+    other_owner = await repo.answer_history(31, context.generation, answer_id, 64, 10)
+    assert [row.content for row in other_owner] == [
+        "Возвращение к уточнению",
+        "Ответ на продолжение",
+    ]
+
+
 async def test_admission_survives_restart_and_uses_utc_windows(
     settings: Settings,
     monkeypatch: pytest.MonkeyPatch,

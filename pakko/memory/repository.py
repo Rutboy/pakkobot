@@ -243,6 +243,11 @@ MIGRATIONS = (
         "ALTER TABLE messages ADD COLUMN public_search_owner INTEGER",
         "ALTER TABLE messages ADD COLUMN continues_public_search INTEGER NOT NULL DEFAULT 0",
     ),
+    (
+        "ALTER TABLE messages ADD COLUMN public_search_titles TEXT NOT NULL DEFAULT '[]'",
+        "ALTER TABLE messages ADD COLUMN public_search_parent INTEGER",
+        "ALTER TABLE messages ADD COLUMN public_search_spans TEXT",
+    ),
 )
 
 
@@ -254,6 +259,8 @@ class MessageRecord:
     id: int = 0
     public_search_owner: int | None = None
     continues_public_search: bool = False
+    public_search_titles: tuple[str, ...] = ()
+    public_search_spans: tuple[str, ...] | None = None
 
 
 @dataclass(slots=True)
@@ -691,7 +698,8 @@ class SQLiteMemoryRepository:
         messages = list(
             await db.execute_fetchall(
                 """SELECT id, role, content, created_at, public_search_owner,
-                          continues_public_search FROM messages
+                          continues_public_search, public_search_titles, public_search_spans
+                   FROM messages
                WHERE chat_id = ? ORDER BY id DESC LIMIT ?""",
                 (chat_id, limit),
             )
@@ -707,19 +715,45 @@ class SQLiteMemoryRepository:
     async def list_messages(self, chat_id: int) -> list[MessageRecord]:
         return (await self.get_context(chat_id, -1)).messages
 
-    async def recent_user_messages(
-        self, chat_id: int, generation: str, limit: int
+    async def answer_history(
+        self, chat_id: int, generation: str, answer_id: int, user_id: int, limit: int
     ) -> list[MessageRecord]:
+        # append_exchange inserts consecutive user and assistant rows in one transaction.
+        # Stop the public lineage at an unmarked turn or another initiator.
         async with self._connection() as db:
             rows = await db.execute_fetchall(
-                """SELECT m.id, m.role, m.content, m.created_at, m.public_search_owner,
-                          m.continues_public_search
-                   FROM messages m JOIN chats c ON c.chat_id = m.chat_id
-                   WHERE m.chat_id = ? AND c.generation = ? AND m.role = 'user'
-                   ORDER BY m.id DESC LIMIT ?""",
-                (chat_id, generation, limit),
+                """WITH RECURSIVE answers(id, depth) AS (
+                       SELECT m.id, 1 FROM messages m JOIN chats c ON c.chat_id = m.chat_id
+                       WHERE m.chat_id = :chat AND c.generation = :generation
+                         AND m.id = :answer AND m.role = 'assistant'
+                       UNION ALL
+                       SELECT prior.id, a.depth + 1 FROM answers a
+                       JOIN messages u ON u.id = a.id - 1 AND u.chat_id = :chat AND u.role = 'user'
+                       JOIN messages prior ON prior.id = COALESCE(u.public_search_parent, (
+                           SELECT id FROM messages WHERE chat_id = :chat AND id < u.id
+                           ORDER BY id DESC LIMIT 1
+                         ))
+                         AND prior.chat_id = :chat AND prior.role = 'assistant' AND prior.id < u.id
+                       JOIN messages original ON original.id = prior.id - 1
+                         AND original.chat_id = :chat AND original.role = 'user'
+                       WHERE u.public_search_owner = :owner
+                         AND original.public_search_owner = :owner
+                         AND u.continues_public_search AND a.depth < :limit
+                   )
+                   SELECT m.id, m.role, m.content, m.created_at, m.public_search_owner,
+                          m.continues_public_search, m.public_search_titles, m.public_search_spans
+                   FROM answers a JOIN messages m ON m.chat_id = :chat
+                     AND (m.id = a.id OR (m.id = a.id - 1 AND m.role = 'user'))
+                   ORDER BY m.id""",
+                dict(
+                    chat=chat_id,
+                    generation=generation,
+                    answer=answer_id,
+                    owner=user_id,
+                    limit=limit,
+                ),
             )
-        return [self._message(row) for row in reversed(list(rows))]
+        return [self._message(row) for row in rows]
 
     async def append_exchange(
         self,
@@ -735,6 +769,9 @@ class SQLiteMemoryRepository:
         public_search_owner: int | None = None,
         continues_public_search: bool = False,
         user_created_at: datetime | None = None,
+        public_search_titles: tuple[str, ...] = (),
+        public_search_parent: int | None = None,
+        public_search_spans: tuple[str, ...] | None = None,
     ) -> bool:
         now = self._now().isoformat()
         async with self._transaction() as db:
@@ -747,17 +784,21 @@ class SQLiteMemoryRepository:
             )
             if cursor.rowcount != 1:
                 return False
-            insert = "INSERT INTO messages(chat_id, role, content, created_at) VALUES (?, ?, ?, ?)"
             user = await db.execute(
                 """INSERT INTO messages(chat_id, role, content, created_at,
-                                        public_search_owner, continues_public_search)
-                   VALUES (?, 'user', ?, ?, ?, ?)""",
+                                        public_search_owner, continues_public_search,
+                                        public_search_parent, public_search_spans)
+                   VALUES (?, 'user', ?, ?, ?, ?, ?, ?)""",
                 (
                     chat_id,
                     user_text,
                     user_created_at.astimezone(UTC).isoformat() if user_created_at else now,
                     public_search_owner,
                     int(continues_public_search),
+                    public_search_parent,
+                    json.dumps(public_search_spans, ensure_ascii=False)
+                    if public_search_spans is not None
+                    else None,
                 ),
             )
             if memory_source is not None:
@@ -766,7 +807,16 @@ class SQLiteMemoryRepository:
                        WHERE id=?""",
                     (*memory_source, user.lastrowid),
                 )
-            answer = await db.execute(insert, (chat_id, "assistant", assistant_text, now))
+            answer = await db.execute(
+                """INSERT INTO messages(chat_id, role, content, created_at, public_search_titles)
+                   VALUES (?, 'assistant', ?, ?, ?)""",
+                (
+                    chat_id,
+                    assistant_text,
+                    now,
+                    json.dumps(public_search_titles, ensure_ascii=False),
+                ),
+            )
             if receipt is not None:
                 await db.executemany(
                     """INSERT INTO answer_receipts
@@ -855,42 +905,34 @@ class SQLiteMemoryRepository:
             return None
         return DocumentSnapshot(user_id, row["filename"], row["mime"], row["data"], 0)
 
-    async def has_receipt(
-        self,
-        conversation: Conversation,
-        user_id: int,
-        message_id: int,
-        settings: Settings,
-        *,
-        assistant_message_id: int | None = None,
-    ) -> bool:
+    async def receipt_answer_id(
+        self, conversation: Conversation, user_id: int, message_id: int, settings: Settings
+    ) -> int | None:
         ttl = conversation.effective_ttl(settings)
         if ttl <= 0:
-            return False
+            return None
         now = self._now()
         context_cutoff = (now - timedelta(seconds=ttl)).isoformat()
         message_cutoff = (now - timedelta(seconds=settings.message_retention_seconds)).isoformat()
         async with self._connection() as db:
-            return bool(
-                await db.execute_fetchall(
-                    """SELECT 1 FROM answer_receipts AS receipt
+            rows = await db.execute_fetchall(
+                """SELECT message.id FROM answer_receipts AS receipt
                        JOIN chats AS chat ON chat.chat_id = receipt.context_id
                        JOIN messages AS message ON message.id = receipt.assistant_message_id
                        WHERE receipt.context_id = ? AND receipt.telegram_message_id = ?
                        AND receipt.user_id = ? AND julianday(chat.last_activity_at) > julianday(?)
-                       AND julianday(message.created_at) > julianday(?)
-                       AND (? IS NULL OR message.id = ?)""",
-                    (
-                        conversation.context_id,
-                        message_id,
-                        user_id,
-                        context_cutoff,
-                        message_cutoff,
-                        assistant_message_id,
-                        assistant_message_id,
-                    ),
-                )
+                       AND message.chat_id = receipt.context_id AND message.role = 'assistant'
+                       AND julianday(message.created_at) > julianday(?)""",
+                (
+                    conversation.context_id,
+                    message_id,
+                    user_id,
+                    context_cutoff,
+                    message_cutoff,
+                ),
             )
+        row = next(iter(rows), None)
+        return row["id"] if row is not None else None
 
     async def answer_link(
         self,
@@ -1083,7 +1125,7 @@ class SQLiteMemoryRepository:
             messages = await db.execute_fetchall(
                 """WITH earlier AS (
                      SELECT id, role, content, created_at, public_search_owner,
-                       continues_public_search,
+                       continues_public_search, public_search_titles, public_search_spans,
                        LEAD(id) OVER turns AS next_id, LEAD(role) OVER turns AS next_role,
                        LEAD(LENGTH(CAST(content AS BLOB))) OVER turns AS next_bytes
                      FROM messages
@@ -1099,7 +1141,8 @@ class SQLiteMemoryRepository:
                      ORDER BY id LIMIT ?
                    )
                    SELECT id, role, content, created_at, public_search_owner,
-                          continues_public_search FROM earlier
+                          continues_public_search, public_search_titles, public_search_spans
+                   FROM earlier
                    WHERE id IN (SELECT id FROM pairs UNION ALL SELECT next_id FROM pairs)
                    ORDER BY id""",
                 (chat_id, chat_id, keep + keep % 2 - 1, max_message_bytes, minimum // 2),
@@ -1528,6 +1571,10 @@ class SQLiteMemoryRepository:
             row["id"],
             row["public_search_owner"],
             bool(row["continues_public_search"]),
+            tuple(json.loads(row["public_search_titles"])),
+            tuple(json.loads(row["public_search_spans"]))
+            if row["public_search_spans"] is not None
+            else None,
         )
 
     @staticmethod

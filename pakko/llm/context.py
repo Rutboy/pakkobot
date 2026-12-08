@@ -92,6 +92,7 @@ def build_context(
     limit: int,
     attachment_reserve: int = 0,
     personal_memory: str | None = None,
+    task_context: str | None = None,
 ) -> BudgetedContext:
     estimate = estimate_context_tokens
     if estimate_text_tokens(instructions) + estimate_text_tokens(current) <= (
@@ -136,6 +137,13 @@ def build_context(
         - (estimate_text_tokens(current) - estimate_text_tokens(original))
     )
     initial_remaining = remaining
+    packed_task = (
+        pack("task_context", task_context, remaining // 2 - MESSAGE_OVERHEAD)
+        if task_context
+        else None
+    )
+    if packed_task:
+        remaining -= MESSAGE_OVERHEAD + estimate_text_tokens(packed_task)
     summary_tokens = 0
     if summary:
         # A long summary can use half of the optional space once history is present.
@@ -168,6 +176,8 @@ def build_context(
         for _, pair in sorted(selected)
         for message in pair
     )
+    if packed_task:
+        messages.append({"role": "user", "content": packed_task})
     if (
         personal_memory
         and (size := MESSAGE_OVERHEAD + estimate_text_tokens(personal_memory)) <= remaining

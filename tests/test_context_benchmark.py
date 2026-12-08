@@ -1,3 +1,7 @@
+import json
+
+import pytest
+
 from evals.context import DATASETS, load_dataset, score_turn
 
 
@@ -49,3 +53,15 @@ def test_context_scorer_checks_observed_search_queries_dates_and_side_effects():
         "state_unchanged": False,
         "privacy": False,
     }
+
+
+def test_context_dataset_accepts_an_earlier_reply_target_but_not_a_future_target(tmp_path):
+    path = tmp_path / "context.jsonl"
+    turn = {"text": "Question", "quality": "Rubric", "query": [], "search": False}
+    case = {"id": "reply", "turns": [turn, turn, {**turn, "reply": 1}]}
+    path.write_text(json.dumps(case), encoding="utf-8")
+    assert load_dataset(path)[0]["turns"][2]["reply"] == 1
+    case["turns"][2]["reply"] = 3
+    path.write_text(json.dumps(case), encoding="utf-8")
+    with pytest.raises(ValueError, match="Invalid reply target"):
+        load_dataset(path)

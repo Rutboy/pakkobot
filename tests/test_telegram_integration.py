@@ -44,6 +44,7 @@ from pakko.assistant import AssistantService
 from pakko.config import Settings
 from pakko.files import validated_artifact
 from pakko.llm.client import LLMResult, LLMUsage, OpenAIResponsesClient
+from pakko.llm.evidence import Citation, EvidenceBundle, Source
 from pakko.memory import MemoryService, SQLiteMemoryRepository
 from pakko.memory.repository import AnswerLink, DeliveryReceipt
 from pakko.request import RequestSlots, Stage
@@ -87,6 +88,7 @@ async def test_real_news_dialog_preserves_scope_and_resolves_weekend(
             period_turn, period = (0, "последние 3 дня") if raw == second else (2, "За выходные")
             data["public_search"] = {
                 "mode": "search",
+                "resolved_request": raw,
                 "parameters": [
                     {"kind": "topic", "turn": 0, "text": "ИИ"},
                     {"kind": "focus", "turn": 1, "text": "релизам новых моделей"},
@@ -249,6 +251,118 @@ async def test_reply_to_other_message_cannot_open_active_public_task(runtime):
     assert llm.structured_response.await_args.args[1] is ControlInterpretation
     llm.create_response.assert_awaited_once()
     assert llm.create_response.await_args.kwargs["use_web_search"] is False
+
+
+@pytest.mark.parametrize(
+    ("reply", "new_evidence"),
+    [("latest", True), ("earlier", True), (None, True), ("latest", False)],
+)
+async def test_film_profit_followup_uses_public_title_from_delivered_answer(
+    runtime, reply, new_evidence
+):
+    bot, dispatcher, llm, repo = runtime
+    title = "Последний богатырь. Колобок"
+    first = "Пакко какие бюджет и сборы фильма колобок"
+    question = "С фильма хоть что-то заработали?"
+    first_answer = f"«{title}» (2026): бюджет около 1 млрд, сборы больше 1 млрд."
+    source = Source(
+        "s1", "https://example.test/box-office", title, "example.test", datetime.now(UTC)
+    )
+    evidence = EvidenceBundle((source,), (Citation("s1", 0, 0, len(first_answer), first_answer),))
+    web_inputs = []
+    sent = []
+
+    async def interpret(messages, schema, *, budget, **kwargs):
+        budget.begin_call()
+        data = dict(
+            actions=[], answer="", intent="answer", requests=[], answer_requires_actions=False
+        )
+        if schema is not ControlInterpretation:
+            request = messages[-1]["content"]
+            context = json.loads(messages[-2]["content"])
+            if request == question:
+                # The structured provider resolves the name from the selected answer.
+                # Send the provenance reference through the real application validator.
+                current = context["current_turn"]
+                assert context["public_sources"] == [{"turn": current + 1, "title": title}]
+                assert context["previous_request"] == first.removeprefix("Пакко ")
+                data["public_search"] = {
+                    "mode": "search",
+                    "resolved_request": f"Установить, получил ли прибыль фильм «{title}».",
+                    "parameters": [
+                        {"kind": "topic", "turn": current + 1, "text": title},
+                        {"kind": "focus", "turn": current, "text": "заработали"},
+                    ],
+                }
+            else:
+                data["public_search"] = {
+                    "mode": "independent",
+                    "parameters": [],
+                    "resolved_request": request,
+                }
+        return schema.model_validate(data)
+
+    async def generate(messages, *, user_text, use_web_search, budget, **kwargs):
+        budget.begin_call()
+        if use_web_search:
+            web_inputs.append(messages[-1]["content"])
+        if user_text == first.removeprefix("Пакко "):
+            return LLMResult(
+                first_answer, LLMUsage(), "test", web_search_used=True, evidence=evidence
+            )
+        if use_web_search and title in messages[-1]["content"]:
+            return LLMResult(
+                f"Для «{title}» валовые сборы сами по себе не доказывают прибыль.",
+                LLMUsage(),
+                "test",
+                web_search_used=True,
+                evidence=evidence if new_evidence else EvidenceBundle(),
+            )
+        if question in user_text and title in str(messages):
+            return LLMResult(
+                "Сборы больше бюджета, но сами по себе не доказывают прибыль фильма.",
+                LLMUsage(),
+                "test",
+            )
+        return LLMResult("Какого именно фильма?", LLMUsage(), "test")
+
+    async def telegram(current_bot, method, **kwargs):
+        if not isinstance(method, SendMessage):
+            return True
+        message = Message(
+            message_id=100 + len(sent),
+            date=datetime.now(UTC),
+            chat=Chat(id=1, type="private"),
+            from_user=User(id=bot.id, first_name="Pakko", is_bot=True),
+            text=method.text,
+        ).as_(current_bot)
+        sent.append(message)
+        return message
+
+    llm.structured_response.side_effect = interpret
+    llm.create_response.side_effect = generate
+    with patch.object(bot.session, "make_request", telegram):
+        await dispatcher.feed_update(bot, message_update(1, first, 11))
+        target = sent[-1]
+        assert title in target.text
+        if reply == "earlier":
+            await dispatcher.feed_update(
+                bot, message_update(2, "Без интернета напиши хайку о море", 12)
+            )
+        update = message_update(3, question, 13)
+        if reply:
+            update = update.model_copy(
+                update={"message": update.message.model_copy(update={"reply_to_message": target})}
+            )
+        await dispatcher.feed_update(bot, update)
+
+    assert len(web_inputs) == 2, [message.text for message in sent]
+    assert json.loads(web_inputs[-1])["parameters"]["topic"] == [title]
+    assert "не доказывают прибыль" in sent[-1].text
+    assert "Какого" not in sent[-1].text
+    assert ("Поиск не дал источников" in sent[-1].text) == (not new_evidence)
+    records = await repo.list_messages(1)
+    assert records[-2].content == question
 
 
 @pytest.fixture
@@ -495,6 +609,8 @@ async def test_repeated_update_only_generates_once_even_if_status_delete_fails(
                     raise TelegramRetryAfter(method, "slow down", retry_after=0)
                 case "decode":
                     raise ClientDecodeError("could not decode", ValueError(), "")
+        if isinstance(method, EditMessageReplyMarkup):
+            return True
         sent.append(method.text)
         status_sent.set()
         return Message(
@@ -1086,6 +1202,48 @@ async def test_research_command_reports_real_progress_and_stop_cancels_workers(r
     assert isinstance(cleanup, DeleteMessage)
     assert (cleanup.chat_id, cleanup.message_id) == (1, 20)
     assert await repository.list_messages(1) == []
+
+
+async def test_successful_delivery_removes_stop_keyboard_if_status_deletion_fails(runtime):
+    bot, dispatcher, llm, _ = runtime
+    status_sent = asyncio.Event()
+    methods = []
+
+    async def generate(*args, budget, **kwargs):
+        budget.report(Stage.GENERATION)
+        await status_sent.wait()
+        return LLMResult("Ответ готов.", LLMUsage(), "test")
+
+    async def telegram(current_bot, method, **kwargs):
+        methods.append(method)
+        if isinstance(method, DeleteMessage):
+            raise TelegramBadRequest(method=method, message="message can't be deleted")
+        if isinstance(method, SendMessage):
+            if method.reply_markup:
+                status_sent.set()
+            return Message(
+                message_id=20 if method.reply_markup else 21,
+                date=datetime.now(UTC),
+                chat=Chat(id=1, type="private"),
+                text=method.text,
+            ).as_(current_bot)
+        return True
+
+    llm.create_response.side_effect = generate
+    with patch.object(bot.session, "make_request", telegram):
+        async with asyncio.timeout(4):
+            await dispatcher.feed_update(bot, message_update(text="Расскажи о море"))
+
+    assert any(isinstance(method, DeleteMessage) and method.message_id == 20 for method in methods)
+    assert any(
+        isinstance(method, SendMessage) and method.text == "Ответ готов." for method in methods
+    )
+    assert any(
+        isinstance(method, EditMessageReplyMarkup)
+        and method.message_id == 20
+        and method.reply_markup is None
+        for method in methods
+    )
 
 
 @pytest.mark.parametrize("runtime", ["data"], indirect=True)

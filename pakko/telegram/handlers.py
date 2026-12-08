@@ -1164,16 +1164,20 @@ def build_router(
                 if not await repository.conversation_is_current(conversation):
                     return
                 original_reply = message.reply_to_message
-                if not action and (
-                    not original_reply
-                    or not _is_reply_to_bot(message, settings.telegram_bot_username)
-                    or await repository.has_receipt(
-                        conversation,
-                        user_id,
-                        original_reply.message_id,
-                        settings,
+                reply_from_bot = original_reply is not None and _is_reply_to_bot(
+                    message, settings.telegram_bot_username
+                )
+                reply_answer_id = (
+                    await repository.receipt_answer_id(
+                        conversation, user_id, original_reply.message_id, settings
                     )
-                ):
+                    if not action
+                    and original_reply is not None
+                    and reply_from_bot
+                    and message.external_reply is None
+                    else None
+                )
+                if not action and (not reply_from_bot or reply_answer_id is not None):
                     reply_context = (
                         "\n\n".join(filter(None, (reply_context, _reply_context_text(message))))
                         or None
@@ -1292,28 +1296,15 @@ def build_router(
                             and budget.calls_left > 1
                             and budget.remaining() > 5
                         ):
-                            public_context = await assistant.public_search_context(
-                                conversation, user_id
-                            )
-                            if public_context is not None and (
-                                message.external_reply is not None
-                                or (
-                                    original_reply is not None
-                                    and (
-                                        not _is_reply_to_bot(
-                                            message, settings.telegram_bot_username
-                                        )
-                                        or not await repository.has_receipt(
-                                            conversation,
-                                            user_id,
-                                            original_reply.message_id,
-                                            settings,
-                                            assistant_message_id=public_context.previous_answer.id,
-                                        )
-                                    )
-                                )
+                            if message.external_reply is None and (
+                                original_reply is None or reply_answer_id is not None
                             ):
-                                public_context = None
+                                public_context = await assistant.public_search_context(
+                                    conversation,
+                                    user_id,
+                                    reply_answer_id=reply_answer_id,
+                                    reply=reply_context,
+                                )
                             try:
                                 async with budget.timeout(cap=12, reserve=5):
                                     proposed = (
@@ -1325,6 +1316,9 @@ def build_router(
                                             timezone=conversation.effective_timezone,
                                             pending=operation_context(active_operation),
                                             public_context=public_context,
+                                            control_request=(
+                                                instruction if instruction != user_text else None
+                                            ),
                                         )
                                         if public_context is not None
                                         or (
@@ -1350,6 +1344,10 @@ def build_router(
                                         )
                                         and supports_control_request(clause, item)
                                     ]
+                                    if not candidates and isinstance(
+                                        proposed, ContextualControlInterpretation
+                                    ):
+                                        public_decision = proposed.public_search
                                     if candidates:
                                         actions = [item for item, _ in candidates]
                                         accepted_sources = {

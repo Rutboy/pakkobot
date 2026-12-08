@@ -30,7 +30,7 @@ from pakko.scheduling import ReminderService
 from pakko.search.decision import SearchPolicy
 from pakko.summarization.service import SummarizationService
 from pakko.telegram.handlers import build_router
-from pakko.tools.control import ControlInterpretation
+from pakko.tools.control import ContextualControlInterpretation, ControlInterpretation
 
 
 @pytest.fixture
@@ -137,21 +137,31 @@ async def chat(tmp_path, request):
 
 def plan(llm, *actions, answer="", intent=None, requests=None, depends=False):
     def respond(messages, schema, **kwargs):
-        return schema.model_validate_json(
-            json.dumps(
-                {
-                    "actions": actions,
-                    "answer": answer,
-                    "intent": intent or ("control" if actions else "answer"),
-                    "requests": requests
-                    if requests is not None
-                    else [messages[-1]["content"]] * len(actions),
-                    "answer_requires_actions": depends,
-                }
-            )
-        )
+        return scripted_route(messages, schema, actions, answer, intent, requests, depends)
 
     llm.structured_response.side_effect = respond
+
+
+def scripted_route(messages, schema, actions, answer, intent=None, requests=None, depends=False):
+    source = messages[-1]["content"]
+    if schema is ContextualControlInterpretation:
+        control = json.loads(messages[-2]["content"])["control_request"]
+        if control is not None:
+            source = control
+    proposed = {
+        "actions": list(actions),
+        "answer": answer,
+        "intent": intent or ("control" if actions else "answer"),
+        "requests": requests if requests is not None else [source] * len(actions),
+        "answer_requires_actions": depends,
+    }
+    if schema is ContextualControlInterpretation:
+        proposed["public_search"] = {
+            "mode": "independent",
+            "parameters": [],
+            "resolved_request": "",
+        }
+    return schema.model_validate_json(json.dumps(proposed))
 
 
 def task(**values):
@@ -1280,17 +1290,7 @@ async def test_conversational_benchmark(chat, case):
         answer = turn.get("answer", "")
 
         def replay(messages, schema, *, actions=actions, answer=answer, **kwargs):
-            return schema.model_validate_json(
-                json.dumps(
-                    {
-                        "actions": actions,
-                        "answer": answer,
-                        "intent": "control" if actions else "answer",
-                        "requests": [messages[-1]["content"]] * len(actions),
-                        "answer_requires_actions": False,
-                    }
-                )
-            )
+            return scripted_route(messages, schema, actions, answer)
 
         llm.structured_response.side_effect = replay
         replies = await say(turn["text"])
