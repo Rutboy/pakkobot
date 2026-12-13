@@ -1,0 +1,26 @@
+{
+  "pi": {
+    "url": "https://www.raspberrypi.com/news/introducing-raspberry-pi-5/",
+    "title": "Introducing: Raspberry Pi 5!",
+    "published": "2023-09-28",
+    "excerpt": "Priced at $60 for the 4GB variant, and $80 for its 8GB sibling (plus your local taxes)"
+  },
+  "py": {
+    "url": "https://www.python.org/downloads/release/python-3130/",
+    "title": "Python 3.13.0",
+    "published": null,
+    "excerpt": "Release date: Oct. 7, 2024\nThis is the stable release of Python 3.13.0"
+  },
+  "ai2": {
+    "url": "https://allenai.org/blog/dr-tulu2",
+    "title": "DR Tulu 2",
+    "published": "2026-12-01",
+    "excerpt": "Today we’re releasing DR Tulu 2"
+  },
+  "aws": {
+    "url": "https://www.amazon.science/blog/introducing-chronos-3-steering-forecasts-with-natural-language",
+    "title": "Introducing Chronos-3: Steering forecasts with natural language",
+    "published": "2026-12-04",
+    "excerpt": "Today, we release Chronos-3, a state-of-the-art time series foundation model that can be steered with natural language."
+  }
+}

@@ -64,6 +64,44 @@ class ContextClient(ObservedClient):
         self.web_calls = 0
         self.repairs = []
         self.events = []
+        self.calls = []
+        self.reviews = []
+
+    async def _request(self, params, budget, output_limit, **kwargs):
+        # Record only counters. Provider input can contain private text and reasoning items.
+        started = perf_counter()
+        call = {
+            "stage": params.get("text", {}).get("format", {}).get("name")
+            or ("web" if self._has_web_search_tool(params) else "generation"),
+            "effort": params.get("reasoning", {}).get("effort"),
+            "output_limit": min(output_limit, budget.output_left),
+            "time_left_s": round(budget.remaining(), 3),
+            "calls_left": budget.calls_left,
+            "tools_left": budget.tools_left,
+            "status": "cancelled",
+        }
+        self.calls.append(call)
+        try:
+            result = await super()._request(params, budget, output_limit, **kwargs)
+            usage = result.usage
+            call.update(
+                status=result.status,
+                reason=result.incomplete_reason,
+                model=result.model,
+                input_tokens=usage.input_tokens,
+                output_tokens=usage.output_tokens,
+                reasoning_tokens=usage.reasoning_tokens,
+                cached_tokens=usage.cached_input_tokens,
+                cache_write_tokens=usage.cache_write_tokens,
+                billed_searches=usage.billable_web_searches,
+                cost_usd=usage.estimated_cost_usd if usage.reported else None,
+            )
+            return result
+        except Exception as exc:
+            call["status"] = type(exc).__name__
+            raise
+        finally:
+            call["latency_ms"] = round((perf_counter() - started) * 1000, 1)
 
     async def structured_response(self, *args, **kwargs):
         if args[1] is ContextualControlInterpretation:
@@ -251,6 +289,8 @@ async def run_case(
         client.routing = None
         client.web_calls = 0
         client.events.clear()
+        client.calls.clear()
+        client.reviews.clear()
         client.repairs.clear()
         client.search_results.clear()
         client.web_inputs.clear()
@@ -285,6 +325,7 @@ async def run_case(
         started = perf_counter()
         await dispatcher.feed_update(bot, Update(update_id=user_id * 100 + index, message=message))
         latency_ms = round((perf_counter() - started) * 1000, 1)
+        foreground_calls = len(client.calls)
         if case.get("compact"):
             await summary.summarize_if_needed(conversation.context_id)
         usage = {k: round(v - before[k], 8) for k, v in client.usage().items()}
@@ -347,6 +388,9 @@ async def run_case(
                 "routing": client.routing,
                 "web_calls": client.web_calls,
                 "event_reviews": client.events.copy(),
+                "model_calls": client.calls[:foreground_calls],
+                "maintenance_calls": client.calls[foreground_calls:],
+                "reviews": client.reviews.copy(),
                 "parameter_repairs": client.repairs.copy(),
                 "decisions": client.decisions.copy(),
                 "functions": client.functions.copy(),
@@ -373,7 +417,15 @@ async def run_case(
     }
 
 
-async def run_live(cases: list[dict], key: str, limit: float, *, topic: bool = False) -> dict:
+async def run_live(
+    cases: list[dict],
+    key: str,
+    limit: float,
+    *,
+    topic: bool = False,
+    client_type=ContextClient,
+    profile_settings=None,
+) -> dict:
     results = []
     with TemporaryDirectory(prefix="pakko-context-") as temporary, ExitStack() as stack:
         for module in (
@@ -385,6 +437,7 @@ async def run_live(cases: list[dict], key: str, limit: float, *, topic: bool = F
             stack.enter_context(patch(f"{module}.datetime", BenchmarkClock))
         stack.enter_context(patch.object(SQLiteMemoryRepository, "_now", return_value=FIXTURE_TIME))
         settings = BenchmarkSettings(
+            **(profile_settings or {}),
             _env_file=None,
             telegram_bot_token="123456:placeholder",
             openai_api_key=key,
@@ -414,7 +467,7 @@ async def run_live(cases: list[dict], key: str, limit: float, *, topic: bool = F
             repository = SQLiteMemoryRepository(profile.database_path)
             await repository.init()
             ledger = EvalLedger(repository, (ceiling - spent - reserved) / MICROUSD)
-            client = ContextClient(profile, ledger)
+            client = client_type(profile, ledger)
             memory = MemoryService(profile, repository)
             tasks = ReminderService(profile, repository)
             pending = PendingOperationManager()
