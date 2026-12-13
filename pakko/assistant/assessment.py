@@ -73,13 +73,6 @@ class ShortlistReview(DraftReview):
     exclude: list[int]
 
 
-class CreativeEdit(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    original: str
-    replacement: str
-
-
 class DraftRepair(BaseModel):
     model_config = ConfigDict(extra="forbid")
 

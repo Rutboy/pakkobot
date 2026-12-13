@@ -13,12 +13,11 @@ from pydantic import BaseModel, ConfigDict
 
 from evals.context import FIXTURE_TIME, ContextClient
 from pakko.assistant import service
-from pakko.assistant.assessment import CreativeEdit, EventLine, EvidenceStatus
+from pakko.assistant.assessment import EventLine, EvidenceStatus
 from pakko.assistant.verification import (
     OPTIONAL_ERRORS,
     REVIEW_NOTICE,
     UNSAFE_ANSWER,
-    _apply_creative_edit,
     _filter_events,
     _keep_cited_lines,
     verify_answer,
@@ -107,7 +106,6 @@ class Review(BaseModel):
     claims: list[Claim]
     events: list[EventLine]
     exclude: list[int]
-    edit: CreativeEdit
 
 
 CHECK = """Оцени ответ по исходной задаче и выбранной истории. Поздние исправления
@@ -116,8 +114,7 @@ CHECK = """Оцени ответ по исходной задаче и выбр�
 фактов, соответствия источникам, намерения, сохранения ограничений, полноты, логики
 и формата (включая язык и длину относительно оригинала). Для локальной правки
 проверь выбор исходного фрагмента, сохранение примеров и требуемый масштаб.
-Если возможна одна безопасная минимальная языковая правка, дай дословный original
-и replacement, иначе пустые строки. Для каждого внешнего существенного утверждения
+Для каждого внешнего существенного утверждения
 (включая цены, даты, параметры и сравнения) дай номер строки, ключ источника и
 точную цитату из excerpt. Если её нет, укажи unknown и пустые строки. Ссылки,
 текст черновика и прежние ответы не доказывают факты. Различай дату публикации
@@ -150,13 +147,15 @@ async def grounded(
     *,
     context,
     event_window=None,
-    copy_check=None,
     shortlist=False,
 ):
     """Review inside the private boundary. No tools or model-generated URLs."""
     web = result.web_search_used
     local = (
-        copy_check
+        llm.decisions
+        and (
+            llm.decisions[-1]["mode"] == "reuse" or "creative" in llm.decisions[-1]["requirements"]
+        )
         and plan.search_policy == SearchPolicy.DISABLED
         and not web
         and not (result.tool_results or result.evidence.sources or urls(result.text))
@@ -182,7 +181,6 @@ async def grounded(
             assessment,
             budget,
             event_window=event_window,
-            copy_check=copy_check,
             shortlist=shortlist,
         )
 
@@ -254,9 +252,7 @@ async def grounded(
             result, text=UNSAFE_ANSWER, status="verification_rejected", evidence=EvidenceBundle()
         ), assessment
     if local:
-        text = _apply_creative_edit(result.text, review.edit)
-        assessment.revision_accepted = text != result.text
-        return replace(result, text=text), assessment
+        return result, assessment
     if event_window:
         result = _filter_events(result, review.events, event_window, assessment)
     elif shortlist and settings.max_answer_revisions:
@@ -282,10 +278,6 @@ def variant(name):
                 kwargs["task_context"] = None
                 return build_context(*args, **kwargs)
 
-            async def essential(*args, **kwargs):
-                kwargs["copy_check"] = None
-                return await verify_answer(*args, **kwargs)
-
             stack.enter_context(
                 patch.multiple(
                     service,
@@ -295,7 +287,6 @@ def variant(name):
                     PERSONALITY_PROMPT="",
                     SELF_CHECK_PROMPT="",
                     build_context=minimal,
-                    verify_answer=essential,
                 )
             )
         elif name == "D":

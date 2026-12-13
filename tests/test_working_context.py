@@ -678,10 +678,13 @@ async def test_selected_excerpt_is_local_unique_and_does_not_destroy_the_origina
         conversation=route,
         budget=RequestBudget.start(settings, user_id=7),
     )
-    inputs = str(llm.create_response.await_args.args[0])
-    assert "Лена поехала поездом в первый раз." in inputs
-    assert ("Катя пошла" in inputs) == (not valid)
-    assert "Придуманное окончание" not in inputs
+    inputs = llm.create_response.await_args.args[0]
+    assert [item["content"] for item in inputs if item["role"] == "assistant"] == [full]
+    task_context = json.loads(inputs[-2]["content"])["task_context"]
+    assert task_context.get("selected_excerpt") == (
+        "Лена поехала поездом в первый раз." if valid else None
+    )
+    assert "Придуманное окончание" not in str(inputs)
     assert (await repo.list_messages(7))[-1].content == full
 
 
@@ -875,108 +878,32 @@ async def test_numeric_revision_is_resolved_across_turns_without_guessing_units(
     assert "170" in query and "евро" in query and "с завтраком" in query
 
 
+@pytest.mark.parametrize("mode", ["independent", "reuse"])
 @pytest.mark.parametrize(
-    ("replacement", "accepted"),
-    [
-        ("Два берега", True),
-        ("Новый текст 123", False),
-        ("https://example.test", False),
-        ("Скрытый\nабзац", False),
-        ("", False),
-    ],
+    "draft", ["Две строки о мосте", "Три птицы, три птицы", "Летим в 12 часов."]
 )
-async def test_short_creative_review_can_only_patch_a_unique_plain_fragment(
-    settings, replacement, accepted
-):
-    cfg = settings.model_copy(update={"enable_answer_verification": True})
-    llm = AsyncMock(spec=OpenAIResponsesClient)
-    repo, _, _, assistant, _ = await runtime(cfg, llm)
-    route = await repo.conversation(7, None, None, legacy_private=True)
-    await repo.append_exchange(7, "PRIVATE_HISTORY_31", "Прошлая тема", state=TurnState(7))
-    view = await assistant.working_context(route, 7)
-    draft = "Две берега соединяю,\nнад рекой я пролетаю."
-    llm.create_response.return_value = LLMResult(draft, LLMUsage(), "test")
-
-    async def review(messages, schema, **options):
-        assert "PRIVATE_HISTORY_31" not in str(messages)
-        assert not options.get("require_web_search")
-        return schema.model_validate({"original": "Две берега", "replacement": replacement})
-
-    llm.structured_response.side_effect = review
-    task = decision("independent", "Две строки о мосте").model_copy(
-        update={"requirements": ["creative"]}
-    )
-    answer = await assistant.prepare_answer(
-        7,
-        "Напиши двустишие о мосте",
-        working=view,
-        conversation=route,
-        decision=task,
-        budget=RequestBudget.start(cfg, user_id=7),
-    )
-    assert answer.text == ("Два берега соединяю,\nнад рекой я пролетаю." if accepted else draft)
-    assert answer.assessment.review_calls == 1
-    assert answer.assessment.revision_accepted is accepted
-    assert llm.create_response.await_count == 1
-
-
-@pytest.mark.parametrize("reason", ["disabled", "one_call", "repeated", "numeric"])
-async def test_creative_review_preserves_limits_and_ambiguous_sources(settings, reason):
-    cfg = settings.model_copy(update={"enable_answer_verification": reason != "disabled"})
-    llm = AsyncMock(spec=OpenAIResponsesClient)
-    repo, _, _, assistant, _ = await runtime(cfg, llm)
-    route = await repo.conversation(7, None, None, legacy_private=True)
-    view = await assistant.working_context(route, 7)
-    draft = "Три птицы, три птицы" if reason == "repeated" else "Летим в 12 часов."
-    llm.create_response.return_value = LLMResult(draft, LLMUsage(), "test")
-
-    async def review(messages, schema, **options):
-        return schema.model_validate(
-            {"original": "птицы" if reason == "repeated" else "12", "replacement": "три"}
-        )
-
-    llm.structured_response.side_effect = review
-    budget = RequestBudget.start(cfg, user_id=7)
-    if reason == "one_call":
-        budget.calls_left = 0
-    task = decision("independent", "Стих").model_copy(update={"requirements": ["creative"]})
-    answer = await assistant.prepare_answer(
-        7,
-        "Сочини стих",
-        working=view,
-        conversation=route,
-        decision=task,
-        budget=budget,
-    )
-    assert answer.text == draft and not answer.assessment.revision_accepted
-    assert llm.structured_response.await_count == int(reason in {"repeated", "numeric"})
-
-
-async def test_local_followup_proofreading_gets_no_previous_turns_or_request(settings):
+async def test_local_writing_uses_one_generation_and_no_unscoped_editor(settings, mode, draft):
     cfg = settings.model_copy(update={"enable_answer_verification": True})
     llm = AsyncMock(spec=OpenAIResponsesClient)
     repo, _, _, assistant, _ = await runtime(cfg, llm)
     route = await repo.conversation(7, None, None, legacy_private=True)
     await repo.append_exchange(7, "PRIVATE_SCENE_42", "Сцена на закате", state=TurnState(7))
     view = await assistant.working_context(route, 7)
-    draft = "На заднем плане нужен сине-розовая задник."
     llm.create_response.return_value = LLMResult(draft, LLMUsage(), "test")
-
-    async def review(messages, schema, **options):
-        assert json.loads(messages[-1]["content"]) == {"draft": draft}
-        assert not options.get("require_web_search")
-        return schema.model_validate({"original": "сине-розовая", "replacement": "сине-розовый"})
-
-    llm.structured_response.side_effect = review
+    task = decision(mode, "Стих").model_copy(update={"requirements": ["creative"]})
     answer = await assistant.prepare_answer(
         7,
-        "Какие декорации нужны для нашей сцены?",
+        "Напиши стих",
         working=view,
         conversation=route,
-        decision=decision("reuse", "Декорации"),
+        decision=task,
         budget=RequestBudget.start(cfg, user_id=7),
     )
-    assert answer.text == "На заднем плане нужен сине-розовый задник."
+    llm.create_response.assert_awaited_once()
+    llm.structured_response.assert_not_awaited()
+    assert not llm.create_response.await_args.kwargs["use_web_search"]
+    assert ("PRIVATE_SCENE_42" in str(llm.create_response.await_args.args)) == (mode == "reuse")
+    assert answer.text == draft and not answer.assessment.revision_accepted
 
 
 @pytest.mark.parametrize(

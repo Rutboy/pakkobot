@@ -562,6 +562,43 @@ def test_technical_assessment_distinguishes_evidence_from_citations():
     assert not incomplete.technically_complete
 
 
+async def test_recheck_keeps_original_roles_constraints_and_long_selected_answer():
+    cfg = settings()
+    request = "Перепроверь вывод с учётом исправления"
+    plan = plan_request(cfg, request)
+    history = [
+        {"role": "user", "content": "Сопоставь варианты за один и тот же период"},
+        {"role": "assistant", "content": "Первый вариант. " * 90 + "Второй вариант."},
+        {"role": "user", "content": "Поправка, только за май"},
+        {"role": "assistant", "content": "Обновлённое сравнение"},
+    ]
+    messages = [
+        {"role": "developer", "content": "internal"},
+        *history,
+        {"role": "user", "content": request},
+    ]
+    draft = LLMResult("Вывод", LLMUsage(), "test")
+    llm = AsyncMock(spec=OpenAIResponsesClient)
+    llm.structured_response.return_value = DraftReview(
+        issues=[], preserve=[], conflicting_sources=False
+    )
+    await verify_answer(
+        cfg,
+        llm,
+        messages,
+        request,
+        plan,
+        draft,
+        assess_result(draft, plan),
+        RequestBudget.start(cfg),
+    )
+    call = llm.structured_response.await_args
+    data = json.loads(call.args[0][-1]["content"])
+    assert data["request"] == request and data["context"] == history
+    assert not call.kwargs.get("require_web_search")
+    llm.create_response.assert_not_awaited()
+
+
 async def test_optional_review_respects_call_budget_and_keeps_draft_with_notice():
     cfg = settings()
     query = "Перепроверь это утверждение"

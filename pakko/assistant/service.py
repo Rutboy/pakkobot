@@ -1285,16 +1285,7 @@ class AssistantService:
                 and body.count(first) == body.count(last) == 1
             ):
                 excerpt = body[start : end + len(last)]
-                # A single quoted label still needs its position among the choices.
-                # Isolate a bounded passage only for a direct rewrite of that answer.
-                if first != last and context.messages[-1].id == original.id:
-                    context = replace(
-                        context,
-                        messages=[
-                            replace(m, content=excerpt) if m.id == original.id else m
-                            for m in context.messages
-                        ],
-                    )
+                # A selection identifies a passage. Keep the source turn and its ordering.
                 task_context["selected_excerpt"] = excerpt[:320]
                 instructions += (
                     "\nПоле selected_excerpt содержит начало уже выбранного фрагмента. "
@@ -1598,25 +1589,6 @@ class AssistantService:
                 and not result.artifacts
                 and not incomplete_hosted_analysis
             ):
-                copy_check = None
-                if (
-                    not (
-                        requested_tools
-                        or used_personal_memory
-                        or private_context
-                        or protected
-                        or reply_context
-                        or input_attachments
-                        or blocked_reason
-                    )
-                    and not private_search_source(user_text)
-                    and not private_search_source(result.text)
-                    and not protected_literals([result.text])
-                ):
-                    if standalone_local and "creative" in requirements:
-                        copy_check = "creative"
-                    elif decision and decision.mode == "reuse" and working and not working.turns:
-                        copy_check = "language"
                 result, assessment = await verify_answer(
                     self._settings,
                     self._llm,
@@ -1627,7 +1599,6 @@ class AssistantService:
                     assessment,
                     budget,
                     event_window=date_range if public_answer else None,
-                    copy_check=copy_check,
                     shortlist=public_answer and "shortlist" in requirements,
                 )
             if public_web_attempted and not public_web_completed:

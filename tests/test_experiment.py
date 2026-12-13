@@ -169,8 +169,6 @@ async def test_dispatcher_variants_keep_context_and_tool_isolation(name, monkeyp
                     },
                 }
             )
-        elif stage == "CreativeEdit":
-            text = json.dumps({"original": "", "replacement": ""})
         elif stage == "Review":
             review_inputs.append(json.loads(text))
             text = json.dumps(
@@ -180,7 +178,6 @@ async def test_dispatcher_variants_keep_context_and_tool_isolation(name, monkeyp
                     "claims": [],
                     "events": [],
                     "exclude": [],
-                    "edit": {"original": "", "replacement": ""},
                 }
             )
         elif stage is None:
