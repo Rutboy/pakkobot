@@ -737,6 +737,9 @@ async def test_task_uses_local_zone_without_saving_it_and_confirms_by_text(chat)
     assert any("часовом поясе" in text for text in await say("Присылай новости ИИ каждый день в 9"))
     plan(llm)
     await say("Что нового в Python?")
+    payload = json.loads(llm.structured_response.await_args.args[0][-2]["content"])
+    assert payload["pending_operation"]["stage"] == "zone"
+    assert payload["pending_operation"]["parameters"]["time"] == "09:00"
     assert any("09:00" in text for text in await say("По Москве"))
     assert await repository.user_preferences(5) == (None, None)
     assert not await scheduler.list_reminders(5)
@@ -912,6 +915,15 @@ async def test_saved_sources_are_available_without_generating_a_new_answer(chat)
     plan(llm, {"operation": "sources", "query": ""})
     replies = await say("Покажи источники прошлого ответа")
     assert any("https://example.test/" in text for text in replies)
+    other = Message(
+        chat=Chat(id=5, type="private"),
+        from_user=User(id=5, first_name="User", is_bot=False),
+        message_id=83,
+        date=datetime.now(UTC),
+        text="Other turn",
+    )
+    unmatched = await say("Покажи источники прошлого ответа", reply_to=other)
+    assert unmatched and "https://example.test/" not in str(unmatched)
     llm.create_response.assert_not_awaited()
     llm.structured_response.assert_not_awaited()
 

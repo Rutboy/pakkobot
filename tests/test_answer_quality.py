@@ -35,6 +35,66 @@ def test_public_date_range_honors_weekend_corrections():
     ) == (date(2026, 11, 28), date(2026, 11, 29))
 
 
+async def test_review_excludes_old_events_even_when_publication_and_citation_are_recent():
+    cfg = settings()
+    llm = AsyncMock(spec=OpenAIResponsesClient)
+    window = (date(2026, 12, 12), date(2026, 12, 13))
+    sources = tuple(
+        Source(str(i), f"https://example.org/{i}", None, "example.org", datetime.now(UTC))
+        for i in range(3)
+    )
+    rows = [
+        "12 декабря. Открыли выставку.",
+        "10 декабря. Анонс в статье от 13 декабря.",
+        "Опубликован обзор 12 декабря. Дата открытия неизвестна.",
+    ]
+    draft = LLMResult(
+        "\n".join(
+            f"{row} [(example.org)]({source.url})"
+            for row, source in zip(rows, sources, strict=True)
+        ),
+        LLMUsage(),
+        "test",
+        web_search_used=True,
+        evidence=EvidenceBundle(
+            sources, tuple(Citation(str(i), 0, i, i + 1, row) for i, row in enumerate(rows))
+        ),
+    )
+
+    async def review(messages, schema, **options):
+        assert not options.get("require_web_search")
+        return schema.model_validate(
+            {
+                "issues": [],
+                "preserve": [],
+                "conflicting_sources": False,
+                "events": [
+                    {"line": 1, "dates": ["2026-12-12"], "relevant": True},
+                    {"line": 2, "dates": ["2026-12-10"], "relevant": True},
+                    {"line": 3, "dates": [], "relevant": True},
+                ],
+            }
+        )
+
+    llm.structured_response.side_effect = review
+    plan = plan_request(cfg, "Новости за выходные")
+    result, assessment = await verify_answer(
+        cfg,
+        llm,
+        [],
+        "Новости за выходные",
+        plan,
+        draft,
+        assess_result(draft, plan),
+        RequestBudget.start(cfg),
+        event_window=window,
+    )
+    assert rows[0] in result.text and rows[1] not in result.text and rows[2] not in result.text
+    assert result.evidence.sources == sources[:1]
+    assert assessment.citation_count == 1
+    assert "https://example.org/1" not in result.text
+
+
 @pytest.mark.parametrize(
     ("query", "policy"),
     [
@@ -536,3 +596,32 @@ async def test_optional_review_respects_call_budget_and_keeps_draft_with_notice(
     assert result.text == f"{REVIEW_NOTICE}\n\n{draft.text}"
     assert final.budget_exhausted
     llm.create_response.assert_not_awaited()
+
+
+async def test_no_review_budget_still_excludes_out_of_window_event_rows():
+    cfg = settings()
+    llm = AsyncMock(spec=OpenAIResponsesClient)
+    plan = plan_request(cfg, "Новости за выходные")
+    source = Source("s1", "https://example.org/a", None, "example.org", datetime.now(UTC))
+    draft = LLMResult(
+        "2026-12-10 — Вне окна.\n2026-12-12 — В окне. [(example.org)](https://example.org/a)",
+        LLMUsage(),
+        "test",
+        web_search_used=True,
+        evidence=EvidenceBundle((source,), (Citation("s1", 0, 0, 1, "В окне."),)),
+    )
+    budget = RequestBudget.start(cfg)
+    budget.calls_left = 0
+    result, _ = await verify_answer(
+        cfg,
+        llm,
+        [],
+        "Новости за выходные",
+        plan,
+        draft,
+        assess_result(draft, plan),
+        budget,
+        event_window=(date(2026, 12, 12), date(2026, 12, 13)),
+    )
+    assert "Вне окна" not in result.text and "В окне" in result.text
+    llm.structured_response.assert_not_awaited()

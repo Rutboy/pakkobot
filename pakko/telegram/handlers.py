@@ -688,11 +688,11 @@ def build_router(
                 )
             return None
         incoming = normalize_message(message, settings.telegram_bot_username)
-        link = await repository.answer_link(
-            route.context_id,
-            user_id,
-            message_id=incoming.reply_id if incoming.kind == "bot" else None,
-        )
+        link = None
+        if incoming.reply_id is None or incoming.kind == "bot":
+            link = await repository.answer_link(
+                route.context_id, user_id, message_id=incoming.reply_id
+            )
         if name == "sources":
             await send_sources(message, link, lang, user_id)
             return None

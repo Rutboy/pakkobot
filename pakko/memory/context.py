@@ -45,7 +45,13 @@ class WorkingContext:
             dict.fromkeys(t for m in reversed(self.focus) for t in m.public_search_titles)
         )[:24]
 
-    def routing_data(self, control_request: str | None, capacity: int) -> str:
+    def routing_data(
+        self,
+        control_request: str | None,
+        capacity: int,
+        *,
+        pending: dict[str, object] | None = None,
+    ) -> str:
         # Keep the original numbering even when an excerpt has to be omitted.
         data: dict[str, object] = {
             "control_request": control_request,
@@ -53,7 +59,7 @@ class WorkingContext:
             "reply_targets_previous_answer": self.anchored,
             "memory_subjects": self.subjects,
         }
-        remaining = capacity - _size(data)
+        remaining = capacity - _size(data) - (_size(pending) + 32 if pending else 0)
         for key, text, chars in (
             (
                 "previous_request",
@@ -120,11 +126,15 @@ class WorkingContext:
                 e = self.episodes[parent - 1]
             return list(reversed(chain))
 
-        heads = [e for e in self.episodes if e.answer_id not in parents]
+        # The active public chain is already available with zero-based span indices.
+        # Listing it again as independent episodes lets a partial ancestor replace it.
+        active = {turn.id + 1 for turn in self.turns}
+        alternatives = [e for e in self.episodes if e.answer_id not in active]
+        heads = [e for e in alternatives if e.answer_id not in parents]
         ordering = [
             *heads[:1],
             *reversed(heads[1:]),
-            *(e for e in self.episodes if e.answer_id in parents),
+            *(e for e in alternatives if e.answer_id in parents),
         ]
         add(
             "episodes",
@@ -143,6 +153,8 @@ class WorkingContext:
             ],
             1,
         )
+        if pending is not None:
+            data["pending_operation"] = pending
         return json.dumps(data, ensure_ascii=False)
 
     def for_answer(self, new_task: bool) -> ChatContext:

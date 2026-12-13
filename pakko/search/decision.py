@@ -406,13 +406,14 @@ def plan_request(
     rigorous = bool(REASONING.search(instruction) and RIGOR.search(instruction))
     explicit_recheck = bool(RECHECK.search(instruction))
     desired: ReasoningEffort = "low"
-    if task == TaskType.TRANSFORMATION and search == SearchPolicy.DISABLED:
+    if decision is None and task == TaskType.TRANSFORMATION and search == SearchPolicy.DISABLED:
         desired = "none"
     elif rigorous and (high_stakes or explicit_recheck):
         desired = "high"
     elif (
         rigorous
         or high_stakes
+        or (decision is not None and decision.mode == "independent" and not decision.tools)
         or (task == TaskType.DOCUMENT_ANALYSIS and (COMPARISON.search(instruction) or explicit_web))
     ):
         desired = "medium"

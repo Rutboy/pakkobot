@@ -57,6 +57,18 @@ class DraftReview(BaseModel):
     conflicting_sources: bool
 
 
+class EventLine(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    line: int
+    dates: list[str]
+    relevant: bool
+
+
+class DatedDraftReview(DraftReview):
+    events: list[EventLine]
+
+
 class DraftRepair(BaseModel):
     model_config = ConfigDict(extra="forbid")
 

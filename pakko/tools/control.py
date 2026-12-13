@@ -169,6 +169,10 @@ class PublicSearchParameter(Arguments):
     text: str = Field(min_length=1, max_length=160)
 
 
+class PublicSearchSelection(Arguments):
+    parameters: list[PublicSearchParameter] = Field(max_length=12)
+
+
 class TaskDecision(Arguments):
     episode: int = Field(ge=0)
     tools: list[

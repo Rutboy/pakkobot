@@ -154,6 +154,176 @@ async def test_scoped_archive_and_stale_selection(settings):
     )
 
 
+@pytest.mark.parametrize("valid", [True, False])
+async def test_corrected_public_spans_are_revalidated_before_search(settings, valid):
+    llm = AsyncMock(spec=OpenAIResponsesClient)
+    repo, _, _, assistant, _ = await runtime(settings, llm)
+    route = await repo.conversation(7, None, None, legacy_private=True)
+    await repo.append_exchange(
+        7,
+        "Подбери мини-ПК до 50 тысяч рублей.",
+        "PRIVATE_DRAFT",
+        public_search_owner=7,
+        public_search_spans=("мини-ПК", "до 50 тысяч рублей"),
+        state=TurnState(7),
+    )
+    view = await assistant.working_context(route, 7)
+    assert view
+    plan = decision(
+        "search",
+        "Подбор",
+        tools=["research"],
+        parameters=[
+            {"kind": "topic", "turn": 0, "text": "мини-ПК"},
+            {"kind": "scope", "turn": 1, "text": "до 60 тысяч рублей"},
+        ],
+    )
+
+    async def repair(messages, schema, **options):
+        assert "PRIVATE_DRAFT" not in str(messages)
+        assert not options.get("require_web_search")
+        return schema.model_validate(
+            {
+                "parameters": [
+                    {"kind": "topic", "turn": 0, "text": "мини-ПК"},
+                    {
+                        "kind": "scope",
+                        "turn": 1,
+                        "text": "до 60 тысяч" if valid else "PRIVATE_DRAFT",
+                    },
+                    {"kind": "scope", "turn": 0, "text": "рублей"},
+                ]
+            }
+        )
+
+    llm.structured_response.side_effect = repair
+    llm.create_response.return_value = LLMResult("Ответ", LLMUsage(), "test", web_search_used=valid)
+    answer = await assistant.prepare_answer(
+        7,
+        "А если увеличить бюджет до 60 тысяч?",
+        working=view,
+        decision=plan,
+        conversation=route,
+        budget=RequestBudget.start(settings, user_id=7),
+    )
+    assert llm.structured_response.await_count == 1
+    calls = [c for c in llm.create_response.await_args_list if c.kwargs["use_web_search"]]
+    assert len(calls) == int(valid)
+    if valid:
+        assert json.loads(calls[0].args[0][-1]["content"])["parameters"] == {
+            "topic": ["мини-ПК"],
+            "scope": ["до 60 тысяч", "рублей"],
+        }
+        assert answer.public_search_spans == ("до 60 тысяч",)
+    else:
+        assert answer.public_search_owner is None
+
+
+@pytest.mark.parametrize("first", [True, False])
+async def test_public_selection_rechecks_paraphrased_root_or_dropped_scope(settings, first):
+    llm = AsyncMock(spec=OpenAIResponsesClient)
+    repo, _, _, assistant, _ = await runtime(settings, llm)
+    route = await repo.conversation(7, None, None, legacy_private=True)
+    if not first:
+        await repo.append_exchange(
+            7,
+            "Новости ИИ в Европе",
+            "Итоги",
+            public_search_owner=7,
+            public_search_spans=("ИИ", "в Европе"),
+            state=TurnState(7),
+        )
+    view = await assistant.working_context(route, 7)
+    plan = decision(
+        "new_search" if first else "search",
+        "Новости",
+        parameters=[
+            {"kind": "topic", "turn": 0, "text": "Искусственный интеллект" if first else "ИИ"},
+        ],
+    )
+
+    async def repair(messages, schema, **options):
+        assert "Итоги" not in str(messages)
+        return schema.model_validate(
+            {
+                "parameters": [
+                    {"kind": "topic", "turn": 0, "text": "ИИ"},
+                    {"kind": "scope", "turn": 0, "text": "в Европе"},
+                ]
+            }
+        )
+
+    llm.structured_response.side_effect = repair
+    llm.create_response.return_value = LLMResult("Ответ", LLMUsage(), "test", web_search_used=True)
+    await assistant.prepare_answer(
+        7,
+        "Новости ИИ в Европе" if first else "Проверь ещё раз.",
+        working=view,
+        decision=plan,
+        conversation=route,
+        budget=RequestBudget.start(settings, user_id=7),
+    )
+    (web,) = [c for c in llm.create_response.await_args_list if c.kwargs["use_web_search"]]
+    assert json.loads(web.args[0][-1]["content"])["parameters"] == {
+        "topic": ["ИИ"],
+        "scope": ["в Европе"],
+    }
+
+
+async def test_active_public_chain_has_one_numbering_and_no_redundant_synthesis(settings):
+    llm = AsyncMock(spec=OpenAIResponsesClient)
+    repo, _, _, assistant, _ = await runtime(settings, llm)
+    route = await repo.conversation(7, None, None, legacy_private=True)
+    await repo.append_exchange(
+        7,
+        "Новости ИИ",
+        "Первая сводка",
+        public_search_owner=7,
+        public_search_spans=("ИИ",),
+        state=TurnState(7),
+    )
+    await repo.append_exchange(
+        7,
+        "А что по новым моделям?",
+        "Релизы",
+        public_search_owner=7,
+        continues_public_search=True,
+        public_search_spans=("новым моделям",),
+        state=TurnState(7, 2),
+    )
+    view = await assistant.working_context(route, 7)
+    data = json.loads(view.routing_data(None, 16000))
+    assert data["episodes"] == []
+    assert [t["text"] for t in data["public_task_turns"]] == ["ИИ", "новым моделям"]
+    from pakko.llm.evidence import Citation, EvidenceBundle
+
+    llm.create_response.return_value = LLMResult(
+        "Свежий ответ",
+        LLMUsage(),
+        "test",
+        web_search_used=True,
+        evidence=EvidenceBundle(citations=(Citation("s1", 0, 0, 6, "Свежий"),)),
+    )
+    await assistant.prepare_answer(
+        7,
+        "А за выходные?",
+        working=view,
+        conversation=route,
+        decision=decision(
+            "search",
+            "Релизы",
+            tools=["research"],
+            parameters=[
+                {"kind": "topic", "turn": 0, "text": "ИИ"},
+                {"kind": "focus", "turn": 1, "text": "новым моделям"},
+                {"kind": "period", "turn": 2, "text": "за выходные"},
+            ],
+        ),
+        budget=RequestBudget.start(settings, user_id=7),
+    )
+    assert llm.create_response.await_count == 1
+
+
 async def test_corrected_memory_only_reaches_private_synthesis(settings):
     llm = AsyncMock(spec=OpenAIResponsesClient)
     repo, memory, _, assistant, _ = await runtime(settings, llm)
@@ -191,6 +361,27 @@ async def test_corrected_memory_only_reaches_private_synthesis(settings):
     assert not await memory.long_term.retrieve(7, "", subjects={"platform"})
 
 
+async def test_independent_local_generation_uses_original_instead_of_an_invented_property(settings):
+    llm = AsyncMock(spec=OpenAIResponsesClient)
+    repo, _, _, assistant, _ = await runtime(settings, llm)
+    route = await repo.conversation(7, None, None, legacy_private=True)
+    await repo.append_exchange(7, "Предыдущая тема", "Старая версия", state=TurnState(7))
+    llm.create_response.return_value = LLMResult("Ваза из стекла", LLMUsage(), "test")
+    await assistant.prepare_answer(
+        7,
+        "Кратко опиши стеклянную вазу",
+        working=await assistant.working_context(route, 7),
+        conversation=route,
+        decision=decision("independent", "Описать синюю стеклянную вазу"),
+        budget=RequestBudget.start(settings, user_id=7),
+    )
+    generation = llm.create_response.await_args.args[0]
+    assert [m["content"] for m in generation if m["role"] == "user"] == [
+        "Кратко опиши стеклянную вазу"
+    ]
+    assert not llm.create_response.await_args.kwargs["use_web_search"]
+
+
 async def test_selected_tools_and_explicit_ttl(settings, monkeypatch):
     llm = AsyncMock(spec=OpenAIResponsesClient)
     repo, memory, _, assistant, _ = await runtime(settings, llm)
@@ -214,3 +405,44 @@ async def test_selected_tools_and_explicit_ttl(settings, monkeypatch):
     monkeypatch.setattr(repo, "_now", lambda: now)
     await repo.cleanup(settings.model_copy(update={"context_ttl_seconds": 600}))
     assert not await repo.is_current(7, view.history.generation)
+
+
+async def test_episode_recovery_keeps_corrections_from_authorized_summary(settings):
+    llm = AsyncMock(spec=OpenAIResponsesClient)
+    repo, _, _, assistant, _ = await runtime(settings, llm)
+    route = await repo.conversation(7, None, None, legacy_private=True)
+    for text in ("Старт у маяка", "Поправка, от старого вокзала", "Новая тема", "Ещё тема"):
+        await repo.append_exchange(7, text, "ОК", state=TurnState(7))
+    snap = await repo.summary_snapshot(7, 6, 2)
+    assert await repo.commit_summary(snap, "Вместо маяка старт от старого вокзала")
+    view = await assistant.working_context(route, 7)
+    llm.create_response.return_value = LLMResult("Ответ", LLMUsage(), "test")
+    await assistant.prepare_answer(
+        7,
+        "Где стартуем?",
+        working=view,
+        conversation=route,
+        decision=decision("reuse", "Уточнить место старта", episode=1),
+        budget=RequestBudget.start(settings, user_id=7),
+    )
+    inputs = str(llm.create_response.await_args.args[0])
+    assert "от старого вокзала" in inputs and "Ещё тема" not in inputs
+
+
+async def test_local_task_with_explicit_episode_still_uses_selected_exchange(settings):
+    llm = AsyncMock(spec=OpenAIResponsesClient)
+    repo, _, _, assistant, _ = await runtime(settings, llm)
+    route = await repo.conversation(7, None, None, legacy_private=True)
+    await repo.append_exchange(7, "Весенний порт", "Сцена на причале", state=TurnState(7))
+    llm.create_response.return_value = LLMResult("Декорации", LLMUsage(), "test")
+    answer = await assistant.prepare_answer(
+        7,
+        "Какие декорации нужны для нашей сцены?",
+        working=await assistant.working_context(route, 7),
+        conversation=route,
+        decision=decision("independent", "Декорации для весеннего порта", episode=1),
+        budget=RequestBudget.start(settings, user_id=7),
+    )
+    assert answer.state.parent_answer == 2
+    assert "Сцена на причале" in str(llm.create_response.await_args.args[0])
+    assert not llm.create_response.await_args.kwargs["use_web_search"]
