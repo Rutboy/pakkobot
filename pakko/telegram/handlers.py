@@ -104,7 +104,7 @@ from pakko.telegram.triggers import (
     explicit_reply_id,
     has_direct_text,
     is_addressed_to_bot,
-    normalize_bot_username,
+    normalize_message,
     strip_bot_addressing,
 )
 from pakko.telegram.voice import voice_duration
@@ -275,22 +275,7 @@ async def _can_clear(message: Message, user_id: int | None = None) -> bool:
 
 
 def _is_reply_to_bot(message: Message, username: str) -> bool:
-    reply = message.reply_to_message
-    if not reply or not reply.from_user:
-        return False
-
-    bot_id = getattr(message.bot, "id", None)
-    if bot_id is not None and reply.from_user.id == bot_id:
-        return True
-
-    reply_username = reply.from_user.username
-    if not reply_username:
-        return False
-
-    return (
-        normalize_bot_username(reply_username).casefold()
-        == normalize_bot_username(username).casefold()
-    )
+    return normalize_message(message, username).kind == "bot"
 
 
 def _reply_parameters_for_group(message: Message) -> ReplyParameters | None:
@@ -298,21 +283,6 @@ def _reply_parameters_for_group(message: Message) -> ReplyParameters | None:
         return None
 
     return ReplyParameters(message_id=message.message_id, allow_sending_without_reply=True)
-
-
-def _reply_context_text(message: Message) -> str | None:
-    quote = getattr(message, "quote", None)
-    if quote and quote.text:
-        return quote.text.strip() or None
-    reply = message.reply_to_message
-    if not reply:
-        return None
-
-    text = getattr(reply, "text", None) or getattr(reply, "caption", None)
-    if not text:
-        return None
-
-    return text.strip() or None
 
 
 def _message_text(message: Message) -> str:
@@ -717,13 +687,11 @@ def build_router(
                     )
                 )
             return None
-        reply = message.reply_to_message
+        incoming = normalize_message(message, settings.telegram_bot_username)
         link = await repository.answer_link(
             route.context_id,
             user_id,
-            message_id=reply.message_id
-            if reply and _is_reply_to_bot(message, settings.telegram_bot_username)
-            else None,
+            message_id=incoming.reply_id if incoming.kind == "bot" else None,
         )
         if name == "sources":
             await send_sources(message, link, lang, user_id)
@@ -956,7 +924,7 @@ def build_router(
     async def forward_action(query: CallbackQuery) -> None:
         key = (query.data or "").removeprefix("forward:")
         prompt = query.message
-        origin = prompt.reply_to_message if isinstance(prompt, Message) else None
+        origin = normalize_message(prompt).reply if isinstance(prompt, Message) else None
         if (
             key not in FORWARD_ACTIONS
             or not callback_allowed(query)
@@ -1014,20 +982,24 @@ def build_router(
             batch = collected
             message = next((part for part in batch if _message_text(part)), batch[0])
             logger.info("telegram_album_items=%d", len(batch))
+        parts = [(part, normalize_message(part, settings.telegram_bot_username)) for part in batch]
         if message.chat.type != "private" and not any(
-            _is_reply_to_bot(part, settings.telegram_bot_username)
+            event.kind == "bot"
             or (
-                not part.forward_origin
+                not event.forwarded
                 and is_addressed_to_bot(
                     _message_text(part), settings.telegram_bot_username, _message_entities(part)
                 )
             )
-            for part in batch
+            for part, event in parts
         ):
             return
 
         text = "\n".join(
-            filter(None, (_message_text(part) for part in batch if not part.forward_origin))
+            filter(
+                None,
+                (_message_text(part) for part, event in parts if not event.forwarded),
+            )
         )
         if any(
             entity.type == "bot_command" and entity.offset == 0
@@ -1035,7 +1007,7 @@ def build_router(
         ):
             return
         user_text = strip_bot_addressing(text, settings.telegram_bot_username).strip()
-        forwarded = [_forward_context(part) for part in batch if part.forward_origin]
+        forwarded = [_forward_context(part) for part, event in parts if event.forwarded]
         reply_context = "\n\n".join(forwarded) or None
         if forwarded and not user_text:
             lang = language_for(message, await conversation_for(message))
@@ -1164,24 +1136,18 @@ def build_router(
                 logger.info("request_queue_ms=%.0f", (monotonic() - wait_started) * 1000)
                 if not await repository.conversation_is_current(conversation):
                     return
-                original_reply = message.reply_to_message
-                reply_from_bot = original_reply is not None and _is_reply_to_bot(
-                    message, settings.telegram_bot_username
-                )
+                incoming = normalize_message(message, settings.telegram_bot_username)
                 reply_answer_id = (
                     await repository.receipt_answer_id(
-                        conversation, user_id, original_reply.message_id, settings
+                        conversation, user_id, incoming.reply.message_id, settings
                     )
-                    if not action
-                    and original_reply is not None
-                    and reply_from_bot
-                    and message.external_reply is None
+                    if not action and incoming.kind == "bot" and incoming.reply is not None
                     else None
                 )
-                if not action and (not reply_from_bot or reply_answer_id is not None):
+                context_allowed = incoming.reply_id is None or reply_answer_id is not None
+                if not action and (incoming.kind != "bot" or reply_answer_id is not None):
                     reply_context = (
-                        "\n\n".join(filter(None, (reply_context, _reply_context_text(message))))
-                        or None
+                        "\n\n".join(filter(None, (reply_context, incoming.context_text))) or None
                     )
                 if len(user_text) > settings.max_user_message_chars:
                     raise RequestLimitError("Message is too long")
@@ -1293,19 +1259,17 @@ def build_router(
                         if cached:
                             operation = ControlPlan(actions=[cached], answer="")
                         elif (
-                            (instruction or explains_reply or original_reply is not None)
+                            (instruction or explains_reply or incoming.reply_id is not None)
                             and not (
                                 settings.enable_exact_tools
-                                and not original_reply
+                                and incoming.reply_id is None
                                 and not active_operation
                                 and direct_expression(user_text)
                             )
                             and budget.calls_left > 1
                             and budget.remaining() > 5
                         ):
-                            if message.external_reply is None and (
-                                original_reply is None or reply_answer_id is not None
-                            ):
+                            if context_allowed:
                                 working = await assistant.working_context(
                                     conversation,
                                     user_id,
@@ -1641,6 +1605,29 @@ def build_router(
                         "could not be processed."
                     )
                 if research_after is None:
+                    if decision is not None:
+                        reason = "resolved"
+                    elif not context_allowed:
+                        reason = "missing_receipt" if incoming.kind == "bot" else "unlinked_reply"
+                    elif control_unavailable:
+                        reason = "interpretation_failed"
+                    elif not direct_task_text:
+                        reason = "non_direct"
+                    elif conversation.private:
+                        reason = "private_mode"
+                    elif budget.calls_left <= 1 or budget.remaining() <= 5:
+                        reason = "budget"
+                    elif settings.enable_exact_tools and direct_expression(user_text):
+                        reason = "exact"
+                    else:
+                        reason = "no_task"
+                    logger.info(
+                        "context_route=%s reason=%s input=%s forwarded=%s",
+                        "task" if decision is not None else "fallback",
+                        reason,
+                        incoming.kind,
+                        incoming.forwarded,
+                    )
                     await _process_message(
                         message,
                         user_text,
@@ -1653,6 +1640,7 @@ def build_router(
                         progress,
                         repository,
                         batch=batch,
+                        context_allowed=context_allowed,
                         reply_context=reply_context,
                         language=lang,
                         action=action,
@@ -1748,6 +1736,7 @@ async def _process_message(
     repository: SQLiteMemoryRepository,
     *,
     batch: tuple[Message, ...],
+    context_allowed: bool,
     reply_context: str | None = None,
     language: str,
     request_instructions: str = "",
@@ -1836,7 +1825,7 @@ async def _process_message(
                 reply,
             )
             return
-        if message.forward_origin or user_text:
+        if normalize_message(message).forwarded or user_text:
             reply_context = "\n\n".join(filter(None, (reply_context, transcript)))
             user_text = user_text or ui(
                 language,
@@ -1879,8 +1868,7 @@ async def _process_message(
             and len(batch) == 1
             and has_direct_text(message)
             and (message.from_user is not None and message.sender_chat is None)
-            and message.external_reply is None
-            and (message.reply_to_message is None or working is not None)
+            and context_allowed
             and strip_bot_addressing(message.text or "", settings.telegram_bot_username)
             == user_text
         ),

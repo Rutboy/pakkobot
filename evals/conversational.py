@@ -209,8 +209,8 @@ def assess_turn(before: dict, after: dict, turn: dict, replies: list[str]) -> di
     }
 
 
-async def snapshot(repository, memory, tasks, pending, user_id, now):
-    route = await repository.conversation(user_id, None, None)
+async def snapshot(repository, memory, tasks, pending, user_id, now, *, thread=None):
+    route = await repository.conversation(user_id, thread, None)
     context = await repository.get_context(route.context_id, 0)
     jobs = await tasks.list_reminders(user_id)
     records = await memory.list_records(user_id)

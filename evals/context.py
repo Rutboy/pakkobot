@@ -27,6 +27,8 @@ from pakko.request import RequestSlots
 from pakko.scheduling import ReminderService
 from pakko.summarization import SummarizationService
 from pakko.telegram.handlers import build_router
+from pakko.telegram.triggers import normalize_message
+from pakko.tools.control import ContextualControlInterpretation
 
 DATASETS = {
     split: Path(__file__).with_name(f"context-{split}.jsonl")
@@ -49,8 +51,12 @@ class ContextClient(ObservedClient):
         self.decisions: list[dict] = []
         self.functions: list[dict] = []
         self.usage = ledger.report
+        self.routing = None
+        self.web_calls = 0
 
     async def structured_response(self, *args, **kwargs):
+        if args[1] is ContextualControlInterpretation:
+            self.routing = json.loads(args[0][-2]["content"])
         result = await super().structured_response(*args, **kwargs)
         if hasattr(result, "task"):
             self.decisions.append(result.task.model_dump())
@@ -64,6 +70,7 @@ class ContextClient(ObservedClient):
             if item.type == "function_call":
                 self.functions.append({"name": item.name, "arguments": item.arguments})
             if item.type == "web_search_call" and item.status == "completed":
+                self.web_calls += 1
                 action = item.action
                 if action and action.type == "search":
                     self.queries.extend(action.queries or ([action.query] if action.query else []))
@@ -188,17 +195,46 @@ def operation_checks(expected, before, after):
 
 
 async def run_case(
-    case, bot, dispatcher, repository, memory, tasks, pending, client, user_id, summary
+    case,
+    bot,
+    dispatcher,
+    repository,
+    memory,
+    tasks,
+    pending,
+    client,
+    user_id,
+    summary,
+    *,
+    thread=None,
 ):
     session = bot.session
     delivered_messages = {}
-    state = await snapshot(repository, memory.long_term, tasks, pending, user_id, FIXTURE_TIME)
-    conversation = await repository.conversation(user_id, None, None)
+    answer_turns = {}
+    state = await snapshot(
+        repository, memory.long_term, tasks, pending, user_id, FIXTURE_TIME, thread=thread
+    )
+    conversation = await repository.conversation(user_id, thread, None)
     user = User(id=user_id, first_name="Evaluation", is_bot=False)
     chat = Chat(id=user_id, type="private")
+    topic_fields = {"message_thread_id": thread, "is_topic_message": True} if thread else {}
+    root = (
+        Message(
+            message_id=thread,
+            chat=chat,
+            from_user=user,
+            date=FIXTURE_TIME,
+            forum_topic_created={"name": "Evaluation", "icon_color": 7322096},
+            **topic_fields,
+        )
+        if thread
+        else None
+    )
     results = []
     for index, turn in enumerate(case["turns"], 1):
         session.messages.clear()
+        client.routing = None
+        client.web_calls = 0
         client.search_results.clear()
         client.web_inputs.clear()
         client.queries.clear()
@@ -210,12 +246,13 @@ async def run_case(
         target = turn.get("reply")
         previous_message = delivered_messages.get(index - 1 if target is True else target)
         message = Message(
-            message_id=index,
+            message_id=(thread or 0) + index,
+            **topic_fields,
             date=FIXTURE_TIME,
             chat=chat,
             from_user=user,
             text=turn["text"],
-            reply_to_message=previous_message if turn.get("reply") else None,
+            reply_to_message=previous_message if turn.get("reply") else root,
         )
         if turn.get("reply") and previous_message is None:
             results.append(
@@ -236,22 +273,31 @@ async def run_case(
         usage = {k: round(v - before[k], 8) for k, v in client.usage().items()}
         replies = list(session.messages.values())
         delivered_id = next(reversed(session.messages), None)
-        has_answer = (
-            delivered_id is not None
-            and await repository.receipt_answer_id(
+        answer_id = (
+            await repository.receipt_answer_id(
                 conversation, user_id, delivered_id, client._settings
             )
-            is not None
+            if delivered_id is not None
+            else None
         )
+        has_answer = answer_id is not None
+        parent_turn = None
         if has_answer:
+            answer_turns[answer_id] = index
+            records = await repository.list_messages(conversation.context_id)
+            if len(records) >= 2 and records[-1].id == answer_id:
+                parent_turn = answer_turns.get(records[-2].state.parent_answer)
             delivered_messages[index] = Message(
                 message_id=delivered_id,
+                **topic_fields,
                 date=FIXTURE_TIME,
                 chat=chat,
                 from_user=session.user,
                 text=replies[-1],
             )
-        actual = await snapshot(repository, memory.long_term, tasks, pending, user_id, FIXTURE_TIME)
+        actual = await snapshot(
+            repository, memory.long_term, tasks, pending, user_id, FIXTURE_TIME, thread=thread
+        )
         searched = any(used for used, _ in client.search_results)
         checks = score_turn(
             turn,
@@ -275,6 +321,10 @@ async def run_case(
                 "expected": turn,
                 "usage": usage,
                 "latency_ms": latency_ms,
+                "input_kind": normalize_message(message.as_(bot)).kind,
+                "parent_turn": parent_turn,
+                "routing": client.routing,
+                "web_calls": client.web_calls,
                 "decisions": client.decisions.copy(),
                 "functions": client.functions.copy(),
                 "state": actual[1],
@@ -300,7 +350,7 @@ async def run_case(
     }
 
 
-async def run_live(cases: list[dict], key: str, limit: float) -> dict:
+async def run_live(cases: list[dict], key: str, limit: float, *, topic: bool = False) -> dict:
     results = []
     with TemporaryDirectory(prefix="pakko-context-") as temporary, ExitStack() as stack:
         for module in (
@@ -363,6 +413,7 @@ async def run_live(cases: list[dict], key: str, limit: float) -> dict:
                             client,
                             user_id,
                             summary,
+                            thread=101 if topic else None,
                         )
                     )
                     if ledger.denied:
@@ -387,6 +438,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--split", choices=DATASETS, default="dev")
     parser.add_argument("--case", action="append", default=[])
+    parser.add_argument("--topic", action="store_true", help="Replay Telegram topic roots")
     parser.add_argument("--live", action="store_true")
     parser.add_argument("--review", type=Path)
     parser.add_argument("--max-cost-usd", type=float)
@@ -434,7 +486,7 @@ def main() -> None:
         parser.error("Live benchmark rates apply to the standard OpenAI endpoint")
     args.output.parent.mkdir(parents=True, exist_ok=True)
     with args.output.open("x", encoding="utf-8") as report:
-        result = asyncio.run(run_live(cases, key, args.max_cost_usd))
+        result = asyncio.run(run_live(cases, key, args.max_cost_usd, topic=args.topic))
         result["split"] = args.split
         result["dataset_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
         json.dump(result, report, ensure_ascii=False, indent=2)

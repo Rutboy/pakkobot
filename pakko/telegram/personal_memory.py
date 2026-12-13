@@ -29,7 +29,7 @@ from pakko.memory.repository import Conversation
 from pakko.telegram.actions import inline_button
 from pakko.telegram.delivery import control_reply
 from pakko.telegram.localization import memory_ui, profile_language, settings_ui, task_ui, ui
-from pakko.telegram.triggers import explicit_reply_id, has_direct_text
+from pakko.telegram.triggers import explicit_reply_id, has_direct_text, normalize_message
 from pakko.tools.control import MemoryIntent
 
 
@@ -692,7 +692,7 @@ def register_personal_memory(
         if owner is None:
             return
         lang = await language(message, owner)
-        reply = message.reply_to_message
+        reply = normalize_message(message).reply
         records = await store.list_records(owner)
         matched_record = next(
             (

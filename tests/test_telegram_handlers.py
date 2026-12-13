@@ -12,9 +12,9 @@ from pakko.telegram.handlers import (
     _is_allowed,
     _is_reply_to_bot,
     _message_text,
-    _reply_context_text,
     _reply_parameters_for_group,
 )
+from pakko.telegram.triggers import normalize_message
 
 
 def make_message(
@@ -27,9 +27,15 @@ def make_message(
 ):
     return SimpleNamespace(
         bot=SimpleNamespace(id=bot_id),
-        chat=SimpleNamespace(type=chat_type),
+        chat=SimpleNamespace(type=chat_type, id=1),
+        message_thread_id=None,
+        quote=None,
+        forward_origin=None,
+        external_reply=None,
         message_id=message_id,
         reply_to_message=SimpleNamespace(
+            chat=SimpleNamespace(id=1),
+            message_thread_id=None,
             from_user=SimpleNamespace(id=reply_user_id, username=reply_username),
             text="original message",
             caption=None,
@@ -73,7 +79,7 @@ def test_private_answer_does_not_force_reply() -> None:
 def test_reply_context_uses_replied_text() -> None:
     message = make_message(bot_id=42, reply_user_id=100)
 
-    assert _reply_context_text(message) == "original message"
+    assert normalize_message(message).context_text == "original message"
 
 
 def test_reply_context_falls_back_to_caption() -> None:
@@ -81,14 +87,14 @@ def test_reply_context_falls_back_to_caption() -> None:
     message.reply_to_message.text = None
     message.reply_to_message.caption = "caption text"
 
-    assert _reply_context_text(message) == "caption text"
+    assert normalize_message(message).context_text == "caption text"
 
 
 def test_reply_context_ignores_blank_text() -> None:
     message = make_message(bot_id=42, reply_user_id=100)
     message.reply_to_message.text = "   "
 
-    assert _reply_context_text(message) is None
+    assert normalize_message(message).context_text is None
 
 
 def test_blocked_user_is_filtered_out() -> None:

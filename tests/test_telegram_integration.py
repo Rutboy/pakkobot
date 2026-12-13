@@ -51,14 +51,17 @@ from pakko.request import RequestSlots, Stage
 from pakko.search.decision import SearchPolicy
 from pakko.summarization import SummarizationService
 from pakko.telegram.handlers import build_router
+from pakko.telegram.triggers import explicit_reply_id, has_direct_text, normalize_message
 from pakko.tools.control import ControlInterpretation
 
 
-@pytest.mark.parametrize("telegram_reply", [False, True])
+@pytest.mark.parametrize("delivery", ["plain", "reply", "topic", "topic_reply"])
 async def test_real_news_dialog_preserves_scope_and_resolves_weekend(
-    runtime, monkeypatch, telegram_reply
+    runtime, monkeypatch, delivery, caplog
 ):
     bot, _, _, repository = runtime
+    caplog.set_level("INFO", logger="pakko.telegram.handlers")
+    thread = 7 if delivery.startswith("topic") else None
     now = datetime(2026, 12, 7, 12, tzinfo=UTC)
 
     class FrozenDateTime(datetime):
@@ -137,6 +140,8 @@ async def test_real_news_dialog_preserves_scope_and_resolves_weekend(
         output = []
         annotations = []
         if schema := body.get("text", {}).get("format", {}).get("name"):
+            assert schema == "ContextualControlInterpretation"
+            assert "ROOT_CANARY" not in str(messages)
             raw = messages[-1]["content"]
             routed_requests.append(raw)
             content = interpret(raw, schema)
@@ -195,6 +200,8 @@ async def test_real_news_dialog_preserves_scope_and_resolves_weekend(
         if isinstance(method, SendMessage):
             delivered = Message(
                 message_id=100 + len(transport_messages),
+                message_thread_id=thread,
+                is_topic_message=True if thread else None,
                 date=now,
                 chat=Chat(id=1, type="private"),
                 from_user=User(id=bot.id, first_name="Pakko", is_bot=True, username="pakkkobot"),
@@ -230,15 +237,33 @@ async def test_real_news_dialog_preserves_scope_and_resolves_weekend(
         with patch.object(bot.session, "make_request", telegram):
             for index, content in enumerate((first, second, third, fourth, fifth), 1):
                 update = message_update(index, content, message_id=10 + index)
-                if telegram_reply and index > 1:
+                if thread:
+                    raw = update.model_dump(mode="json", by_alias=True, exclude_none=True)
+                    raw["message"].update(
+                        is_topic_message=True,
+                        message_thread_id=7,
+                        reply_to_message={
+                            "message_id": 7,
+                            "date": 1796600000,
+                            "chat": {"id": 1, "type": "private", "first_name": "Test"},
+                            "from": {"id": bot.id, "first_name": "Pakko", "is_bot": True},
+                            "is_topic_message": True,
+                            "message_thread_id": 7,
+                            "forum_topic_created": {"name": "ROOT_CANARY", "icon_color": 7322096},
+                        },
+                    )
+                    update = Update.model_validate(raw)
+                if delivery.endswith("reply") and index > 1:
                     reply = update.message.model_copy(
                         update={"reply_to_message": transport_messages[-1]}
                     )
                     update = update.model_copy(update={"message": reply})
                 await dispatcher.feed_update(bot, update)
-                route = await repository.conversation(1, None, None, legacy_private=True)
+                route = await repository.conversation(1, thread, None, legacy_private=not thread)
                 records = await repository.list_messages(route.context_id)
                 assert len(records) == index * 2
+                assert records[-2].state.task
+                assert records[-2].state.parent_answer == (records[-3].id if index > 1 else None)
                 assert records[-2].public_search_owner == 1
                 assert "https://example.test/releases" in transport_messages[-1].text
 
@@ -266,9 +291,58 @@ async def test_real_news_dialog_preserves_scope_and_resolves_weekend(
     assert all("ANSWER_CANARY_42" not in str(call) for call in search_calls)
     assert len(routed_requests) == 5
     assert routed_requests[1:] == [second, third, fourth, fifth]
+    assert caplog.text.count("context_route=task") == 5
+    assert second not in caplog.text and "ANSWER_CANARY_42" not in caplog.text
 
 
-async def test_reply_to_other_message_cannot_open_active_public_task(runtime):
+def test_telegram_reply_metadata_and_forwarded_content_are_independent():
+    chat = {"id": -100, "type": "supergroup", "title": "Forum", "is_forum": True}
+    sender = {"id": 5, "is_bot": False, "first_name": "User"}
+    bot = {"id": 123456, "is_bot": True, "first_name": "Bot", "username": "pakkkobot"}
+    origin = {"type": "user", "date": 1796600000, "sender_user": sender}
+    base = {
+        "chat": chat,
+        "from": sender,
+        "date": 1796600000,
+        "message_id": 41,
+        "is_topic_message": True,
+        "message_thread_id": 41,
+    }
+    root = {**base, "from": bot, "forum_topic_created": {"name": "Topic", "icon_color": 7322096}}
+    quote = {"text": "fragment", "position": 0, "is_manual": True}
+
+    def incoming(**fields):
+        message = Update.model_validate(
+            {
+                "update_id": 99,
+                "message": {**base, "message_id": 55, "text": "question", **fields},
+            }
+        ).message
+        event = normalize_message(message, "pakkkobot")
+        assert explicit_reply_id(message) == event.reply_id
+        return event
+
+    assert incoming().kind == "topic"
+    service = incoming(reply_to_message=root)
+    assert service.kind == "topic_root" and service.reply_id is None
+    assert service.context_text is None
+    manual = incoming(reply_to_message=root, quote=quote)
+    assert manual.kind == "bot" and manual.reply_id == 41 and manual.context_text == "fragment"
+    other = incoming(reply_to_message={**base, "text": "fragment and more"}, quote=quote)
+    assert other.kind == "other" and other.reply_id == 41 and other.context_text == "fragment"
+    external = incoming(external_reply={"origin": origin}, quote=quote)
+    assert external.kind == "external" and external.reply_id == -1
+    assert incoming(quote=quote).reply_id == -1
+    cross = incoming(reply_to_message={**base, "message_thread_id": 9, "text": "foreign"})
+    assert cross.kind == "external" and cross.context_text is None
+    assert incoming(reply_to_message=root, forward_origin=origin).forwarded
+    assert not has_direct_text(
+        Message.model_validate({**base, "text": "yes", "forward_origin": origin})
+    )
+
+
+async def test_reply_to_other_message_cannot_open_active_public_task(runtime, caplog):
+    caplog.set_level("INFO", logger="pakko.telegram.handlers")
     bot, dispatcher, llm, repo = runtime
     route = await repo.conversation(1, None, None, legacy_private=True)
     context = await repo.get_context(route.context_id, 0)
@@ -300,6 +374,8 @@ async def test_reply_to_other_message_cannot_open_active_public_task(runtime):
     assert llm.structured_response.await_args.args[1] is ControlInterpretation
     llm.create_response.assert_awaited_once()
     assert llm.create_response.await_args.kwargs["use_web_search"] is False
+    assert "context_route=fallback reason=missing_receipt" in caplog.text
+    assert "OTHER_ANSWER_CANARY" not in caplog.text
 
 
 @pytest.mark.parametrize(

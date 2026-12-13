@@ -137,7 +137,11 @@ async def test_context_runner_records_real_arguments_and_deliveries_without_netw
 
     monkeypatch.setattr(ObservedClient, "structured_response", interpret)
     case = next(c for c in load_dataset(DATASETS["critical"]) if c["id"] == "return")
-    result = await run_live([case], "test", 0.30)
+    result = await run_live([case], "test", 0.30, topic=True)
     assert result["usage"]["calls"] == 0
     assert result["passed_automated_checks"] == 1
     assert all(t["decisions"] and t["answer"] for t in result["scenarios"][0]["turns"])
+    turns = result["scenarios"][0]["turns"]
+    assert [t["input_kind"] for t in turns] == ["topic_root"] * 3
+    assert turns[1]["parent_turn"] == 1
+    assert turns[1]["routing"]["previous_answer"] == "Экспериментальный ответ"
