@@ -728,7 +728,7 @@ async def test_no_confirmed_matches_does_not_cancel_lookup_of_new_reference(sett
     )
 
 
-@pytest.mark.parametrize("episode", [1, 42])
+@pytest.mark.parametrize("episode", [1, 2, 42])
 async def test_public_turn_reference_never_opens_unoffered_archive(settings, episode):
     llm = AsyncMock(spec=OpenAIResponsesClient)
     repo, _, _, assistant, _ = await runtime(settings, llm)
@@ -1023,3 +1023,45 @@ async def test_public_phrase_must_be_recovered_from_literal_source(settings, tex
         ]
     else:
         assert result.public_search_owner is None
+
+
+async def test_public_continuation_keeps_unambiguous_root_when_only_subtopic_is_selected(settings):
+    llm = AsyncMock(spec=OpenAIResponsesClient)
+    repo, _, _, assistant, _ = await runtime(settings, llm)
+    route = await repo.conversation(7, None, None, legacy_private=True)
+    for i, spans in enumerate(
+        [("новости энергетики", "последние три дня"), ("новым проектам",), ("за выходные",)]
+    ):
+        await repo.append_exchange(
+            7,
+            " ".join(spans) + " EXTRA_PRIVATE",
+            "Результат",
+            state=TurnState(7, 2 * i if i else None),
+            public_search_owner=7,
+            public_search_spans=spans,
+            continues_public_search=bool(i),
+        )
+    view = await assistant.working_context(route, 7)
+    params = [
+        {"turn": 1, "kind": "topic", "text": "новым проектам"},
+        {"turn": 2, "kind": "period", "text": "за выходные"},
+        {"turn": 3, "kind": "scope", "text": "Только финские"},
+    ]
+
+    async def repair(messages, schema, **options):
+        return schema.model_validate({"parameters": params})
+
+    llm.structured_response.side_effect = repair
+    llm.create_response.return_value = LLMResult("Ответ", LLMUsage(), "test", web_search_used=True)
+    await assistant.prepare_answer(
+        7,
+        "Только финские.",
+        working=view,
+        conversation=route,
+        decision=decision("search", "Новости новых проектов энергетики", parameters=params),
+        budget=RequestBudget.start(settings, user_id=7),
+    )
+    web = next(c for c in llm.create_response.await_args_list if c.kwargs["use_web_search"])
+    query = web.args[0][-1]["content"]
+    assert "новости энергетики" in query and "новым проектам" in query
+    assert "EXTRA_PRIVATE" not in query and "последние три дня" not in query

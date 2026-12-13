@@ -273,7 +273,13 @@ async def verify_answer(
             {"line": i, "text": line} for i, line in enumerate(result.text.splitlines(), 1)
         ]
     if shortlist:
+        # This is an internal consistency check. No retrieved page bodies are
+        # available here, so absent page text cannot disqualify an entire list.
+        review_data.pop("claim_annotations")
         prompt = """Сопоставь варианты в черновике со всеми обязательными условиями запроса.
+Проверяй только наличие условий и внутренние противоречия в тексте.
+Если цена и свойства явно даны со ссылкой, не исключай позицию из-за отсутствия
+полного текста страницы. Не требуй полного дословного повторения запроса.
 В exclude перечисли номера строк с неподходящими вариантами, неподтверждённой
 ценой при заданном бюджете, отсутствующим обязательным свойством и рекомендациями,
 противоречащими данным в самом списке. Проверь вводный абзац и итог. Если

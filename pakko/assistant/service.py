@@ -193,6 +193,39 @@ def _restore_initial_case(decision: TaskDecision, text: str, current_turn: int) 
     return decision.model_copy(update={"parameters": parameters})
 
 
+def _keep_public_topic(
+    decision: TaskDecision, working: WorkingContext, zone: tzinfo
+) -> TaskDecision:
+    """An intermediate refinement cannot by itself identify the original domain."""
+    turns = working.turns
+    if (
+        decision.mode != "search"
+        or len(turns) < 2
+        or "compare_new" in decision.requirements
+        or "synthesize" in decision.tools
+        or not any(p.kind == "topic" and 0 < p.turn < len(turns) for p in decision.parameters)
+        or any(p.kind == "topic" and p.turn >= len(turns) for p in decision.parameters)
+    ):
+        return decision
+    first = turns[0]
+    day = first.created_at.astimezone(zone).date()
+    # Use only spans actually cleared for this owner's search, never raw history.
+    roots = [
+        span
+        for span in first.public_search_spans or ()
+        if not public_search_date_range([(span, day)])
+    ]
+    if len(roots) != 1 or any(
+        p.turn == 0 and p.text.strip() and p.text.strip() in roots[0] for p in decision.parameters
+    ):
+        return decision
+    if not 0 < len(roots[0]) <= 160 or len(decision.parameters) >= 12:
+        return decision
+    root = PublicSearchParameter(kind="topic", turn=0, text=roots[0])
+    # The entire resulting list still goes through _public_followup_payload.
+    return decision.model_copy(update={"parameters": [root, *decision.parameters]})
+
+
 def _remaining_constraint(
     item: PublicSearchParameter, task: TaskDecision, current_turn: int
 ) -> str:
@@ -355,7 +388,10 @@ class AssistantService:
                         and not proposal.actions
                         and proposal.task.mode == "search"
                         and any(p.turn == selected for p in proposal.task.parameters)
-                        and any(t["turn"] == selected for t in shown["public_task_turns"])
+                        and (
+                            selected == shown["current_turn"]
+                            or any(t["turn"] == selected for t in shown["public_task_turns"])
+                        )
                         and selected <= len(working.episodes)
                         and any(
                             t.id + 1 == working.episodes[selected - 1].answer_id
@@ -891,6 +927,7 @@ class AssistantService:
                         blocked_reason = "Лимит веб-поиска для этого запроса исчерпан."
                     else:
                         decision = _restore_initial_case(decision, user_text, len(working.turns))
+                        decision = _keep_public_topic(decision, working, zone)
                         public_payload, date_range = self._public_followup_payload(
                             decision, working, user_text, local_date, zone, protected
                         )
@@ -935,6 +972,7 @@ class AssistantService:
                                     user_text,
                                     len(working.turns),
                                 )
+                                decision = _keep_public_topic(decision, working, zone)
                                 public_payload, date_range = self._public_followup_payload(
                                     decision, working, user_text, local_date, zone, protected
                                 )
