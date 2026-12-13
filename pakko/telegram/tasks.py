@@ -791,7 +791,9 @@ class TaskControls:
             else:
                 changes.update(time=clock, relative_minutes=None)
                 if isinstance(value, ScheduleInput):
-                    changes["timezone"] = parse_timezone(value.timezone)
+                    # propose() validates the zone and re-prompts with the new clock
+                    # still in the draft when only the timezone is invalid.
+                    changes["timezone"] = value.timezone
         elif not isinstance(value, str) or not value:
             return False
         elif field == "schedule":

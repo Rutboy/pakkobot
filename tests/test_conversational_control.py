@@ -1416,3 +1416,29 @@ async def test_missed_pending_time_is_recovered_only_from_complete_direct_detail
     await say("Как в Москве.")
     assert say.pending.get(route.context_id).mode == "confirm"
     assert not await scheduler.list_reminders(5)
+
+
+@pytest.mark.parametrize("invalid", [". ", "Unknown/Place"])
+async def test_invalid_combined_timezone_preserves_clock_without_confirming(chat, invalid):
+    say, repository, llm, scheduler, _ = chat
+    route = await repository.conversation(5, None, None, legacy_private=True)
+    plan(llm, task(time="", timezone="", missing="time"))
+    await say("Присылай мне дайджест новостей ИИ каждый день.")
+    plan(
+        llm,
+        {
+            "operation": "continue_pending",
+            "field": "time",
+            "value": {"time": "09:00", "timezone": invalid},
+        },
+    )
+    await say("В девять утра.")
+    state = say.pending.get(route.context_id)
+    assert state.mode == "zone" and state.intent.time == "09:00" and not state.intent.timezone
+    plan(llm, {"operation": "continue_pending", "field": "timezone", "value": "Europe/Moscow"})
+    await say("Как в Москве.")
+    assert say.pending.get(route.context_id).mode == "confirm"
+    assert not await scheduler.list_reminders(5)
+    await say("Подтверждаю")
+    (job,) = await scheduler.list_reminders(5)
+    assert job.spec.local_start.hour == 9 and job.spec.timezone == "Europe/Moscow"
