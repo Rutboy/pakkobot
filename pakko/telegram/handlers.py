@@ -1637,7 +1637,14 @@ def build_router(
                             public_request=not contains_private_data([user_text, reply_context]),
                         )
                     )
-                if control_unavailable:
+                if not control_allowed:
+                    capabilities += (
+                        "\nThis message has an unavailable Reply target for control. "
+                        "No state change was authorized. If a change was requested, explain "
+                        "that this reply cannot authorize it, not that the feature is missing. "
+                        "Answer informational questions normally using the available context."
+                    )
+                elif control_unavailable:
                     capabilities += (
                         "\nControl interpretation failed this turn. Answer informational questions "
                         "normally. If the user asked to change app state, explain that the change "

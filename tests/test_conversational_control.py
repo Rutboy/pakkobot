@@ -341,13 +341,26 @@ async def test_current_prompt_reply_can_be_a_question_or_natural_timezone(chat):
     assert say.pending.get(route.context_id) is state
     assert not await scheduler.list_reminders(5)
     plan(llm, {"operation": "continue_pending", "field": "timezone", "value": "Europe/Moscow"})
-    await say("Как в Москве.", reply_to=prompt)
+    receipts = await say("Как в Москве.", reply_to=prompt)
     data = json.loads(llm.structured_response.await_args.args[0][-2]["content"])
     assert data["pending_operation"]["requested_field"] == "timezone"
     assert not data["reply_targets_previous_answer"]
     (saved,) = await scheduler.list_reminders(5)
     assert saved.spec.timezone == "Europe/Moscow"
     assert saved.spec.local_start.strftime("%H:%M") == "09:00"
+    assert saved.spec.content in receipts[-1]
+    plan(llm)
+    await say("О каком предмете было напоминание?")
+    context = json.loads(llm.structured_response.await_args.args[0][-2]["content"])
+    assert saved.spec.content in context["previous_answer"]
+    assert "pending_operation" not in context
+
+
+async def test_reminder_receipt_does_not_repeat_protected_values(chat):
+    say, _, _, _, _ = chat
+    replies = await say("Напомни через 15 минут проверить пароль: demo_value_8405")
+    assert any("Напоминание сохранено" in text for text in replies)
+    assert "demo_value_8405" not in str(replies)
 
 
 async def test_old_reply_after_new_cannot_write_or_select_a_previous_generation(chat):
@@ -364,6 +377,7 @@ async def test_old_reply_after_new_cannot_write_or_select_a_previous_generation(
     )
     await say("Поставь мне московское время", reply_to=old)
     assert await repo.user_preferences(5) == (None, None)
+    assert "unavailable reply" in llm.create_response.await_args.args[0][0]["content"].lower()
     await say("Напомни через 15 минут забрать макет", reply_to=old)
     assert not await scheduler.list_reminders(5)
     assert not await memory.list_records(5)

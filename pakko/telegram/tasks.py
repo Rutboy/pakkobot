@@ -490,9 +490,17 @@ class TaskControls:
     async def saved(self, message: Message, job: Reminder, lang: str) -> None:
         label = "reminder_saved" if job.spec.kind == "reminder" else "saved"
         when = task_date(job.due, job.spec.timezone, lang)
+        receipt = task_ui(lang, label)
+        subject = job.spec.title or job.spec.content
+        if (
+            private_owner(message) == job.user_id
+            and (message.message_thread_id or 0) == job.thread_id
+            and not contains_private_data([subject])
+        ):
+            receipt += "\n" + (subject if len(subject) <= 320 else subject[:319] + "…")
         await control_reply(
             message,
-            f"{task_ui(lang, label)}\n{task_ui(lang, 'next')} — {when} · {job.spec.timezone}",
+            f"{receipt}\n{task_ui(lang, 'next')} — {when} · {job.spec.timezone}",
             parse_mode=None,
         )
 
