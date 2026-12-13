@@ -206,7 +206,7 @@ async def grounded(
     lines = result.text.splitlines()
     data = {
         "request": context.current,
-        "history_and_constraints": context.messages[1:],
+        "history_and_constraints": messages[1:-1] if web else context.messages[1:],
         "public_task": user_text if web else None,
         "window": [d.isoformat() for d in event_window] if event_window else None,
         "shortlist": shortlist,

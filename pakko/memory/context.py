@@ -157,14 +157,16 @@ class WorkingContext:
             data["pending_operation"] = pending
         return json.dumps(data, ensure_ascii=False)
 
-    def for_answer(self, new_task: bool) -> ChatContext:
-        if new_task:
-            return replace(self.history, messages=[], summary=None)
-        if not self.focus:
-            return self.history
+    def for_answer(self, prior_focus: tuple[MessageRecord, ...] = ()) -> ChatContext:
+        # Only a Telegram Reply scopes the window to a specific exchange.
         if self.anchored:
             return replace(self.history, messages=list(self.focus), summary=None)
+        if not self.focus:
+            return self.history
         # The selected exchange and its lineage outrank unrelated recent history.
         messages = {m.id: m for m in self.history.messages}
         messages.update({m.id: m for m in self.focus})
+        # A later choice in the same chain may already have left the recent window.
+        if any(m.id == self.focus[-1].id for m in prior_focus):
+            messages.update({m.id: m for m in prior_focus if m.id > self.focus[-1].id})
         return replace(self.history, messages=sorted(messages.values(), key=lambda m: m.id))

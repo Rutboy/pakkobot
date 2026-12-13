@@ -124,6 +124,7 @@ async def test_archive_recovery_after_delivery_compaction_restart_and_gap(settin
     assert any(e["episode"] == 4 and e["task"] == corrected for e in catalogue["episodes"])
     generation = str(llm.create_response.await_args.args[0])
     assert "Flint Z9" in generation and corrected in generation and "Маршрут 19" not in generation
+    assert "Составь заголовок о маршруте 19" in generation and "Ответ 24" in generation
     assert (await repo.list_messages(7))[-2].state.parent_answer == 8
     route = await repo.conversation(7, None, None, legacy_private=True)
     assert await repo.receipt_answer_id(route, 7, 10004, settings) == 8
@@ -324,13 +325,19 @@ async def test_active_public_chain_has_one_numbering_and_no_redundant_synthesis(
     assert llm.create_response.await_count == 1
 
 
-async def test_corrected_memory_only_reaches_private_synthesis(settings):
+@pytest.mark.parametrize("episode", [0, 1])
+async def test_corrected_memory_only_reaches_private_synthesis(settings, episode):
+    settings = settings.model_copy(update={"max_recent_messages": 2})
     llm = AsyncMock(spec=OpenAIResponsesClient)
     repo, memory, _, assistant, _ = await runtime(settings, llm)
     route = await repo.conversation(7, None, None, legacy_private=True)
     await memory.long_term.set_mode(7, "explicit")
     await memory.long_term.remember(7, "я работаю на Windows")
     await memory.long_term.remember(7, "я интересуюсь астрономией")
+    await repo.append_exchange(
+        7, "Без поиска. Контакт user@example.invalid", "Личная заметка", state=TurnState(7)
+    )
+    await repo.append_exchange(7, "Придумай кличку", "Бублик", state=TurnState(7))
     view = await assistant.working_context(route, 7)
     assert "Windows" not in view.routing_data(None, 2000)
     await memory.long_term.remember(7, "я работаю на Linux")
@@ -338,6 +345,7 @@ async def test_corrected_memory_only_reaches_private_synthesis(settings):
     plan = decision(
         "new_search",
         "Редактор",
+        episode=episode,
         memory=["platform"],
         parameters=[{"kind": "topic", "turn": 0, "text": "Krita"}],
     )
@@ -352,6 +360,10 @@ async def test_corrected_memory_only_reaches_private_synthesis(settings):
     )
     web, private = llm.create_response.await_args_list
     assert web.kwargs["use_web_search"] and "Linux" not in str(web.args)
+    assert "user@example.invalid" not in str(web.args) and "Личная заметка" not in str(web.args)
+    assert "Бублик" not in str(web.args) and "Бублик" in str(private.args)
+    assert ("Личная заметка" in str(private.args)) == bool(episode)
+    assert answer.state.parent_answer is None and not answer.continues_public_search
     assert not private.kwargs["use_web_search"] and "Linux" in str(private.args)
     assert "астрономией" not in str(private.args) and "Windows" not in str(private.args)
     assert answer.used_personal_memory and not await assistant.record_delivery(
@@ -367,7 +379,7 @@ async def test_independent_local_generation_uses_original_instead_of_an_invented
     route = await repo.conversation(7, None, None, legacy_private=True)
     await repo.append_exchange(7, "Предыдущая тема", "Старая версия", state=TurnState(7))
     llm.create_response.return_value = LLMResult("Ваза из стекла", LLMUsage(), "test")
-    await assistant.prepare_answer(
+    answer = await assistant.prepare_answer(
         7,
         "Кратко опиши стеклянную вазу",
         working=await assistant.working_context(route, 7),
@@ -376,10 +388,181 @@ async def test_independent_local_generation_uses_original_instead_of_an_invented
         budget=RequestBudget.start(settings, user_id=7),
     )
     generation = llm.create_response.await_args.args[0]
-    assert [m["content"] for m in generation if m["role"] == "user"] == [
-        "Кратко опиши стеклянную вазу"
+    assert generation[1:] == [
+        {"role": "user", "content": "Предыдущая тема"},
+        {"role": "assistant", "content": "Старая версия"},
+        {"role": "user", "content": "Кратко опиши стеклянную вазу"},
     ]
+    assert answer.state.parent_answer is None
     assert not llm.create_response.await_args.kwargs["use_web_search"]
+
+
+@pytest.mark.parametrize(
+    "question, history",
+    [
+        (
+            "Поменяй города местами, статусы оставь при цветах. Две строки.",
+            [
+                (
+                    "Отредактируй без добавлений: «Синий ящик везут в Омск, жёлтый ждёт в Туле».",
+                    "Синий ящик везут в Омск, жёлтый ждёт в Туле.",
+                ),
+            ],
+        ),
+        (
+            "О каком предмете было напоминание?",
+            [
+                ("Напомни завтра в девять утра забрать макет.", "В каком часовом поясе?"),
+                ("Почему листья меняют цвет осенью?", "Разрушается хлорофилл."),
+                ("Как в Москве.", "Напоминание сохранено. Забрать макет"),
+            ],
+        ),
+        (
+            "Оставь одну эту дату в формате ГГГГ-ММ-ДД. Без нового поиска.",
+            [("Дата релиза Python 3.13.0?", "Стабильный выпуск от 7 октября 2024 года.")],
+        ),
+        ("А теперь от её лица, ладно?", [("Напиши сцену про Лиду.", "Лида вышла из поезда.")]),
+    ],
+)
+async def test_independent_keeps_original_pairs_without_linking_or_reviving_cleared_turns(
+    settings, question, history
+):
+    llm = AsyncMock(spec=OpenAIResponsesClient)
+    repo, _, _, assistant, _ = await runtime(settings, llm)
+    route = await repo.conversation(7, None, None, legacy_private=True)
+    for request, response in history:
+        await repo.append_exchange(7, request, response, state=TurnState(7))
+    view = await assistant.working_context(route, 7)
+    llm.create_response.return_value = LLMResult("Ответ", LLMUsage(), "test")
+    answer = await assistant.prepare_answer(
+        7,
+        question,
+        working=view,
+        conversation=route,
+        decision=decision("independent", ""),
+        budget=RequestBudget.start(settings, user_id=7),
+    )
+    llm.create_response.assert_awaited_once()
+    call = llm.create_response.await_args
+    assert not call.kwargs["use_web_search"]
+    assert call.args[0][1:] == [
+        {"role": role, "content": text}
+        for pair in history
+        for role, text in zip(("user", "assistant"), pair, strict=True)
+    ] + [{"role": "user", "content": question}]
+    assert answer.state.parent_answer is None
+    await repo.clear_chat(7)
+    await assistant.prepare_answer(
+        7,
+        question,
+        working=view,
+        conversation=route,
+        decision=decision("independent", ""),
+        budget=RequestBudget.start(settings, user_id=7),
+    )
+    assert all(
+        text not in str(llm.create_response.await_args.args) for pair in history for text in pair
+    )
+
+
+async def test_selected_receipt_supplements_recent_history_but_reply_scopes_it(settings):
+    llm = AsyncMock(spec=OpenAIResponsesClient)
+    repo, _, _, assistant, _ = await runtime(settings, llm)
+    route = await repo.conversation(7, None, None, legacy_private=True)
+    subject = "Напомни завтра в девять утра забрать макет."
+    await repo.append_exchange(7, subject, "В каком часовом поясе?", state=TurnState(7))
+    await repo.append_exchange(7, "Как в Москве.", "Напоминание сохранено.", state=TurnState(7))
+    llm.create_response.return_value = LLMResult("Ответ", LLMUsage(), "test")
+    for reply in (None, 4):
+        answer = await assistant.prepare_answer(
+            7,
+            "О каком предмете было напоминание?",
+            conversation=route,
+            working=await assistant.working_context(route, 7, reply_answer_id=reply),
+            decision=decision("reuse", "Уточнить предмет", episode=2),
+            budget=RequestBudget.start(settings, user_id=7),
+        )
+        body = [m["content"] for m in llm.create_response.await_args.args[0]]
+        assert body.count(subject) == int(reply is None)
+        assert body.count("Напоминание сохранено.") == 1
+        assert answer.state.parent_answer == 4
+
+
+async def test_independent_can_read_a_bounded_pair_without_inheriting_its_parent(settings):
+    settings = settings.model_copy(update={"context_token_budget": 8000})
+    llm = AsyncMock(spec=OpenAIResponsesClient)
+    repo, _, _, assistant, _ = await runtime(settings, llm)
+    route = await repo.conversation(7, None, None, legacy_private=True)
+    long_answer = "Победил Сатурн. " + "Подробности. " * 1200
+    await repo.append_exchange(7, "Кто победил?", long_answer, state=TurnState(7))
+    llm.create_response.return_value = LLMResult("Ответ", LLMUsage(), "test")
+    answer = await assistant.prepare_answer(
+        7,
+        "Как его зовут по-английски?",
+        conversation=route,
+        working=await assistant.working_context(route, 7),
+        decision=decision("independent", ""),
+        budget=RequestBudget.start(settings, user_id=7),
+    )
+    generation = llm.create_response.await_args.args[0]
+    assert generation[1] == {"role": "user", "content": "Кто победил?"}
+    assert generation[2]["role"] == "assistant"
+    assert generation[2]["content"].startswith("Победил Сатурн.")
+    assert len(generation[2]["content"]) < len(long_answer)
+    assert answer.state.parent_answer is None
+
+
+@pytest.mark.parametrize("invented", [False, True])
+async def test_rejected_new_search_keeps_source_pairs_local(settings, invented):
+    llm = AsyncMock(spec=OpenAIResponsesClient)
+    repo, _, _, assistant, _ = await runtime(settings, llm)
+    route = await repo.conversation(7, None, None, legacy_private=True)
+    first = "Подбери мини-ПК для домашнего сервера до 50 тысяч рублей."
+    await repo.append_exchange(
+        7,
+        first,
+        "Варианты",
+        public_search_owner=7,
+        public_search_spans=(first,),
+        state=TurnState(7),
+    )
+    await repo.append_exchange(
+        7,
+        "Только с DDR4.",
+        "Остался G3S",
+        public_search_owner=7,
+        public_search_spans=("Только с DDR4.",),
+        continues_public_search=True,
+        state=TurnState(7, 2),
+    )
+    params = [
+        {"kind": "topic", "turn": 0, "text": first},
+        {"kind": "focus", "turn": 1, "text": "Только с DDR4."},
+    ]
+    if invented:
+        params.append({"kind": "scope", "turn": 0, "text": "в России"})
+    question = "А если увеличить бюджет до 60 тысяч?"
+    params.append({"kind": "scope", "turn": 2, "text": question})
+    llm.create_response.return_value = LLMResult("Ответ", LLMUsage(), "test")
+    answer = await assistant.prepare_answer(
+        7,
+        question,
+        conversation=route,
+        working=await assistant.working_context(route, 7),
+        decision=decision("new_search", "Подбор", tools=["synthesize"], parameters=params),
+        budget=RequestBudget.start(settings, user_id=7),
+    )
+    llm.create_response.assert_awaited_once()
+    call = llm.create_response.await_args
+    assert not call.kwargs["use_web_search"]
+    assert answer.public_search_owner is None and answer.state.parent_answer is None
+    assert [m["content"] for m in call.args[0][1:5]] == [
+        first,
+        "Варианты",
+        "Только с DDR4.",
+        "Остался G3S",
+    ]
+    assert call.args[0][-1]["content"] == question
 
 
 async def test_selected_tools_and_explicit_ttl(settings, monkeypatch):
@@ -426,7 +609,7 @@ async def test_episode_recovery_keeps_corrections_from_authorized_summary(settin
         budget=RequestBudget.start(settings, user_id=7),
     )
     inputs = str(llm.create_response.await_args.args[0])
-    assert "от старого вокзала" in inputs and "Ещё тема" not in inputs
+    assert "от старого вокзала" in inputs and "Ещё тема" in inputs
 
 
 async def test_local_task_with_explicit_episode_still_uses_selected_exchange(settings):
@@ -902,7 +1085,8 @@ async def test_local_writing_uses_one_generation_and_no_unscoped_editor(settings
     llm.create_response.assert_awaited_once()
     llm.structured_response.assert_not_awaited()
     assert not llm.create_response.await_args.kwargs["use_web_search"]
-    assert ("PRIVATE_SCENE_42" in str(llm.create_response.await_args.args)) == (mode == "reuse")
+    assert "PRIVATE_SCENE_42" in str(llm.create_response.await_args.args)
+    assert answer.state.parent_answer == (2 if mode == "reuse" else None)
     assert answer.text == draft and not answer.assessment.revision_accepted
 
 

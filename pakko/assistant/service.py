@@ -681,33 +681,32 @@ class AssistantService:
             decision and decision.mode == "independent" and not decision.episode
         )
         new_task = standalone_local or (decision is not None and decision.mode == "new_search")
+        answer_focus = working.focus if working else ()
         if working is not None and decision is not None:
             # Compaction may have advanced while the model was interpreting this turn.
-            explicit_anchor = working.anchored
-            prior_focus = working.focus
             working = replace(working, history=context)
-            if not new_task:
-                working = await self._memory.select_episode(working, decision.episode)
-                if working is None:
+            if not new_task or decision.episode or working.anchored:
+                selected = await self._memory.select_episode(working, decision.episode)
+                if selected is None:
                     return PreparedAnswer(
                         "Уточните, к какой задаче вернуться. Обмен недоступен.",
                         context.generation,
                     )
-            # A selected episode can predate a correction in the current summary.
-            # Only an explicit Telegram Reply deliberately scopes to the exact exchange.
-            summary = context.summary
-            context = working.for_answer(new_task)
-            if decision.episode and not new_task and not explicit_anchor:
-                context = replace(context, summary=summary)
-                # A relative reference may need both the selected list and the
-                # later choice. Only include descendants on the active owner chain.
-                if decision.mode in {"reuse", "independent"} and working.previous_answer:
-                    anchor_id = working.previous_answer.id
-                    if any(m.id == anchor_id for m in prior_focus):
-                        context.messages.extend(m for m in prior_focus if m.id > anchor_id)
-        recent_user_turns = [m.content for m in context.messages if m.role == "user"]
-        if working and working.previous_request and not new_task:
-            recent_user_turns = [m.content for m in working.focus if m.role == "user"]
+                prior_focus = working.focus if decision.mode in {"reuse", "independent"} else ()
+                context = selected.for_answer(prior_focus)
+                answer_focus = selected.focus
+                if not new_task:
+                    working = selected
+            else:
+                # Excerpt a long recent pair without creating a parent link.
+                answer_focus = tuple(context.messages[-1:])
+        # Local visibility does not grant a new task any inherited search parameters.
+        recent_user_turns = []
+        if not new_task:
+            prior_messages = (
+                working.focus if working and working.previous_request else context.messages
+            )
+            recent_user_turns = [m.content for m in prior_messages if m.role == "user"]
         recent_user_text = recent_user_turns[-1] if recent_user_turns else None
         requirements = set(decision.requirements) if decision else set()
         if (
@@ -867,14 +866,15 @@ class AssistantService:
             or item.mime_type == "application/json"
         ]
         protected = protected_literals([*untrusted_history, *attachment_text], web_question)
-        private_context = contains_private_data([*untrusted_history, *attachment_text])
+        search_history = [reply_context] if new_task else untrusted_history
+        private_context = contains_private_data([*search_history, *attachment_text])
         plan = plan_request(
             routing_settings,
             user_text,
             recent_user_text=recent_user_text,
             earlier_user_texts=recent_user_turns[:-1],
             reply_context=reply_context,
-            summary=context.summary,
+            summary=None if new_task else context.summary,
             has_attachments=bool(input_attachments),
             budget=budget,
             private_context=private_context,
@@ -1250,9 +1250,7 @@ class AssistantService:
             task_context["resolved_request"] = redact_protected(
                 decision.resolved_request, protected
             )
-        focus_ids: tuple[int, ...] = ()
         if working is not None and not new_task:
-            focus_ids = tuple(m.id for m in working.focus if m.role == "assistant")
             if prior := working.previous_request:
                 if not decision or not decision.resolved_request:
                     task_context["prior_task"] = prior.state.task
@@ -1302,7 +1300,7 @@ class AssistantService:
             context.messages,
             limit=limit,
             attachment_reserve=attachment_reserve,
-            focus_ids=focus_ids,
+            focus_ids=tuple(m.id for m in answer_focus if m.role == "assistant"),
             personal_memory=personal_memory,
             task_context=task_context or None,
         )
@@ -1843,7 +1841,9 @@ class AssistantService:
             used_tools=bool(result.tool_results or result.artifacts),
             state=TurnState(
                 budget.user_id,
-                focus_ids[-1] if focus_ids else None,
+                working.previous_answer.id
+                if working and not new_task and working.previous_answer
+                else None,
                 redact_protected(decision.resolved_request, protected)
                 if decision and not contains_private_data([decision.resolved_request])
                 else "",

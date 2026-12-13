@@ -117,7 +117,7 @@ class MemoryService:
         )
         if not records:
             return None
-        return replace(view, focus=tuple(records), anchored=True)
+        return replace(view, focus=tuple(records))
 
     async def append_exchange(
         self,
