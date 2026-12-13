@@ -17,7 +17,14 @@ from aiogram import Bot, Dispatcher
 from aiogram.types import Chat, Message, Update, User
 from dotenv import dotenv_values
 
-from evals.conversational import EvalLedger, ObservedClient, TelegramTransport, matches, snapshot
+from evals.conversational import (
+    MICROUSD,
+    EvalLedger,
+    ObservedClient,
+    TelegramTransport,
+    matches,
+    snapshot,
+)
 from evals.run import BenchmarkSettings
 from pakko.assistant import AssistantService
 from pakko.assistant.assessment import DatedDraftReview
@@ -394,30 +401,39 @@ async def run_live(cases: list[dict], key: str, limit: float, *, topic: bool = F
             global_daily_budget_usd=max(limit, 0.30),
             global_monthly_budget_usd=max(limit, 0.30),
         )
-        repository = SQLiteMemoryRepository(settings.database_path)
-        await repository.init()
-        ledger = EvalLedger(repository, limit)
-        client = ContextClient(settings, ledger)
-        memory = MemoryService(settings, repository)
-        tasks = ReminderService(settings, repository)
-        pending = PendingOperationManager()
-        summary = SummarizationService(settings, repository, client)
-        assistant = AssistantService(settings, memory, client, summary)
-        dispatcher = Dispatcher()
-        dispatcher.include_router(
-            build_router(
-                settings,
-                assistant,
-                repository,
-                RequestSlots(settings),
-                pending_operations=pending,
+        # Application preflight belongs to one installation. An earlier case's
+        # web charges must not make a new owner's preview impossible. The paid
+        # ceiling still covers the entire suite, including unknown reservations.
+        calls = spent = reserved = 0
+        denied = False
+        ceiling = math.floor(limit * MICROUSD)
+        for user_id, case in enumerate(cases, 1_000_000):
+            profile = settings.model_copy(
+                update={"database_path": Path(temporary) / f"context-{user_id}.sqlite3"}
             )
-        )
-        try:
-            async with Bot(
-                settings.telegram_bot_token.get_secret_value(), session=TelegramTransport()
-            ) as bot:
-                for user_id, case in enumerate(cases, 1_000_000):
+            repository = SQLiteMemoryRepository(profile.database_path)
+            await repository.init()
+            ledger = EvalLedger(repository, (ceiling - spent - reserved) / MICROUSD)
+            client = ContextClient(profile, ledger)
+            memory = MemoryService(profile, repository)
+            tasks = ReminderService(profile, repository)
+            pending = PendingOperationManager()
+            summary = SummarizationService(profile, repository, client)
+            assistant = AssistantService(profile, memory, client, summary)
+            dispatcher = Dispatcher()
+            dispatcher.include_router(
+                build_router(
+                    profile,
+                    assistant,
+                    repository,
+                    RequestSlots(profile),
+                    pending_operations=pending,
+                )
+            )
+            try:
+                async with Bot(
+                    profile.telegram_bot_token.get_secret_value(), session=TelegramTransport()
+                ) as bot:
                     results.append(
                         await run_case(
                             case,
@@ -433,20 +449,28 @@ async def run_live(cases: list[dict], key: str, limit: float, *, topic: bool = F
                             thread=101 if topic else None,
                         )
                     )
-                    if ledger.denied:
-                        break
-        finally:
-            await client.close()
+            finally:
+                await client.close()
+            calls += len(ledger.settled) + len(ledger.reserved)
+            spent += sum(ledger.settled.values())
+            reserved += sum(ledger.reserved.values())
+            if ledger.denied:
+                denied = True
+                break
     return {
         "model": settings.openai_model,
         "prompt": PROMPT_REVISION,
         "date": FIXTURE_TIME.date().isoformat(),
         "budget_usd": limit,
-        "budget_exhausted": ledger.denied,
+        "budget_exhausted": denied,
         "selected": len(cases),
         "completed": len(results),
         "passed_automated_checks": sum(case["ok"] for case in results),
-        "usage": ledger.report(),
+        "usage": {
+            "calls": calls,
+            "cost_usd": spent / MICROUSD,
+            "unknown_reserve_usd": reserved / MICROUSD,
+        },
         "scenarios": results,
     }
 

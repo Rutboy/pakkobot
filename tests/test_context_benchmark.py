@@ -158,3 +158,38 @@ def test_new_independent_dialogues_do_not_reuse_prior_turns():
     fresh = load_dataset(DATASETS["fresh"])
     assert len(fresh) >= 3
     assert original.isdisjoint(t["text"] for case in fresh for t in case["turns"])
+
+
+async def test_live_cases_have_isolated_preflight_but_share_paid_ceiling(monkeypatch):
+    from pakko.llm.client import LLMUsage
+    from pakko.request import RequestLimitError
+
+    async def simulate(
+        case,
+        bot,
+        dispatcher,
+        repository,
+        memory,
+        tasks,
+        pending,
+        client,
+        user_id,
+        summary,
+        **options,
+    ):
+        ledger = client._ledger
+        cfg = client._settings
+        if case["id"] == "first":
+            charged = await ledger.reserve_cost(user_id, 0.17, cfg)
+            await ledger.settle_cost(charged, LLMUsage(estimated_cost_usd=0.17))
+            await ledger.reserve_cost(user_id, 0.02, cfg)
+        else:
+            await repository.check_scheduled_cost(user_id, 0.15, cfg)
+            with pytest.raises(RequestLimitError):
+                await ledger.reserve_cost(user_id, 0.12, cfg)
+        return {"id": case["id"], "turns": [], "ok": True}
+
+    monkeypatch.setattr("evals.context.run_case", simulate)
+    result = await run_live([{"id": "first"}, {"id": "second"}], "test", 0.30, topic=True)
+    assert result["budget_exhausted"]
+    assert result["usage"] == {"calls": 2, "cost_usd": 0.17, "unknown_reserve_usd": 0.02}
