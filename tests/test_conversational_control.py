@@ -1401,6 +1401,8 @@ async def test_missed_pending_time_is_recovered_only_from_complete_direct_detail
             return scripted_route(messages, schema, [], messages[-1]["content"])
         assert "дайджест" not in str(messages)
         assert not options.get("require_web_search")
+        if messages[-1]["content"] == "Как в Москве.":
+            return schema.model_validate({"source": "Как в Москве", "value": "Europe/Moscow"})
         return schema.model_validate({"source": "В девять утра.", "value": "09:00"})
 
     llm.structured_response.side_effect = model
@@ -1411,6 +1413,6 @@ async def test_missed_pending_time_is_recovered_only_from_complete_direct_detail
     await say("В девять утра.")
     state = say.pending.get(route.context_id)
     assert state.mode == "zone" and state.intent.time == "09:00"
-    await say("По Москве")
+    await say("Как в Москве.")
     assert say.pending.get(route.context_id).mode == "confirm"
     assert not await scheduler.list_reminders(5)

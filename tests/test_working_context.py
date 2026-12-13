@@ -791,3 +791,84 @@ async def test_whole_option_reference_preserves_list_position_for_generation(set
     inputs = llm.create_response.await_args.args[0]
     assert [m["content"] for m in inputs if m["role"] == "assistant"] == [full]
     assert json.loads(inputs[-2]["content"])["task_context"]["selected_excerpt"] == "- Ливень"
+
+
+async def test_parameter_repair_cannot_restore_an_older_numeric_limit(settings):
+    llm = AsyncMock(spec=OpenAIResponsesClient)
+    repo, _, _, assistant, _ = await runtime(settings, llm)
+    route = await repo.conversation(7, None, None, legacy_private=True)
+    for i, spans in enumerate([("отели", "до 120 евро"), ("до 170",)]):
+        await repo.append_exchange(
+            7,
+            " ".join(spans),
+            "Список",
+            state=TurnState(7, 2 if i else None),
+            public_search_owner=7,
+            public_search_spans=spans,
+            continues_public_search=bool(i),
+        )
+    view = await assistant.working_context(route, 7)
+    params = [
+        {"turn": 0, "kind": "topic", "text": "отели"},
+        {"turn": 1, "kind": "scope", "text": "до 170"},
+        {"turn": 2, "kind": "scope", "text": "с завтраком"},
+    ]
+
+    async def repair(messages, schema, **options):
+        return schema.model_validate(
+            {"parameters": [*params, {"turn": 0, "kind": "detail", "text": "до 120 евро"}]}
+        )
+
+    llm.structured_response.side_effect = repair
+    llm.create_response.return_value = LLMResult("Ответ", LLMUsage(), "test", web_search_used=True)
+    await assistant.prepare_answer(
+        7,
+        "И с завтраком",
+        working=view,
+        conversation=route,
+        decision=decision("search", "Отели с завтраком до 170 евро", parameters=params),
+        budget=RequestBudget.start(settings, user_id=7),
+    )
+    web = next(c for c in llm.create_response.await_args_list if c.kwargs["use_web_search"])
+    query = web.args[0][-1]["content"]
+    assert "120" not in query and "170" in query and "с завтраком" in query
+
+
+@pytest.mark.parametrize("both", [False, True])
+async def test_numeric_revision_is_resolved_across_turns_without_guessing_units(settings, both):
+    llm = AsyncMock(spec=OpenAIResponsesClient)
+    repo, _, _, assistant, _ = await runtime(settings, llm)
+    route = await repo.conversation(7, None, None, legacy_private=True)
+    for i, spans in enumerate([("отели", "до 120 евро"), ("до 170",)]):
+        await repo.append_exchange(
+            7,
+            " ".join(spans),
+            "Список",
+            state=TurnState(7, 2 if i else None),
+            public_search_owner=7,
+            public_search_spans=spans,
+            continues_public_search=bool(i),
+        )
+    view = await assistant.working_context(route, 7)
+    params = [
+        {"turn": 0, "kind": "topic", "text": "отели"},
+        {"turn": 0, "kind": "scope", "text": "до 120 евро"},
+        {"turn": 1, "kind": "scope", "text": "до 170"},
+        {"turn": 2, "kind": "focus", "text": "с завтраком"},
+    ]
+    llm.create_response.return_value = LLMResult("Ответ", LLMUsage(), "test", web_search_used=True)
+    goal = (
+        "Отели с завтраком до 120 евро и до 170 евро" if both else "Отели с завтраком до 170 евро"
+    )
+    await assistant.prepare_answer(
+        7,
+        "И с завтраком",
+        working=view,
+        conversation=route,
+        decision=decision("search", goal, parameters=params),
+        budget=RequestBudget.start(settings, user_id=7),
+    )
+    web = next(c for c in llm.create_response.await_args_list if c.kwargs["use_web_search"])
+    query = web.args[0][-1]["content"]
+    assert ("120" in query) == both
+    assert "170" in query and "евро" in query and "с завтраком" in query

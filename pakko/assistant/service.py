@@ -90,6 +90,7 @@ from pakko.tools.control import (
     DraftFieldValue,
     EntityChoice,
     PendingInput,
+    PublicSearchParameter,
     PublicSearchSelection,
     TaskDecision,
 )
@@ -172,6 +173,40 @@ class PreparedAnswer:
     public_search_titles: tuple[str, ...] = ()
     public_search_parent: int | None = None
     public_search_spans: tuple[str, ...] | None = None
+
+
+_QUANTITY = re.compile(r"(?<!\w)[+-]?\d+(?:[.,]\d+)?(?!\w)")
+
+
+def _remaining_constraint(
+    item: PublicSearchParameter, task: TaskDecision, current_turn: int
+) -> str:
+    """Drop a superseded amount only for an exact, grounded textual substitution."""
+    original = item.text.strip()
+    if item.turn >= current_turn or item.kind not in {"scope", "focus", "detail"}:
+        return original
+    numbers = _QUANTITY.findall(original)
+    if len(numbers) != 1 or numbers[0] in _QUANTITY.findall(task.resolved_request):
+        return original
+    for later in task.parameters:
+        if later.turn <= item.turn or later.kind not in {"scope", "focus", "detail"}:
+            continue
+        replacement = later.text.strip()
+        values = _QUANTITY.findall(replacement)
+        if len(values) != 1 or values == numbers:
+            continue
+        revised = _QUANTITY.sub(values[0], original)
+        if not contains_public_search_span(task.resolved_request, revised):
+            continue
+        if revised == replacement:
+            return ""
+        if revised.startswith(replacement + " "):
+            # Preserve the unit literally from the verified original, never from
+            # the paraphrase. The later fragment is separately validated below.
+            suffix = revised[len(replacement) :].strip()
+            if suffix and contains_public_search_span(original, suffix):
+                return suffix
+    return original
 
 
 class AssistantService:
@@ -339,7 +374,9 @@ class AssistantService:
             {
                 "role": "developer",
                 "content": (
-                    f"The application asked for a {field} for an existing draft. "
+                    f"The user is replying to the application's request for a {field}. "
+                    "A place name or a reference to a city's local clock supplies a timezone. "
+                    "A clock reading in words supplies a time. This is data extraction only. "
                     "Only if the entire user message directly supplies exactly this detail, "
                     "copy it verbatim into source and normalize value to HH:MM for time or "
                     "an IANA timezone for a place or zone. Otherwise return two empty strings. "
@@ -360,7 +397,8 @@ class AssistantService:
             if (
                 isinstance(value, DraftFieldValue)
                 and value.value
-                and value.source.strip() == text.strip()
+                and value.source.strip()
+                and value.source.strip().removesuffix(".") == text.strip().removesuffix(".")
             ):
                 return PendingInput.model_validate(
                     {"operation": "continue_pending", "field": field, "value": value.value}
@@ -837,7 +875,11 @@ class AssistantService:
                             and not protected_literals([user_text])
                         ):
                             repaired = await self._repair_parameters(
-                                working, user_text, budget, new_task=new_task
+                                working,
+                                user_text,
+                                budget,
+                                new_task=new_task,
+                                accepted=decision if public_payload is not None else None,
                             )
                             if repaired is not None:
                                 decision = decision.model_copy(
@@ -1778,7 +1820,13 @@ class AssistantService:
         return None
 
     async def _repair_parameters(
-        self, working: WorkingContext, user_text: str, budget: RequestBudget, *, new_task: bool
+        self,
+        working: WorkingContext,
+        user_text: str,
+        budget: RequestBudget,
+        *,
+        new_task: bool,
+        accepted: TaskDecision | None = None,
     ) -> PublicSearchSelection | None:
         # Retry extraction only. No raw history, model paraphrase, web or control tools.
         spans = [
@@ -1796,11 +1844,23 @@ class AssistantService:
                     "across turns, e.g. new amount and original unit. Retain the topic, focus, "
                     "scope and date constraints except where replaced. Preserve currency and "
                     "units as separate spans from their original turn even if the amount changed. "
-                    "Use period only for dates. "
+                    "The current selection takes priority over earlier alternatives. Never "
+                    "restore a superseded amount. Use period only for dates. "
                     "Exclude commands and private data. Return no parameters if uncertain."
                 ),
             },
-            {"role": "user", "content": json.dumps(spans, ensure_ascii=False)},
+            {
+                "role": "user",
+                "content": json.dumps(
+                    {
+                        "available": spans,
+                        "current_selection": [p.model_dump() for p in accepted.parameters]
+                        if accepted
+                        else [],
+                    },
+                    ensure_ascii=False,
+                ),
+            },
         ]
         if estimate_messages(messages) > min(
             self._settings.max_input_tokens, budget.input_left // 2
@@ -1808,9 +1868,22 @@ class AssistantService:
             return None
         try:
             async with budget.timeout(cap=6, reserve=10):
-                return await self._llm.structured_response(
+                repaired = await self._llm.structured_response(
                     messages, PublicSearchSelection, budget=budget, output_limit=512
                 )
+            if accepted:
+                # A repair of an already valid selection may restore a missing
+                # unit, but cannot silently change the selected numeric constraints.
+                def quantities(plan: TaskDecision | PublicSearchSelection) -> set[str]:
+                    return {
+                        number
+                        for param in plan.parameters
+                        for number in _QUANTITY.findall(param.text)
+                    }
+
+                if quantities(accepted) != quantities(repaired):
+                    return None
+            return repaired
         except (
             APIError,
             ModelResponseError,
@@ -1884,7 +1957,9 @@ class AssistantService:
                 period = (phrase, day)
                 period_from_current = index == len(sources) - 1
             else:
-                parameters.setdefault(item.kind, []).append(phrase)
+                phrase = _remaining_constraint(item, decision, len(context.turns))
+                if phrase:
+                    parameters.setdefault(item.kind, []).append(phrase)
         if not parameters.get("topic"):
             return None, None
         payload: dict[str, Any] = {"parameters": parameters, "local_date": local_date.isoformat()}
