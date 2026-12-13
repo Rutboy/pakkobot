@@ -1,5 +1,5 @@
 # ruff: noqa: E501
-PROMPT_REVISION = "working-context-4"
+PROMPT_REVISION = "working-context-5"
 
 CORE_PROMPT = """Ты Pakko / Пакко, дружелюбный помощник по поиску, проверке фактов,
 анализу и повседневным задачам. Отвечай на языке пользователя. Учитывай цель,
