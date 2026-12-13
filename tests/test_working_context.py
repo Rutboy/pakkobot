@@ -446,3 +446,21 @@ async def test_local_task_with_explicit_episode_still_uses_selected_exchange(set
     assert answer.state.parent_answer == 2
     assert "Сцена на причале" in str(llm.create_response.await_args.args[0])
     assert not llm.create_response.await_args.kwargs["use_web_search"]
+
+
+async def test_generic_arithmetic_selection_does_not_force_model_supplied_unit_factors(settings):
+    llm = AsyncMock(spec=OpenAIResponsesClient)
+    repo, _, _, assistant, _ = await runtime(settings, llm)
+    llm.create_response.return_value = LLMResult("Ответ", LLMUsage(), "test")
+    route = await repo.conversation(7, None, None, legacy_private=True)
+    await assistant.prepare_answer(
+        7,
+        "А 35 миль в километрах сколько будет?",
+        working=await assistant.working_context(route, 7),
+        conversation=route,
+        decision=decision("independent", "Перевести 35 миль в километры.", tools=["calculate"]),
+        budget=RequestBudget.start(settings, user_id=7),
+    )
+    options = llm.create_response.await_args.kwargs
+    assert {tool.name for tool in options["local_tools"]} == {"calculate", "convert_units"}
+    assert not options["use_web_search"]

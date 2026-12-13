@@ -184,6 +184,7 @@ EXACT_TOOLS = ToolRegistry(
         ToolDefinition(
             "convert_units",
             "Convert a decimal quantity between units of the same dimension. "
+            "For unit conversions use this instead of calculating with a remembered factor. "
             f"Units: {', '.join(UNITS)}.",
             ConversionArguments,
             convert_units,

@@ -482,6 +482,9 @@ class AssistantService:
             recent_user_turns = [m.content for m in working.focus if m.role == "user"]
         recent_user_text = recent_user_turns[-1] if recent_user_turns else None
         requested_tools = decision.tools if decision else []
+        if "calculate" in requested_tools and "convert_units" not in requested_tools:
+            # Let the function caller use registered units instead of inventing a factor.
+            requested_tools = ["convert_units", *requested_tools]
         input_attachments = attachments or []
         reused_document = False
         source_research = None
