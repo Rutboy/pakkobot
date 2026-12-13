@@ -22,9 +22,12 @@ def test_independent_inputs_are_new():
         for case in load_dataset(path)
         for t in case["turns"]
     }
-    new = load_dataset(SPLITS["independent"])
-    assert len(new) == 10
-    assert old.isdisjoint(t["text"] for case in new for t in case["turns"])
+    for split in ("independent", "unseen"):
+        new = load_dataset(SPLITS[split])
+        assert len(new) == 10
+        texts = {t["text"] for case in new for t in case["turns"]}
+        assert old.isdisjoint(texts)
+        old.update(texts)
 
 
 def report():

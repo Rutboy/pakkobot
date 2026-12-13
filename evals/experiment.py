@@ -18,6 +18,7 @@ from evals.variants import CORPUS, FixedClient, variant
 
 SPLITS = {name: DATASETS[name] for name in ("critical", "blind")}
 SPLITS["independent"] = Path(__file__).with_name("context-independent.jsonl")
+SPLITS["unseen"] = Path(__file__).with_name("context-unseen.jsonl")
 AXES = ("context", "execution", "facts", "tools", "language")
 FACTORS = {
     "default": {},
@@ -199,7 +200,9 @@ def main():
             parser.error("No reports")
         print(json.dumps(compare(reports), ensure_ascii=False, indent=2))
         return
-    args.split = args.split or (["independent"] if args.fixed else list(SPLITS))
+    args.split = args.split or (
+        ["independent"] if args.fixed else ["critical", "blind", "independent"]
+    )
     if (
         not args.variants
         or set(args.variants) - set("ABCD")
