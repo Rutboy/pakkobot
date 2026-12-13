@@ -518,3 +518,130 @@ async def test_incomplete_web_attempt_keeps_only_validated_spans_for_followup(se
         json.loads(web[0].args[0][-1]["content"])["date_range"]
         == json.loads(web[1].args[0][-1]["content"])["date_range"]
     )
+
+
+@pytest.mark.parametrize("mode", ["restricted", "clarify"])
+async def test_missing_public_details_are_not_private_data_or_a_search_error(settings, mode):
+    llm = AsyncMock(spec=OpenAIResponsesClient)
+    repo, _, _, assistant, _ = await runtime(settings, llm)
+    route = await repo.conversation(7, None, None, legacy_private=True)
+    view = await assistant.working_context(route, 7)
+    llm.create_response.return_value = LLMResult("В каком городе?", LLMUsage(), "test")
+    answer = await assistant.prepare_answer(
+        7,
+        "Построим прогулку от центральной площади.",
+        working=view,
+        conversation=route,
+        decision=decision(mode, "Для маршрута требуется город"),
+        budget=RequestBudget.start(settings, user_id=7),
+    )
+    assert answer.text == "В каком городе?"
+    assert not llm.create_response.await_args.kwargs["use_web_search"]
+
+
+async def test_new_comparison_target_uses_only_current_spans_and_private_synthesis(settings):
+    llm = AsyncMock(spec=OpenAIResponsesClient)
+    repo, _, _, assistant, _ = await runtime(settings, llm)
+    await repo.append_exchange(
+        7,
+        "Новости об аэропортах за неделю",
+        "Выбран объект А",
+        public_search_owner=7,
+        public_search_spans=("аэропортах", "за неделю"),
+        state=TurnState(7),
+    )
+    route = await repo.conversation(7, None, None, legacy_private=True)
+    view = await assistant.working_context(route, 7)
+    llm.create_response.return_value = LLMResult("Ответ", LLMUsage(), "test", web_search_used=True)
+    task = decision(
+        "search",
+        "Сравнить с текущим состоянием Heathrow",
+        parameters=[
+            {"kind": "topic", "turn": 0, "text": "аэропортах"},
+            {"kind": "period", "turn": 0, "text": "за неделю"},
+            {"kind": "focus", "turn": 1, "text": "Heathrow"},
+        ],
+    ).model_copy(update={"requirements": ["compare_new"]})
+    await assistant.prepare_answer(
+        7,
+        "А сравни с Heathrow сейчас.",
+        working=view,
+        decision=task,
+        conversation=route,
+        budget=RequestBudget.start(settings, user_id=7),
+    )
+    web, local = llm.create_response.await_args_list
+    assert web.kwargs["use_web_search"] and not local.kwargs["use_web_search"]
+    data = json.loads(web.args[0][-1]["content"])
+    assert data["parameters"] == {"topic": ["Heathrow"]}
+    assert "date_range" not in data and "Выбран объект А" not in str(web.args)
+    assert "Выбран объект А" in str(local.args)
+
+
+def test_control_schema_requires_explicit_response_requirements():
+    schema = ContextualControlInterpretation.model_json_schema()["$defs"]["TaskDecision"]
+    assert "requirements" in schema["required"]
+    assert "clarify" in schema["properties"]["mode"]["enum"]
+
+
+@pytest.mark.parametrize("reply", [False, True])
+async def test_relative_reference_keeps_intervening_choice_only_in_same_local_chain(
+    settings, reply
+):
+    llm = AsyncMock(spec=OpenAIResponsesClient)
+    repo, _, _, assistant, _ = await runtime(settings, llm)
+    route = await repo.conversation(7, None, None, legacy_private=True)
+    await repo.append_exchange(7, "Список", "Лёд, снег, вода", state=TurnState(7))
+    await repo.append_exchange(7, "Слоган для второго", "Снег на крыше", state=TurnState(7, 2))
+    view = await assistant.working_context(route, 7, reply_answer_id=2 if reply else None)
+    llm.create_response.return_value = LLMResult("Ответ", LLMUsage(), "test")
+    answer = await assistant.prepare_answer(
+        7,
+        "Теперь для того, что шло перед ним.",
+        working=view,
+        conversation=route,
+        decision=decision("reuse", "Слоган для первого", episode=1),
+        budget=RequestBudget.start(settings, user_id=7),
+    )
+    inputs = str(llm.create_response.await_args.args[0])
+    assert ("Снег на крыше" in inputs) == (not reply)
+    assert "Лёд, снег, вода" in inputs
+    assert answer.state.parent_answer == 2
+
+
+async def test_empty_event_search_never_recycles_a_different_period(settings):
+    llm = AsyncMock(spec=OpenAIResponsesClient)
+    repo, _, _, assistant, _ = await runtime(settings, llm)
+    await repo.append_exchange(
+        7,
+        "Новости за неделю",
+        "Старые сведения",
+        public_search_owner=7,
+        public_search_spans=("Новости", "за неделю"),
+        state=TurnState(7),
+    )
+    route = await repo.conversation(7, None, None, legacy_private=True)
+    view = await assistant.working_context(route, 7)
+    llm.create_response.side_effect = [
+        LLMResult("Недатированное утверждение", LLMUsage(), "test", web_search_used=True),
+        LLMResult("Старые сведения", LLMUsage(), "test"),
+    ]
+    reply = await assistant.prepare_answer(
+        7,
+        "А за последние три дня?",
+        working=view,
+        conversation=route,
+        decision=decision(
+            "search",
+            "Новости",
+            parameters=[
+                {"kind": "topic", "turn": 0, "text": "Новости"},
+                {"kind": "period", "turn": 1, "text": "за последние три дня"},
+            ],
+        ),
+        budget=RequestBudget.start(settings, user_id=7),
+    )
+    assert llm.create_response.await_count == 1
+    assert "Старые" not in reply.text and "Недатированное" not in reply.text
+    assert "не удалось подтвердить" in reply.text and reply.state.parent_answer == 2
+    assert reply.public_search_spans == ("за последние три дня",)

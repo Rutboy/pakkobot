@@ -463,6 +463,7 @@ class AssistantService:
         if working is not None and decision is not None:
             # Compaction may have advanced while the model was interpreting this turn.
             explicit_anchor = working.anchored
+            prior_focus = working.focus
             working = replace(working, history=context)
             if not new_task:
                 working = await self._memory.select_episode(working, decision.episode)
@@ -475,12 +476,34 @@ class AssistantService:
             # Only an explicit Telegram Reply deliberately scopes to the exact exchange.
             summary = context.summary
             context = working.for_answer(new_task)
-            if decision.episode and not new_task and not explicit_anchor and summary:
+            if decision.episode and not new_task and not explicit_anchor:
                 context = replace(context, summary=summary)
+                # A relative reference may need both the selected list and the
+                # later choice. Only include descendants on the active owner chain.
+                if decision.mode == "reuse" and working.previous_answer:
+                    anchor_id = working.previous_answer.id
+                    if any(m.id == anchor_id for m in prior_focus):
+                        context.messages.extend(m for m in prior_focus if m.id > anchor_id)
         recent_user_turns = [m.content for m in context.messages if m.role == "user"]
         if working and working.previous_request and not new_task:
             recent_user_turns = [m.content for m in working.focus if m.role == "user"]
         recent_user_text = recent_user_turns[-1] if recent_user_turns else None
+        requirements = set(decision.requirements) if decision else set()
+        if (
+            decision
+            and working
+            and working.turns
+            and decision.mode == "search"
+            and "compare_new" in requirements
+        ):
+            # Compare the preserved set locally. The independent lookup may only take
+            # current fragments, checked below against their original turn and text.
+            target = [item for item in decision.parameters if item.turn == len(working.turns)]
+            if target and not any(p.kind == "topic" for p in target):
+                target[0] = target[0].model_copy(update={"kind": "topic"})
+            decision = decision.model_copy(
+                update={"parameters": target, "tools": [*decision.tools, "synthesize"]}
+            )
         requested_tools = decision.tools if decision else []
         if "calculate" in requested_tools and "convert_units" not in requested_tools:
             # Let the function caller use registered units instead of inventing a factor.
@@ -642,6 +665,7 @@ class AssistantService:
         date_range = None
         reuse_public_task = False
         blocked_reason = ""
+        needs_detail = bool(decision and decision.mode == "clarify")
         if working is not None and decision is not None:
             if decision.mode == "reuse":
                 reuse_public_task = not (
@@ -654,9 +678,12 @@ class AssistantService:
                     decision_reason="public_search_reuse",
                 )
             elif decision.mode == "restricted":
-                blocked_reason = (
-                    "Для поиска уточните публичную тему без личных или закрытых данных."
-                )
+                if private_search_source(user_text) or private_context or protected:
+                    blocked_reason = (
+                        "Для поиска уточните публичную тему без личных или закрытых данных."
+                    )
+                else:
+                    needs_detail = True
             elif decision.mode in {"search", "new_search"}:
                 if plan.decision_reason in {"private_data", "globally_disabled", "tool_budget"}:
                     blocked_reason = {
@@ -714,10 +741,13 @@ class AssistantService:
                                 )
                         if public_payload is None:
                             logger.info("public_search_blocked reason=invalid_parameters")
-                            blocked_reason = (
-                                "Не удалось выделить публичные параметры "
-                                "для дополнительного поиска."
-                            )
+                            if not working.turns and not private_search_source(user_text):
+                                needs_detail = True
+                            else:
+                                blocked_reason = (
+                                    "Не удалось выделить публичные параметры "
+                                    "для дополнительного поиска."
+                                )
         if not input_attachments and private_search_source(user_text):
             if plan.search_policy == SearchPolicy.REQUIRED:
                 blocked_reason = (
@@ -727,6 +757,13 @@ class AssistantService:
                 plan = replace(
                     plan, search_policy=SearchPolicy.DISABLED, decision_reason="private_data"
                 )
+        if needs_detail and not blocked_reason:
+            plan = replace(
+                plan,
+                search_policy=SearchPolicy.DISABLED,
+                search_blocked=False,
+                decision_reason="clarify",
+            )
         if blocked_reason and plan.decision_reason == "globally_disabled" and not context.messages:
             return PreparedAnswer(
                 f"{SEARCH_NOTICE} {blocked_reason}",
@@ -898,6 +935,23 @@ class AssistantService:
                 "доказательств нет, ответь по имеющимся данным с оговоркой. Не спрашивай "
                 "повторно название, если объект однозначен из диалога."
             )
+        if needs_detail:
+            instructions += (
+                "\nНедостаёт данных для конкретного ответа. Сохрани уже известные условия "
+                "и задай короткий вопрос о недостающем параметре. Поиск ещё не выполнялся. "
+                "Не выдумывай ограничений доступа, приватности или бюджета."
+            )
+        if "creative" in requirements:
+            instructions += (
+                "\nВыдай готовый художественный текст. Сделай место, время и другие заданные "
+                "условия явно узнаваемыми по деталям внутри произведения. Соблюдай число "
+                "реплик и проверь целостность последней фразы."
+            )
+        if "description" in requirements:
+            instructions += (
+                "\nДля описания доступны только прямо указанные свойства объекта. "
+                "Опусти неизвестные признаки, оценки и служебные пояснения."
+            )
         if request_instructions:
             instructions += f"\n{request_instructions}"
         if personal_memory:
@@ -1040,6 +1094,23 @@ class AssistantService:
                         f"{self._instructions(plan, rich=rich)}\n\n{public_prompt}"
                         f"\n{date_instruction}{presentation}"
                     )
+                    if "official" in requirements:
+                        lookup_prompt += (
+                            "\nОбязателен первоисточник. Установи официальный сайт организации, "
+                            "проверь принадлежность страницы и процитируй её. Избегай агрегаторов "
+                            "и независимых справочников. Если источник недоступен, сообщи об этом."
+                        )
+                    if "overview" in requirements:
+                        lookup_prompt += (
+                            "\nНужен обзор нескольких независимых направлений. Найди и сохрани "
+                            "отдельные подтверждённые события в каждом направлении. Для каждого "
+                            "приведи собственную дату и ссылку непосредственно в строке."
+                        )
+                    if "compare_new" in requirements:
+                        lookup_prompt += (
+                            "\nПроверь актуальные данные об эталоне сравнения на local_date. "
+                            "Сопоставление с исходной выборкой будет сделано отдельно."
+                        )
                     lookup_payload = (
                         public_payload
                         if public_payload is not None
@@ -1073,7 +1144,7 @@ class AssistantService:
                             else web_question,
                             output_limit=(
                                 min(
-                                    2_048,
+                                    4096 if date_range or "overview" in requirements else 2048,
                                     budget.output_left // 2
                                     if needs_synthesis
                                     else budget.output_left,
@@ -1127,7 +1198,20 @@ class AssistantService:
             primary_spent = budget.estimated_cost_usd
             result = public_evidence if public_answer else None
             fallback = False
-            if public_task and separate_search and result is None and budget.calls_left <= 0:
+            if (
+                public_task
+                and separate_search
+                and result is None
+                and (
+                    budget.calls_left <= 0
+                    or (
+                        date_range
+                        and public_web_completed
+                        and not public_checked
+                        and not (personal_memory or input_attachments or requested_tools)
+                    )
+                )
+            ):
                 result = LLMResult(
                     (
                         f"За {start_date} — {end_date} не удалось подтвердить подходящие события."
@@ -1364,7 +1448,7 @@ class AssistantService:
             )
         ):
             text = f"{SEARCH_NOTICE}\n\n{text}"
-        elif assessment.search_succeeded and not assessment.citation_count:
+        elif assessment.search_succeeded and not assessment.citation_count and not date_range:
             text = f"{EVIDENCE_NOTICE}\n\n{text}"
         if (
             (assessment.search_executed or assessment.search_requested)

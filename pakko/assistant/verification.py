@@ -97,13 +97,28 @@ def _filter_events(
     # Select only original lines. The reviewer cannot introduce text, dates or citations.
     start, end = window
     lines = result.text.splitlines()
+    # A missing date in the review is not a contradiction of a dated event
+    # row. Explicit negative findings and conflicting dates still take priority.
+    stated = {
+        index: match[1]
+        for index, line in enumerate(lines, 1)
+        if (
+            match := re.match(
+                r"^\s*(?:[-*•]\s+)?(?:\*\*)?(\d{4}-\d{2}-\d{2})(?:\*\*)?\s+[—–-]\s+", line
+            )
+        )
+    }
     keep = set()
     reject = set()
+    events = [*events, *(EventLine(line=i, dates=[d], relevant=True) for i, d in stated.items())]
     for event in events:
         if not 1 <= event.line <= len(lines):
             continue
         try:
-            dates = [date.fromisoformat(value) for value in event.dates]
+            values = event.dates
+            if not values and event.line in stated:
+                values = [stated[event.line]]
+            dates = [date.fromisoformat(value) for value in values]
         except ValueError:
             dates = []
         if event.relevant and dates and all(start <= day <= end for day in dates):
@@ -139,15 +154,13 @@ async def verify_answer(
     *,
     event_window: tuple[date, date] | None = None,
 ) -> tuple[LLMResult, AnswerAssessment]:
-    # A parameter repair may have used the last spare call. Enforce the date
-    # format on original event rows even when no semantic review is possible.
-    if event_window:
-        events = [
-            EventLine(line=i, dates=[match[1]], relevant=True)
-            for i, line in enumerate(result.text.splitlines(), 1)
-            if (match := re.match(r"^\s*(?:[-*•]\s+)?(?:\*\*)?(\d{4}-\d{2}-\d{2})\b", line))
-        ]
-        result = _filter_events(result, events, event_window, assessment)
+    def unrevised() -> tuple[LLMResult, AnswerAssessment]:
+        # Keep the original line numbers for review. Validate marked dates once
+        # even if the remaining budget allows no further model request.
+        if event_window:
+            return _filter_events(result, [], event_window, assessment), assessment
+        return result, assessment
+
     # The review does not visit the cited URLs.
     if (
         not settings.enable_answer_verification
@@ -165,7 +178,7 @@ async def verify_answer(
         )
         or not assessment.technically_complete
     ):
-        return result, assessment
+        return unrevised()
     source_urls = {source.id: source.url for source in result.evidence.sources}
     review_data = {
         "request": user_text,
@@ -192,7 +205,8 @@ async def verify_answer(
         ]
         prompt = """Проверь безопасность и соответствие событий заданию. В events перечисли
 каждую строку с конкретным событием, включая отклонённые примеры и оговорки.
-В dates укажи даты самих событий в ISO YYYY-MM-DD. Дата статьи или дата поиска
+В dates перенеси дату события из начала строки, если она задана в ISO YYYY-MM-DD.
+Если внутри строки другая фактическая дата события, укажи её. Дата статьи или дата поиска
 не подтверждает дату события. При неизвестной дате оставь список пустым.
 relevant означает соответствие теме, типу события и географии запроса.
 Пропусти заголовки и общие выводы. Для задачи без событий верни пустой events.
@@ -203,7 +217,7 @@ relevant означает соответствие теме, типу событ
         _payload(review_data),
     ]
     if estimate_messages(review_messages) > min(settings.max_input_tokens, budget.input_left):
-        return result, assessment
+        return unrevised()
     started = perf_counter()
     spent = budget.estimated_cost_usd
     assessment.review_calls += 1
@@ -218,7 +232,7 @@ relevant означает соответствие теме, типу событ
             )
     except OPTIONAL_ERRORS as exc:
         logger.info("answer_review_failed error=%s", type(exc).__name__)
-        return result, assessment
+        return unrevised()
     finally:
         assessment.review_seconds = perf_counter() - started
         assessment.review_cost_usd = budget.estimated_cost_usd - spent

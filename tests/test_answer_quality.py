@@ -625,3 +625,47 @@ async def test_no_review_budget_still_excludes_out_of_window_event_rows():
     )
     assert "Вне окна" not in result.text and "В окне" in result.text
     llm.structured_response.assert_not_awaited()
+
+
+async def test_event_review_keeps_explicit_dated_citations_when_extraction_omits_them():
+    cfg = settings()
+    llm = AsyncMock(spec=OpenAIResponsesClient)
+    plan = plan_request(cfg, "Новости за выходные")
+    source = Source("s1", "https://example.org/a", None, "example.org", datetime.now(UTC))
+    draft = LLMResult(
+        "2026-12-12 — Открыли зал. [(example.org)](https://example.org/a)\n"
+        "2026-12-13 — Открыли парк. [(example.org)](https://example.org/a)\n"
+        "До этого был анонс в ноябре.",
+        LLMUsage(),
+        "test",
+        web_search_used=True,
+        evidence=EvidenceBundle((source,), (Citation("s1", 0, 0, 1, "Открыли"),)),
+    )
+
+    async def review(messages, schema, **options):
+        return schema.model_validate(
+            {
+                "issues": [],
+                "preserve": [],
+                "conflicting_sources": False,
+                "events": [
+                    {"line": 1, "dates": [], "relevant": True},
+                    {"line": 3, "dates": ["2026-11-15"], "relevant": False},
+                ],
+            }
+        )
+
+    llm.structured_response.side_effect = review
+    result, _ = await verify_answer(
+        cfg,
+        llm,
+        [],
+        "Новости за выходные",
+        plan,
+        draft,
+        assess_result(draft, plan),
+        RequestBudget.start(cfg),
+        event_window=(date(2026, 12, 12), date(2026, 12, 13)),
+    )
+    assert "Открыли зал" in result.text and "Открыли парк" in result.text
+    assert "ноябре" not in result.text

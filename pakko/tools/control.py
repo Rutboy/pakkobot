@@ -1,7 +1,7 @@
 import re
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 
-from pydantic import Field
+from pydantic import ConfigDict, Field
 
 from pakko.tools.registry import Arguments, ToolRegistry
 from pakko.tools.scheduling import TaskIntent
@@ -173,14 +173,24 @@ class PublicSearchSelection(Arguments):
     parameters: list[PublicSearchParameter] = Field(max_length=12)
 
 
+def _require_task_fields(schema: dict[str, Any]) -> None:
+    # Strict structured output must supply even fields with local construction defaults.
+    schema["required"] = list(schema["properties"])
+
+
 class TaskDecision(Arguments):
+    model_config = ConfigDict(json_schema_extra=_require_task_fields)
+
+    requirements: list[
+        Literal["creative", "description", "overview", "events", "compare_new", "official"]
+    ] = Field(default_factory=list, max_length=6)
     episode: int = Field(ge=0)
     tools: list[
         Literal["calculate", "calendar_time", "convert_units", "document", "research", "synthesize"]
     ] = Field(max_length=6)
     memory: list[str] = Field(max_length=12)
 
-    mode: Literal["independent", "new_search", "reuse", "search", "restricted"]
+    mode: Literal["independent", "new_search", "reuse", "search", "restricted", "clarify"]
     parameters: list[PublicSearchParameter] = Field(max_length=12)
     resolved_request: str = Field(max_length=1200)
 
