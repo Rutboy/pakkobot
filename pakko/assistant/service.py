@@ -1090,6 +1090,12 @@ class AssistantService:
                     WebSearchUnavailable,
                 ) as exc:
                     logger.info("isolated_search_failed error=%s", type(exc).__name__)
+            # A local fallback can replace an incomplete provider answer. Preserve
+            # the observed tool use independently of whether that draft is usable.
+            public_web_attempted = bool(
+                public_evidence
+                and (public_evidence.web_search_used or public_evidence.usage.web_search_calls > 0)
+            )
             public_web_completed = bool(
                 public_evidence
                 and public_evidence.status == "completed"
@@ -1208,6 +1214,11 @@ class AssistantService:
                     budget,
                     event_window=date_range if public_answer else None,
                 )
+            if public_web_attempted and not public_web_completed:
+                assessment.search_executed = True
+                assessment.search_failed = True
+                assessment.search_succeeded = False
+                assessment.search_state = "unavailable"
             if public_web_completed and not (public_checked or public_answer):
                 assessment.search_executed = True
                 assessment.search_succeeded = True
@@ -1414,7 +1425,7 @@ class AssistantService:
             )[:16]
         public_search_spans: tuple[str, ...] | None = None
         if retain_public_task and working is not None and decision is not None:
-            if public_payload is not None and public_web_completed:
+            if public_payload is not None and public_web_attempted:
                 public_search_spans = tuple(
                     item.text.strip()
                     for item in decision.parameters

@@ -464,3 +464,57 @@ async def test_generic_arithmetic_selection_does_not_force_model_supplied_unit_f
     options = llm.create_response.await_args.kwargs
     assert {tool.name for tool in options["local_tools"]} == {"calculate", "convert_units"}
     assert not options["use_web_search"]
+
+
+async def test_incomplete_web_attempt_keeps_only_validated_spans_for_followup(settings):
+    llm = AsyncMock(spec=OpenAIResponsesClient)
+    repo, _, _, assistant, _ = await runtime(settings, llm)
+    route = await repo.conversation(7, None, None, legacy_private=True)
+    view = await assistant.working_context(route, 7)
+    llm.create_response.side_effect = [
+        LLMResult(
+            "Черновик",
+            LLMUsage(web_search_calls=2),
+            "test",
+            web_search_used=True,
+            status="incomplete",
+        ),
+        LLMResult("Не удалось подтвердить", LLMUsage(), "test"),
+        LLMResult("Сведения", LLMUsage(), "test", web_search_used=True),
+        LLMResult("Нет ссылок", LLMUsage(), "test"),
+    ]
+    spans = [
+        {"kind": "topic", "turn": 0, "text": "новости ИИ"},
+        {"kind": "period", "turn": 0, "text": "последние три дня"},
+    ]
+    first = await assistant.prepare_answer(
+        7,
+        "Собери новости ИИ за последние три дня. Для проекта LOCAL_ONLY_77.",
+        working=view,
+        conversation=route,
+        decision=decision("new_search", "Новости", parameters=spans),
+        budget=RequestBudget.start(settings, user_id=7),
+    )
+    assert first.assessment.search_executed
+    assert first.assessment.search_failed and not first.assessment.search_succeeded
+    assert first.state.outcome == "web_failed"
+    assert first.public_search_spans == ("новости ИИ", "последние три дня")
+    assert await assistant.record_delivery(7, first, first.text)
+    await assistant.prepare_answer(
+        7,
+        "А что по новым моделям?",
+        working=await assistant.working_context(route, 7),
+        conversation=route,
+        decision=decision(
+            "search",
+            "Модели",
+            parameters=[*spans, {"kind": "focus", "turn": 1, "text": "новым моделям"}],
+        ),
+        budget=RequestBudget.start(settings, user_id=7),
+    )
+    web = [c for c in llm.create_response.await_args_list if c.kwargs["use_web_search"]]
+    assert len(web) == 2 and "LOCAL_ONLY_77" not in str(web)
+    assert (
+        json.loads(web[0].args[0][-1]["content"])["date_range"]
+        == json.loads(web[1].args[0][-1]["content"])["date_range"]
+    )
