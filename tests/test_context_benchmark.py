@@ -106,10 +106,14 @@ def test_no_quality_score_from_partial_or_machine_only_results():
 
 
 async def test_context_runner_records_real_arguments_and_deliveries_without_network(monkeypatch):
+    from pakko.assistant.assessment import CreativeEdit
     from pakko.llm.client import LLMResult, LLMUsage
     from pakko.tools.control import ContextualControlInterpretation
 
     async def interpret(self, messages, model, **kwargs):
+        if model is CreativeEdit:
+            assert json.loads(messages[-1]["content"]) == {"draft": "Экспериментальный ответ"}
+            return CreativeEdit(original="", replacement="")
         assert model is ContextualControlInterpretation
         return model.model_validate(
             {

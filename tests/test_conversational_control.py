@@ -1442,3 +1442,47 @@ async def test_invalid_combined_timezone_preserves_clock_without_confirming(chat
     await say("Подтверждаю")
     (job,) = await scheduler.list_reminders(5)
     assert job.spec.local_start.hour == 9 and job.spec.timezone == "Europe/Moscow"
+
+
+@pytest.mark.parametrize("reason", ["max_output_tokens", "content_filter"])
+async def test_truncated_routing_can_recover_only_the_open_preview_field(chat, reason):
+    say, repository, llm, scheduler, _ = chat
+    route = await repository.conversation(5, None, None, legacy_private=True)
+    plan(llm, task(time="", timezone="", missing="time"))
+    await say("Отправляй сводку погоды ежедневно.")
+    initial = say.pending.get(route.context_id)
+    llm.structured_response.reset_mock()
+    cfg = Settings(_env_file=None, telegram_bot_token="123456:placeholder", openai_api_key="test")
+    client = OpenAIResponsesClient(cfg)
+
+    async def transport(params, budget, *args, **kwargs):
+        budget.begin_call()
+        assert "tools" not in params
+        if params["text"]["format"]["name"] == "ContextualControlInterpretation":
+            return LLMResult(
+                '{"intent":"control"',
+                LLMUsage(),
+                "test",
+                status="incomplete",
+                incomplete_reason=reason,
+            )
+        assert reason == "max_output_tokens" and "погоды" not in str(params)
+        return LLMResult(
+            json.dumps({"source": "В половине восьмого утра.", "value": "07:30"}),
+            LLMUsage(),
+            "test",
+        )
+
+    try:
+        with patch.object(client, "_request", side_effect=transport):
+            llm.structured_response.side_effect = client.structured_response
+            await say("В половине восьмого утра.")
+    finally:
+        await client.close()
+    updated = say.pending.get(route.context_id)
+    if reason == "max_output_tokens":
+        assert updated.mode == "zone" and updated.intent.time == "07:30"
+    else:
+        assert updated is initial
+        llm.structured_response.assert_awaited_once()
+    assert not await scheduler.list_reminders(5)

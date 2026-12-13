@@ -30,6 +30,7 @@ from pakko.llm.client import (
     LLMUsage,
     ModelResponseError,
     OpenAIResponsesClient,
+    StructuredOutputLimit,
     WebSearchUnavailable,
 )
 from pakko.llm.context import (
@@ -177,6 +178,21 @@ class PreparedAnswer:
 _QUANTITY = re.compile(r"(?<!\w)[+-]?\d+(?:[.,]\d+)?(?!\w)")
 
 
+def _restore_initial_case(decision: TaskDecision, text: str, current_turn: int) -> TaskDecision:
+    # A model may decapitalize a sentence when extracting a span. Recover
+    # only a literal, unquoted match. The full privacy checks still follow.
+    parameters = []
+    for item in decision.parameters:
+        phrase = item.text.strip()
+        if item.turn == current_turn and phrase and not contains_public_search_span(text, phrase):
+            initial = phrase[0].swapcase()
+            candidate = initial + phrase[1:]
+            if len(initial) == 1 and contains_public_search_span(text, candidate):
+                item = item.model_copy(update={"text": candidate})
+        parameters.append(item)
+    return decision.model_copy(update={"parameters": parameters})
+
+
 def _remaining_constraint(
     item: PublicSearchParameter, task: TaskDecision, current_turn: int
 ) -> str:
@@ -298,12 +314,29 @@ class AssistantService:
             or budget.output_left < 1500
         ):
             raise RequestLimitError("Reserve input and output for answering")
-        proposal = await self._llm.structured_response(
-            messages,
-            response_model,
-            budget=budget,
-            output_limit=1200,
-        )
+        try:
+            proposal = await self._llm.structured_response(
+                messages,
+                response_model,
+                budget=budget,
+                output_limit=min(2048, budget.output_left - 1024) if pending else 1200,
+            )
+        except StructuredOutputLimit:
+            # Never parse the partial action list. A fresh, field-only extraction
+            # can still advance an existing draft that requires confirmation.
+            detail = await self._recover_draft_field(
+                text, pending, working, control_request, budget
+            )
+            if detail is None:
+                raise
+            logger.info("draft_field_recovered reason=truncated_plan")
+            return ControlInterpretation(
+                actions=[detail],
+                requests=[text],
+                intent="control",
+                answer="",
+                answer_requires_actions=False,
+            )
 
         if isinstance(proposal, ContextualControlInterpretation):
             if pending:
@@ -335,36 +368,51 @@ class AssistantService:
                         raise ModelResponseError("Episode was not offered in this request")
             if (
                 pending
-                and pending.get("tool") == "manage_task"
-                and pending.get("stage") in {"clarify", "zone"}
-                and pending.get("parameters", {}).get("kind") in {"query", "monitor"}
-                and (field := pending.get("requested_field")) in {"time", "timezone"}
-                and not pending.get("requires_confirmation")
-                and working
-                and not working.anchored
-                and control_request is None
                 and proposal.intent == "answer"
                 and not proposal.actions
                 and proposal.task.mode in {"independent", "clarify", "reuse"}
                 and not (proposal.task.tools or proposal.task.memory)
-                and budget.calls_left >= 2
-                and budget.remaining() > 10
-                and budget.output_left >= 1024
-                and budget.input_left >= 4096
-                and len(text) <= 240
-                and unquoted_request(text) == text.strip()
-                and not private_search_source(text)
-                and not protected_literals([text])
             ):
-                # A missed field can only advance an existing preview-bound draft.
-                # Validation, ownership, revision and confirmation remain in Telegram.
-                detail = await self._draft_field(text, field, budget)
+                detail = await self._recover_draft_field(
+                    text, pending, working, control_request, budget
+                )
                 if detail is not None:
                     proposal.intent = "control"
                     proposal.actions = [detail]
                     proposal.requests = [text]
                     proposal.answer = ""
         return proposal
+
+    async def _recover_draft_field(
+        self,
+        text: str,
+        pending: dict[str, Any] | None,
+        working: WorkingContext | None,
+        control_request: str | None,
+        budget: RequestBudget,
+    ) -> PendingInput | None:
+        if (
+            pending
+            and pending.get("tool") == "manage_task"
+            and pending.get("stage") in {"clarify", "zone"}
+            and pending.get("parameters", {}).get("kind") in {"query", "monitor"}
+            and (field := pending.get("requested_field")) in {"time", "timezone"}
+            and not pending.get("requires_confirmation")
+            and working
+            and not working.anchored
+            and control_request is None
+            and budget.calls_left >= 2
+            and budget.remaining() > 10
+            and budget.output_left >= 1024
+            and budget.input_left >= 4096
+            and len(text) <= 240
+            and unquoted_request(text) == text.strip()
+            and not private_search_source(text)
+            and not protected_literals([text])
+        ):
+            # Validation, ownership, revision and confirmation remain in Telegram.
+            return await self._draft_field(text, field, budget)
+        return None
 
     async def _draft_field(
         self, text: str, field: str, budget: RequestBudget
@@ -842,6 +890,7 @@ class AssistantService:
                     ):
                         blocked_reason = "Лимит веб-поиска для этого запроса исчерпан."
                     else:
+                        decision = _restore_initial_case(decision, user_text, len(working.turns))
                         public_payload, date_range = self._public_followup_payload(
                             decision, working, user_text, local_date, zone, protected
                         )
@@ -881,8 +930,10 @@ class AssistantService:
                                 accepted=decision if public_payload is not None else None,
                             )
                             if repaired is not None:
-                                decision = decision.model_copy(
-                                    update={"parameters": repaired.parameters}
+                                decision = _restore_initial_case(
+                                    decision.model_copy(update={"parameters": repaired.parameters}),
+                                    user_text,
+                                    len(working.turns),
                                 )
                                 public_payload, date_range = self._public_followup_payload(
                                     decision, working, user_text, local_date, zone, protected
@@ -1285,11 +1336,12 @@ class AssistantService:
                     )
                     if "shortlist" in requirements:
                         lookup_prompt += (
-                            "\nПодбери варианты с подтверждением всех жёстких условий "
-                            "в конкретной комплектации. Для каждого укажи цену, валюту, "
-                            "важные характеристики и ссылку на предложение. Если карточка "
-                            "не подтверждает цену или условие, проверь другие предложения "
-                            "и не выдавай неподтверждённое за подходящий вариант."
+                            "\nНачни с подходящих вариантов. Один вариант на строку, "
+                            "с подтверждением всех жёстких условий для одной комплектации, "
+                            "ценой и валютой при заданном бюджете, ссылкой на предложение. "
+                            "При нехватке данных ищи дальше. Не перечисляй варианты, "
+                            "прошедшие лишь часть условий. После списка обоснуй выбор, "
+                            "не меняя характеристик из списка."
                         )
                     if "events" in requirements:
                         lookup_prompt += (
@@ -1313,8 +1365,11 @@ class AssistantService:
                         )
                     if "compare_new" in requirements:
                         lookup_prompt += (
-                            "\nПроверь актуальные данные об эталоне сравнения на local_date. "
-                            "Сопоставление с исходной выборкой будет сделано отдельно."
+                            "\nНайди последнюю подтверждённую версию или состояние объекта "
+                            "на дату as_of. Если первым найден более поздний анонс, продолжи "
+                            "поиск по журналам изменений и архивам до этой даты. Приведи "
+                            "подтверждённые характеристики с источниками. Не включай более "
+                            "поздние события. Сравнение будет сделано отдельно."
                         )
                     lookup_payload = (
                         public_payload
@@ -1324,6 +1379,8 @@ class AssistantService:
                             "local_date": local_date.isoformat(),
                         }
                     )
+                    if "compare_new" in requirements and not date_range:
+                        lookup_payload["as_of"] = local_date.isoformat()
                     if date_range:
                         lookup_payload["date_range"] = {"from": start_date, "through": end_date}
                 public_request = json.dumps(lookup_payload, ensure_ascii=False)
@@ -1351,7 +1408,9 @@ class AssistantService:
                                 min(
                                     4096
                                     if date_range
-                                    or requirements.intersection({"overview", "shortlist"})
+                                    or requirements.intersection(
+                                        {"overview", "shortlist", "compare_new"}
+                                    )
                                     else 2048,
                                     budget.output_left // 2
                                     if needs_synthesis
@@ -1501,6 +1560,25 @@ class AssistantService:
                 and not result.artifacts
                 and not incomplete_hosted_analysis
             ):
+                copy_check = None
+                if (
+                    not (
+                        requested_tools
+                        or used_personal_memory
+                        or private_context
+                        or protected
+                        or reply_context
+                        or input_attachments
+                        or blocked_reason
+                    )
+                    and not private_search_source(user_text)
+                    and not private_search_source(result.text)
+                    and not protected_literals([result.text])
+                ):
+                    if standalone_local and "creative" in requirements:
+                        copy_check = "creative"
+                    elif decision and decision.mode == "reuse" and working and not working.turns:
+                        copy_check = "language"
                 result, assessment = await verify_answer(
                     self._settings,
                     self._llm,
@@ -1511,20 +1589,8 @@ class AssistantService:
                     assessment,
                     budget,
                     event_window=date_range if public_answer else None,
-                    short_creative=bool(
-                        standalone_local
-                        and "creative" in requirements
-                        and not (
-                            requested_tools
-                            or used_personal_memory
-                            or private_context
-                            or protected
-                            or reply_context
-                            or input_attachments
-                            or blocked_reason
-                        )
-                        and not private_search_source(user_text)
-                    ),
+                    copy_check=copy_check,
+                    shortlist=public_answer and "shortlist" in requirements,
                 )
             if public_web_attempted and not public_web_completed:
                 assessment.search_executed = True

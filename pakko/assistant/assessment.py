@@ -69,6 +69,10 @@ class DatedDraftReview(DraftReview):
     events: list[EventLine]
 
 
+class ShortlistReview(DraftReview):
+    exclude: list[int]
+
+
 class CreativeEdit(BaseModel):
     model_config = ConfigDict(extra="forbid")
 

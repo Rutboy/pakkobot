@@ -55,6 +55,10 @@ class ModelResponseError(Exception):
     """The provider returned an unusable response status."""
 
 
+class StructuredOutputLimit(ModelResponseError):
+    """The provider exhausted the output budget before completing a structured response."""
+
+
 class StreamInterrupted(ModelResponseError):
     """The connection ended without a terminal Responses API event."""
 
@@ -576,6 +580,8 @@ class OpenAIResponsesClient:
         result = await self._request(
             params, budget, min(output_limit, self._settings.max_output_tokens)
         )
+        if result.status == "incomplete" and result.incomplete_reason == "max_output_tokens":
+            raise StructuredOutputLimit("Structured response exceeded the output limit")
         if result.status != "completed" or not result.text:
             raise ModelResponseError("Structured response did not complete")
         return response_model.model_validate_json(result.text, strict=True)

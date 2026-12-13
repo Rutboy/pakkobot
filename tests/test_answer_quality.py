@@ -669,3 +669,55 @@ async def test_event_review_keeps_explicit_dated_citations_when_extraction_omits
     )
     assert "Открыли зал" in result.text and "Открыли парк" in result.text
     assert "ноябре" not in result.text
+
+
+async def test_shortlist_excludes_conflicting_recommendations_and_unverified_options():
+    cfg = settings()
+    llm = AsyncMock(spec=OpenAIResponsesClient)
+    source_a = Source("a", "https://example.org/a", None, "example.org", datetime.now(UTC))
+    source_b = Source("b", "https://example.org/b", None, "example.org", datetime.now(UTC))
+    query = "Подбери гостиницу до 120 евро, только с завтраком"
+    plan = plan_request(cfg, query, require_search=True)
+    text = (
+        "Оба варианта с завтраком.\n"
+        "- Север — 110 евро, завтрак включён. [(example.org)](https://example.org/a)\n"
+        "- Запад — 105 евро, без завтрака. [(example.org)](https://example.org/b)"
+    )
+    draft = LLMResult(
+        text,
+        LLMUsage(),
+        "test",
+        web_search_used=True,
+        evidence=EvidenceBundle(
+            (source_a, source_b),
+            (Citation("a", 0, 28, 33, "Север"), Citation("b", 0, 97, 102, "Запад")),
+        ),
+    )
+
+    async def review(messages, schema, **options):
+        assert not options.get("require_web_search")
+        assert json.loads(messages[-1]["content"])["draft"][1]["line"] == 2
+        return schema.model_validate(
+            {
+                "issues": [],
+                "preserve": [],
+                "conflicting_sources": False,
+                "exclude": [1, 3],
+            }
+        )
+
+    llm.structured_response.side_effect = review
+    result, report = await verify_answer(
+        cfg,
+        llm,
+        [],
+        query,
+        plan,
+        draft,
+        assess_result(draft, plan),
+        RequestBudget.start(cfg),
+        shortlist=True,
+    )
+    assert result.text == text.splitlines()[1]
+    assert result.evidence.sources == (source_a,) and report.citation_count == 1
+    assert report.revision_accepted

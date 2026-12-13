@@ -574,6 +574,7 @@ async def test_new_comparison_target_uses_only_current_spans_and_private_synthes
     assert web.kwargs["use_web_search"] and not local.kwargs["use_web_search"]
     data = json.loads(web.args[0][-1]["content"])
     assert data["parameters"] == {"topic": ["Heathrow"]}
+    assert data["as_of"] == data["local_date"]
     assert "date_range" not in data and "Выбран объект А" not in str(web.args)
     assert "Выбран объект А" in str(local.args)
 
@@ -949,3 +950,76 @@ async def test_creative_review_preserves_limits_and_ambiguous_sources(settings, 
     )
     assert answer.text == draft and not answer.assessment.revision_accepted
     assert llm.structured_response.await_count == int(reason in {"repeated", "numeric"})
+
+
+async def test_local_followup_proofreading_gets_no_previous_turns_or_request(settings):
+    cfg = settings.model_copy(update={"enable_answer_verification": True})
+    llm = AsyncMock(spec=OpenAIResponsesClient)
+    repo, _, _, assistant, _ = await runtime(cfg, llm)
+    route = await repo.conversation(7, None, None, legacy_private=True)
+    await repo.append_exchange(7, "PRIVATE_SCENE_42", "Сцена на закате", state=TurnState(7))
+    view = await assistant.working_context(route, 7)
+    draft = "На заднем плане нужен сине-розовая задник."
+    llm.create_response.return_value = LLMResult(draft, LLMUsage(), "test")
+
+    async def review(messages, schema, **options):
+        assert json.loads(messages[-1]["content"]) == {"draft": draft}
+        assert not options.get("require_web_search")
+        return schema.model_validate({"original": "сине-розовая", "replacement": "сине-розовый"})
+
+    llm.structured_response.side_effect = review
+    answer = await assistant.prepare_answer(
+        7,
+        "Какие декорации нужны для нашей сцены?",
+        working=view,
+        conversation=route,
+        decision=decision("reuse", "Декорации"),
+        budget=RequestBudget.start(cfg, user_id=7),
+    )
+    assert answer.text == "На заднем плане нужен сине-розовый задник."
+
+
+@pytest.mark.parametrize(
+    "text, safe",
+    [
+        ("Сменим тему. Во сколько закрывается галерея?", True),
+        ("Цитирую «Во сколько закрывается галерея»", False),
+        ("Рассказ. Во сколько закрывается галерея_INTERNAL?", False),
+    ],
+)
+async def test_public_phrase_must_be_recovered_from_literal_source(settings, text, safe):
+    llm = AsyncMock(spec=OpenAIResponsesClient)
+    repo, _, _, assistant, _ = await runtime(settings, llm)
+    route = await repo.conversation(7, None, None, legacy_private=True)
+    view = await assistant.working_context(route, 7)
+    llm.create_response.return_value = LLMResult("Ответ", LLMUsage(), "test", web_search_used=safe)
+
+    async def repair(messages, schema, **options):
+        return schema.model_validate({"parameters": []})
+
+    llm.structured_response.side_effect = repair
+    task = decision(
+        "new_search",
+        "Часы работы",
+        parameters=[
+            {"turn": 0, "kind": "topic", "text": "во сколько закрывается галерея"},
+        ],
+    )
+    result = await assistant.prepare_answer(
+        7,
+        text,
+        working=view,
+        conversation=route,
+        decision=task,
+        budget=RequestBudget.start(settings, user_id=7),
+    )
+    web = [c for c in llm.create_response.await_args_list if c.kwargs["use_web_search"]]
+    assert len(web) == int(safe)
+    if safe:
+        llm.structured_response.assert_not_awaited()
+        assert result.public_search_spans == ("Во сколько закрывается галерея",)
+        assert json.loads(web[0].args[0][-1]["content"])["parameters"]["topic"] == [
+            "Во сколько закрывается галерея"
+        ]
+    else:
+        assert result.public_search_owner is None
