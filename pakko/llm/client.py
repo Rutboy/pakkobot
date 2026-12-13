@@ -242,7 +242,7 @@ class OpenAIResponsesClient:
                 }
             ]
             params["tool_choice"] = policy.value
-            params["include"] = ["web_search_call.action.sources"]
+            params["include"] = ["web_search_call.action.sources", "web_search_call.results"]
 
         budget = budget or RequestBudget.start(self._settings)
         limit = min(

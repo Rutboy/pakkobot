@@ -6,7 +6,7 @@ import pytest
 
 from pakko.config import Settings
 from pakko.llm.client import LLMResult, LLMUsage
-from pakko.llm.evidence import Citation, EvidenceBundle, Source
+from pakko.llm.evidence import Citation, EvidenceBundle, Source, SourceExcerpt
 from pakko.memory.repository import SQLiteMemoryRepository
 from pakko.request import RateLimitError, RequestBudget, RequestLimitError
 from pakko.research import ResearchService
@@ -46,13 +46,20 @@ async def test_research_isolates_workers_and_uses_only_collected_citations(
                 worker_budgets.append(child)
                 child.tools_left -= 1
                 assert "Broadband" in messages[-1]["content"]
+                assert "STUDY_TEXT" not in str(messages)
                 return LLMResult(
                     "Finding",
                     LLMUsage(),
                     "model",
                     web_search_used=True,
-                    evidence=EvidenceBundle((source,), (Citation("local", 0, 0, 7, "Finding"),)),
+                    evidence=EvidenceBundle(
+                        (source,),
+                        (Citation("local", 0, 0, 7, "Finding"),),
+                        excerpts=(SourceExcerpt("local", "STUDY_TEXT"),),
+                    ),
                 )
+            assert "STUDY_TEXT" in messages[-1]["content"]
+            assert "STUDY_TEXT" not in messages[0]["content"]
             return LLMResult(
                 "Coverage is broad. [[S1]] Extra [[S90]] https://unconfirmed.example/page",
                 LLMUsage(),

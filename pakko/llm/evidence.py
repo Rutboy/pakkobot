@@ -1,6 +1,7 @@
+import json
 import re
 from collections import defaultdict
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import Any
 from urllib.parse import quote, unquote_plus, urlsplit, urlunsplit
@@ -112,6 +113,12 @@ class Citation:
 
 
 @dataclass(frozen=True, slots=True)
+class SourceExcerpt:
+    source_id: str
+    text: str = field(repr=False)
+
+
+@dataclass(frozen=True, slots=True)
 class EvidenceBundle:
     sources: tuple[Source, ...] = ()
     citations: tuple[Citation, ...] = ()
@@ -120,6 +127,20 @@ class EvidenceBundle:
     generated_urls: tuple[str, ...] = ()
     invalid_annotations: int = 0
     text_block_count: int = 0
+    excerpts: tuple[SourceExcerpt, ...] = ()
+
+    def source_excerpts(self, byte_limit: int) -> list[dict[str, str]]:
+        """Bound untrusted search snippets independently of generated citation spans."""
+        selected = []
+        links = {s.id: s.url for s in self.sources}
+        for excerpt in self.excerpts:
+            if url := links.get(excerpt.source_id):
+                item = {"url": url, "text": excerpt.text}
+                size = len(json.dumps(item, ensure_ascii=False).encode()) + 2
+                if size <= byte_limit:
+                    selected.append(item)
+                    byte_limit -= size
+        return selected
 
     def with_block_offset(self, preceding_blocks: int) -> "EvidenceBundle":
         return replace(
@@ -489,12 +510,25 @@ def extract_evidence(
                     supplied,
                 )
             )
+    snippets: dict[str, str] = {}
     for item in getattr(response, "output", None) or []:
         if getattr(item, "type", None) != "web_search_call":
             continue
         for entry in getattr(getattr(item, "action", None), "sources", None) or []:
             if (source := get_source(entry)) is not None:
                 consulted[source.url] = source
+        if getattr(item, "status", None) != "completed":
+            continue
+        # Some SDK versions expose results as untyped extra fields.
+        for hit in getattr(item, "results", None) or ():
+            raw_url = hit.get("url") if isinstance(hit, dict) else getattr(hit, "url", None)
+            snippet = hit.get("snippet") if isinstance(hit, dict) else getattr(hit, "snippet", None)
+            url = source_url(raw_url)
+            if not url or not isinstance(snippet, str) or not snippet.strip():
+                continue
+            source = cited.get(_link_key(url))
+            if source and source.id not in snippets and len(snippets) < 8:
+                snippets[source.id] = snippet.strip()[:1200]
 
     raw = "\n".join(original_blocks) or str(getattr(response, "output_text", None) or "")
     text = "\n".join(rendered_blocks) if rendered_blocks else raw
@@ -506,4 +540,5 @@ def extract_evidence(
         tuple(url for url in urls(raw) if _link_key(url) not in cited and url not in supplied),
         invalid,
         len(original_blocks) or int(bool(raw)),
+        tuple(SourceExcerpt(key, value) for key, value in snippets.items()),
     )

@@ -148,6 +148,7 @@ async def grounded(
     context,
     event_window=None,
     shortlist=False,
+    overview=False,
 ):
     """Review inside the private boundary. No tools or model-generated URLs."""
     web = result.web_search_used
@@ -182,6 +183,7 @@ async def grounded(
             budget,
             event_window=event_window,
             shortlist=shortlist,
+            overview=overview,
         )
 
     def fallback():
