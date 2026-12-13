@@ -108,6 +108,7 @@ from pakko.telegram.triggers import (
     strip_bot_addressing,
 )
 from pakko.telegram.voice import voice_duration
+from pakko.tools.calculator import direct_expression
 from pakko.tools.control import (
     SHOW_CAPABILITIES,
     AnswerIntent,
@@ -1293,6 +1294,12 @@ def build_router(
                             operation = ControlPlan(actions=[cached], answer="")
                         elif (
                             (instruction or explains_reply or original_reply is not None)
+                            and not (
+                                settings.enable_exact_tools
+                                and not original_reply
+                                and not active_operation
+                                and direct_expression(user_text)
+                            )
                             and budget.calls_left > 1
                             and budget.remaining() > 5
                         ):

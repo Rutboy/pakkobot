@@ -129,7 +129,8 @@ def build_context(
             pack(
                 "quoted_telegram_reply",
                 reply,
-                limit - attachment_reserve - base + estimate_text_tokens(current),
+                (limit - attachment_reserve - base) // (2 if task_context else 1)
+                + estimate_text_tokens(current),
                 current_request=current,
             )
             or current

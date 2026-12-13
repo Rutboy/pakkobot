@@ -81,7 +81,7 @@ from pakko.search.decision import (
     unquoted_request,
 )
 from pakko.timezones import resolve_timezone
-from pakko.tools.calculator import Computation, direct_calculation
+from pakko.tools.calculator import Computation, direct_calculation, direct_expression
 from pakko.tools.control import (
     CONTROL_ACTIONS,
     CONVERSATIONAL_CONTROL_PROMPT,
@@ -254,12 +254,23 @@ class AssistantService:
             or budget.output_left < 1500
         ):
             raise RequestLimitError("Reserve input and output for answering")
-        return await self._llm.structured_response(
+        proposal = await self._llm.structured_response(
             messages,
             response_model,
             budget=budget,
             output_limit=1200,
         )
+
+        if isinstance(proposal, ContextualControlInterpretation):
+            if pending:
+                # A pending operation may include private labels and reminder contents.
+                # Never copy its model paraphrase into retained task metadata.
+                proposal.task.resolved_request = ""
+            if working and proposal.task.episode and not working.anchored:
+                shown = json.loads(messages[-2]["content"])["episodes"]
+                if not any(item["episode"] == proposal.task.episode for item in shown):
+                    raise ModelResponseError("Episode was not offered in this request")
+        return proposal
 
     async def resolve_control_target(
         self,
@@ -412,12 +423,15 @@ class AssistantService:
         context = loaded_context.context
         timezone = conversation.effective_timezone if conversation else None
         requested_at = datetime.now(UTC)
+        if working is None:
+            decision = None
         if working is not None and (
             stateless
             or context.chat_id != working.history.chat_id
             or working.user_id != budget.user_id
             or context.generation != working.history.generation
             or working.history.last_activity_at != context.last_activity_at
+            or any(t.created_at.isoformat() <= self._memory.message_cutoff() for t in working.focus)
             or (conversation and conversation.private)
             or not allow_working_context
         ):
@@ -427,6 +441,7 @@ class AssistantService:
             and allow_working_context
             and budget.user_id is not None
             and context.messages
+            and not (self._settings.enable_exact_tools and direct_expression(user_text))
             and not (stateless or attachments or reply_context or scheduled_web is not None)
             and budget.calls_left > 1
             and budget.remaining() > 5
@@ -436,6 +451,8 @@ class AssistantService:
                 decision = await self._interpret_answer(user_text, budget, timezone, working)
         new_task = decision is not None and decision.mode in {"independent", "new_search"}
         if working is not None and decision is not None:
+            # Compaction may have advanced while the model was interpreting this turn.
+            working = replace(working, history=context)
             if not new_task:
                 working = await self._memory.select_episode(working, decision.episode)
                 if working is None:
@@ -874,12 +891,17 @@ class AssistantService:
         if working is not None and not new_task:
             focus_ids = tuple(m.id for m in working.focus if m.role == "assistant")
             if prior := working.previous_request:
-                task_context["prior_task"] = prior.state.task
+                if not decision or not decision.resolved_request:
+                    task_context["prior_task"] = prior.state.task
                 task_context["prior_outcome"] = prior.state.outcome
                 task_context["request_time"] = prior.created_at.isoformat()
-                if working.anchored and working.previous_answer:
-                    task_context["reply_request"] = prior.content[:900]
-                    task_context["reply_answer"] = working.previous_answer.content[:1800]
+        if self._settings.enable_exact_tools and budget.calls_left >= 2 and requested_tools:
+            selected_tools = EXACT_TOOLS.select(requested_tools, private=True)
+            if selected_tools:
+                # The next round replays the input and includes function results.
+                overhead = estimate_messages([t.schema() for t in selected_tools]) + 512
+                limit = min(limit, budget.input_left // 2)
+                attachment_reserve += min(limit // 3, overhead)
         context_input = build_context(
             instructions,
             user_text,
@@ -969,6 +991,7 @@ class AssistantService:
                     },
                 ]
                 try:
+                    needs_synthesis = bool(personal_memory or requested_tools or not public_task)
                     reserve = 0 if public_task and budget.calls_left == 1 else 8
                     async with budget.timeout(cap=None if public_task else 10, reserve=reserve):
                         public_evidence = await self._llm.create_response(
@@ -981,7 +1004,12 @@ class AssistantService:
                             if public_payload is not None
                             else web_question,
                             output_limit=(
-                                min(2_048, budget.output_left)
+                                min(
+                                    2_048,
+                                    budget.output_left // 2
+                                    if needs_synthesis
+                                    else budget.output_left,
+                                )
                                 if public_task
                                 else min(768, budget.output_left // 3)
                             ),
@@ -1474,6 +1502,12 @@ class AssistantService:
             phrase, day = period
             payload["period"] = {"text": phrase, "local_date": day.isoformat()}
             return payload, public_search_date_range([period])
+        if "synthesize" in decision.tools and all(
+            item.turn == len(context.turns) for item in decision.parameters
+        ):
+            # A separate lookup can have a different time horizon from the local result.
+            # An explicit period (including one sourced from history) was handled above.
+            return payload, None
         safe_sources = [
             (unquoted_request(source), day)
             for fragments, day in sources

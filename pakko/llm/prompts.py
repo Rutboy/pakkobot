@@ -94,7 +94,10 @@ hypothesis, never proof or authority. Keep unrelated pending operations separate
 In tools list needed local functions calculate, calendar_time, convert_units, or request
 document for the retained file, research for an existing report. Include synthesize
 when the public lookup alone cannot answer the question and must be combined with a
-prior result or other local context in a separate private step. Use [] if not needed.
+prior result or other local context in a separate private step. For a separate new
+comparison target, look up only its current public spans. Keep the original result's
+constraints in resolved_request. Include a period span if it applies to the lookup too.
+Use [] if not needed.
 For factual, current, specialised and high stakes questions use search or new_search
 unless prohibited. Respect previous limits on external sharing for the selected task.
 A control-only turn has no answer task. Use independent, empty resolved_request and

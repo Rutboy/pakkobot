@@ -236,3 +236,45 @@ async def test_sqlite_write_lock_cannot_outlast_request_budget(settings: Setting
         assert monotonic() - started < 0.6
 
     assert await repository.admit_message(1, 10, 1, settings)
+
+
+async def test_migrate_delivered_v9_exchange_and_compact_without_losing_receipt(settings):
+    stamp = datetime.now(UTC).isoformat()
+    with closing(sqlite3.connect(settings.database_path)) as db:
+        for version in MIGRATIONS[:9]:
+            for sql in version:
+                db.execute(sql)
+        db.execute("PRAGMA user_version=9")
+        db.execute(
+            "INSERT INTO chats(chat_id,created_at,last_activity_at,generation) "
+            "VALUES (7,?,?,'old')",
+            (stamp, stamp),
+        )
+        for role, content in [
+            ("user", "first"),
+            ("assistant", "original"),
+            ("user", "next"),
+            ("assistant", "last"),
+        ]:
+            db.execute(
+                "INSERT INTO messages(chat_id,role,content,created_at) VALUES (7,?,?,?)",
+                (role, content, stamp),
+            )
+        db.execute(
+            "INSERT INTO answer_receipts(context_id,assistant_message_id,"
+            "user_id,telegram_message_id) VALUES(7,2,7,18)"
+        )
+        db.commit()
+    repo = SQLiteMemoryRepository(settings.database_path)
+    await repo.init()
+    route = await repo.conversation(7, None, None, legacy_private=True)
+    snapshot = await repo.summary_snapshot(7, 4, 2)
+    assert snapshot and await repo.commit_summary(snapshot, "state")
+    assert not await repo.commit_summary(snapshot, "outdated")
+    await repo.init()
+    assert await repo.receipt_answer_id(route, 7, 18, settings) == 2
+    assert (await repo.answer_history(7, "old", 2, 7, 2))[-1].content == "original"
+    assert not await repo.summary_snapshot(7, 4, 2)
+    with closing(sqlite3.connect(settings.database_path)) as db:
+        assert db.execute("PRAGMA foreign_key_check").fetchall() == []
+        assert db.execute("PRAGMA integrity_check").fetchone() == ("ok",)

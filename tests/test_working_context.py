@@ -78,9 +78,10 @@ async def test_archive_recovery_after_delivery_compaction_restart_and_gap(settin
         ("Только с DDR4.", decision("reuse", first + " DDR4")),
         ("А если увеличить бюджет до 60 тысяч?", decision("reuse", corrected.split(", без")[0])),
         ("Исключи модели с Intel.", decision("reuse", corrected)),
+        ("43 + 89", decision("independent", "")),
         *[
             (f"Составь заголовок о маршруте {i}", decision("independent", f"Маршрут {i}"))
-            for i in range(20)
+            for i in range(1, 20)
         ],
         ("вернись к железке пж, а второй-то чем хорош?", decision("reuse", corrected, episode=4)),
     ]
@@ -111,10 +112,14 @@ async def test_archive_recovery_after_delivery_compaction_restart_and_gap(settin
                 text=text,
             )
             await dp.feed_update(bot, Update(update_id=index, message=msg))
-            assert body in list(session.messages.values())[-1]
+            if index == 5:
+                assert list(session.messages.values())[-1] == "132"
+                assert (await repo.list_messages(7))[-2].state.outcome == "132"
+            else:
+                assert body in list(session.messages.values())[-1]
             await summary.summarize_if_needed(7)
     assert (await repo.status(7)).message_count == 50
-    assert llm.structured_response.await_count == 25
+    assert llm.structured_response.await_count == llm.create_response.await_count == 24
     catalogue = json.loads(llm.structured_response.await_args.args[0][-2]["content"])
     assert any(e["episode"] == 4 and e["task"] == corrected for e in catalogue["episodes"])
     generation = str(llm.create_response.await_args.args[0])

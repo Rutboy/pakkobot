@@ -250,6 +250,7 @@ class OpenAIResponsesClient:
             and self._settings.enable_exact_tools
             and policy == SearchPolicy.DISABLED
             and budget.calls_left >= 2
+            and budget.output_left >= 32
         ):
             return await self._function_response(
                 params, budget, limit, input_limit, user_text, local_tools
@@ -475,14 +476,16 @@ class OpenAIResponsesClient:
         seen_ids: set[str] = set()
         rounds = min(budget.calls_left, 3)
         for step in range(rounds):
-            if step and (step == rounds - 1 or session.calls_left <= 0):
+            if step and (step == rounds - 1 or session.calls_left <= 0 or budget.output_left < 64):
                 params["tool_choice"] = "none"
             items: list[Any] = []
             try:
                 result = await self._request(
                     params,
                     budget,
-                    output_limit,
+                    min(output_limit, budget.output_left // 2)
+                    if params["tool_choice"] != "none"
+                    else output_limit,
                     user_text=user_text,
                     input_limit=input_limit,
                     output_items=items,

@@ -106,7 +106,7 @@ def calculate(expression: str) -> Computation:
         raise ValueError("Invalid or out-of-range calculation") from exc
 
 
-def direct_calculation(text: str) -> str | None:
+def direct_expression(text: str) -> str | None:
     expression = text.strip().removesuffix("?").removesuffix("=").strip()
     if (
         len(expression) > MAX_EXPRESSION
@@ -114,6 +114,13 @@ def direct_calculation(text: str) -> str | None:
         or not re.search(r"[0-9][ \t)]*[+*/^%×÷−-]", expression)
         or DATE.fullmatch(expression)
     ):
+        return None
+    return expression
+
+
+def direct_calculation(text: str) -> str | None:
+    expression = direct_expression(text)
+    if expression is None:
         return None
     try:
         result = calculate(expression)

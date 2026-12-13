@@ -72,6 +72,7 @@ async def test_real_news_dialog_preserves_scope_and_resolves_weekend(
     monkeypatch.setattr(repository, "_now", lambda: now)
     transport_messages = []
     search_calls = []
+    synthesis_calls = []
     routed_requests = []
     first = (
         "Пакко, собери дайджест новостей про ИИ за последние 3 дня. "
@@ -117,12 +118,16 @@ async def test_real_news_dialog_preserves_scope_and_resolves_weekend(
                     {"kind": "period", "turn": period_turn, "text": period},
                 ],
             }
-        if raw in (fourth, fifth):
+        if raw == fourth:
             data["task"]["parameters"].append({"kind": "scope", "turn": 3, "text": "китайские"})
         if raw == fifth:
-            data["task"]["parameters"].append(
-                {"kind": "focus", "turn": 4, "text": "Сравни их с последними моделями OpenAI"}
+            data["task"]["tools"] = ["synthesize"]
+            data["task"]["resolved_request"] = (
+                "Сравнить китайские релизы за выходные с последними моделями OpenAI"
             )
+            data["task"]["parameters"] = [
+                {"kind": "topic", "turn": 4, "text": "последними моделями OpenAI"}
+            ]
         return json.dumps(data, ensure_ascii=False)
 
     def responses(request):
@@ -135,6 +140,9 @@ async def test_real_news_dialog_preserves_scope_and_resolves_weekend(
             raw = messages[-1]["content"]
             routed_requests.append(raw)
             content = interpret(raw, schema)
+        elif not body.get("tools"):
+            synthesis_calls.append(messages)
+            content = "Сравнение выпусков."
         else:
             assert body["tool_choice"] == SearchPolicy.REQUIRED
             assert [tool["type"] for tool in body["tools"]] == ["web_search"]
@@ -147,7 +155,11 @@ async def test_real_news_dialog_preserves_scope_and_resolves_weekend(
                     "action": {"type": "search", "queries": ["AI model release dates"]},
                 }
             )
-            content = "Подтверждённых релизов нет. ANSWER_CANARY_42"
+            content = "Сведения о релизах моделей. ANSWER_CANARY_42"
+            if len(search_calls) == 4:
+                content += " Ранее выбранный вариант А."
+            if len(search_calls) == 5:
+                content += " Дополнительный вариант Б."
             annotations.append(
                 {
                     "type": "url_citation",
@@ -234,9 +246,14 @@ async def test_real_news_dialog_preserves_scope_and_resolves_weekend(
     followup, weekend, china, comparison = [
         json.loads(call[-1]["content"]) for call in search_calls[1:]
     ]
-    assert china["date_range"] == comparison["date_range"] == weekend["date_range"]
-    assert china["parameters"]["scope"] == comparison["parameters"]["scope"] == ["китайские"]
-    assert "OpenAI" in comparison["parameters"]["focus"][-1]
+    assert china["date_range"] == weekend["date_range"]
+    assert china["parameters"]["scope"] == ["китайские"]
+    assert "date_range" not in comparison
+    assert comparison["parameters"] == {"topic": ["последними моделями OpenAI"]}
+    assert len(synthesis_calls) == 1
+    assert "Ранее выбранный вариант А" in str(synthesis_calls)
+    assert "Дополнительный вариант Б" in str(synthesis_calls)
+    assert "Сравнение выпусков" in transport_messages[-1].text
     assert followup["date_range"] == {"from": "2026-12-05", "through": "2026-12-07"}
     assert weekend["date_range"] == {"from": "2026-12-05", "through": "2026-12-06"}
     for payload in (followup, weekend):

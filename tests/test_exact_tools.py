@@ -85,6 +85,8 @@ async def test_responses_replays_reasoning_and_function_output_with_no_hosted_to
         _env_file=None,
     )
     budget = RequestBudget.start(settings)
+    budget.output_left = 1000
+    budget.calls_left = 2
     client = OpenAIResponsesClient(settings)
     requests: list[dict[str, Any]] = []
 
@@ -134,6 +136,7 @@ async def test_responses_replays_reasoning_and_function_output_with_no_hosted_to
         await client.close()
     assert "132" in result.text
     assert len(requests) == 2
+    assert [r["max_output_tokens"] for r in requests] == [500, 500]
     assert all(
         request["store"] is False and "max_tool_calls" not in request for request in requests
     )
