@@ -1211,8 +1211,7 @@ def build_router(
                         leading_only=True,
                     )
                     instruction = direct_instruction(direct_text)
-                    explains_reply = bool(ABOUT_PREVIOUS_REPLY.fullmatch(instruction))
-                    if explains_reply:
+                    if ABOUT_PREVIOUS_REPLY.fullmatch(instruction):
                         instruction = ""
                     active_operation = pending.get(conversation.context_id)
                     if active_operation and (
@@ -1265,8 +1264,7 @@ def build_router(
                         if cached:
                             operation = ControlPlan(actions=[cached], answer="")
                         elif (
-                            (instruction or explains_reply or incoming.reply_id is not None)
-                            and not (
+                            not (
                                 settings.enable_exact_tools
                                 and incoming.reply_id is None
                                 and not active_operation
@@ -1289,7 +1287,11 @@ def build_router(
                                             user_text if working is not None else instruction,
                                             budget,
                                             timezone=conversation.effective_timezone,
-                                            pending=operation_context(active_operation),
+                                            # An empty control span forbids state changes.
+                                            # It must not suppress understanding the task.
+                                            pending=operation_context(active_operation)
+                                            if instruction
+                                            else None,
                                             working=working,
                                             control_request=(
                                                 instruction if instruction != user_text else None

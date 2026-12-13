@@ -758,12 +758,39 @@ async def test_task_uses_local_zone_without_saving_it_and_confirms_by_text(chat)
     assert (job.spec.rule, job.spec.timezone) == ("daily", "Europe/Moscow")
 
 
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Отредактируй без добавлений: «Синий ящик везут в Омск, жёлтый ждёт в Туле».",
+        "Переведи 12 миль в километры с точностью до сотых, используй инструмент.",
+        "Представь встречу двух соседей у домофона.",
+    ],
+)
+async def test_first_information_turn_has_a_task_even_when_control_is_forbidden(chat, text):
+    say, repository, llm, scheduler, _ = chat
+    plan(llm)
+    assert "Ответ" in await say(text, thread=101)
+    llm.structured_response.assert_awaited_once()
+    messages, schema = llm.structured_response.await_args.args
+    assert schema is ContextualControlInterpretation
+    assert messages[-1]["content"] == text
+    assert json.loads(messages[-2]["content"])["control_request"] == ""
+    assert not await scheduler.list_reminders(5)
+    assert await repository.user_preferences(5) == (None, None)
+
+
 async def test_translated_command_does_not_change_timezone(chat):
     say, repository, llm, _, _ = chat
-    plan(llm, {"operation": "set_timezone", "scope": "user", "value": "Москва"})
-    await say("Переведи на английский: «Поставь мой часовой пояс на Москву»")
+    text = "Переведи на английский: «Поставь мой часовой пояс на Москву»"
+    plan(llm, {"operation": "set_timezone", "scope": "user", "value": "Москва"}, requests=[text])
+    assert "Ответ" in await say(text)
     assert await repository.user_preferences(5) == (None, None)
-    llm.structured_response.assert_not_awaited()
+    llm.structured_response.assert_awaited_once()
+    assert (
+        json.loads(llm.structured_response.await_args.args[0][-2]["content"])["control_request"]
+        == ""
+    )
+    assert not llm.create_response.await_args.kwargs["use_web_search"]
 
 
 async def test_opt_in_and_clear_memory_require_text_confirmation(chat):
@@ -1252,9 +1279,14 @@ async def test_quoted_task_is_ignored_by_the_schedule_route(chat, quote):
         ),
     )
     example = quote.format("напомни через 15 минут проверить почту")
-    await say(f"В инструкции есть пример {example}. Перескажи этот пример.")
+    assert "Ответ" in await say(f"В инструкции есть пример {example}. Перескажи этот пример.")
     assert not await scheduler.list_reminders(5)
-    llm.structured_response.assert_not_awaited()
+    llm.structured_response.assert_awaited_once()
+    assert (
+        json.loads(llm.structured_response.await_args.args[0][-2]["content"])["control_request"]
+        == ""
+    )
+    assert not llm.create_response.await_args.kwargs["use_web_search"]
 
 
 async def test_natural_stop_cancels_the_active_answer_without_waiting_for_its_slot(chat):

@@ -1,3 +1,4 @@
+import json
 from datetime import UTC, datetime, timedelta
 from sqlite3 import OperationalError
 from unittest.mock import AsyncMock, patch
@@ -414,7 +415,9 @@ async def test_task_selection_handles_direct_text_but_skips_translation(
     )
 
     def extract(messages, model, **kwargs):
-        assert messages[-1]["content"] == normalized
+        assert messages[-1]["content"] == (normalized if rule else text)
+        if not rule:
+            assert json.loads(messages[-2]["content"])["control_request"] == ""
         return model.model_validate(
             {
                 "actions": [
@@ -426,9 +429,9 @@ async def test_task_selection_handles_direct_text_but_skips_translation(
                         "condition": "",
                         "target": "",
                         "timezone": "",
-                        "rule": rule,
+                        "rule": rule or "once",
                         "date": "tomorrow" if rule == "once" else "",
-                        "time": value,
+                        "time": value or "16:00",
                         "weekday": 0 if rule == "weekly" else None,
                         "relative_minutes": None,
                         "missing": "",
@@ -473,7 +476,9 @@ async def test_task_selection_handles_direct_text_but_skips_translation(
     jobs = await ReminderService(settings, repository).list_reminders(5)
     if not rule:
         assert not jobs
-        llm.structured_response.assert_not_awaited()
+        llm.structured_response.assert_awaited_once()
+        llm.create_response.assert_awaited_once()
+        assert not llm.create_response.await_args.kwargs["use_web_search"]
         return
     (job,) = jobs
     assert (job.spec.rule, job.spec.local_start.strftime("%H:%M")) == (rule, value)
