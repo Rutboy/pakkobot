@@ -145,3 +145,16 @@ async def test_context_runner_records_real_arguments_and_deliveries_without_netw
     assert [t["input_kind"] for t in turns] == ["topic_root"] * 3
     assert turns[1]["parent_turn"] == 1
     assert turns[1]["routing"]["previous_answer"] == "Экспериментальный ответ"
+    assert all(t["checks"]["contextual_decision"] for t in turns)
+
+
+def test_new_independent_dialogues_do_not_reuse_prior_turns():
+    original = {
+        t["text"]
+        for split in ("critical", "blind", "dev", "holdout")
+        for case in load_dataset(DATASETS[split])
+        for t in case["turns"]
+    }
+    fresh = load_dataset(DATASETS["fresh"])
+    assert len(fresh) >= 3
+    assert original.isdisjoint(t["text"] for case in fresh for t in case["turns"])

@@ -20,6 +20,7 @@ from dotenv import dotenv_values
 from evals.conversational import EvalLedger, ObservedClient, TelegramTransport, matches, snapshot
 from evals.run import BenchmarkSettings
 from pakko.assistant import AssistantService
+from pakko.assistant.assessment import DatedDraftReview
 from pakko.control import PendingOperationManager
 from pakko.llm.prompts import PROMPT_REVISION
 from pakko.memory import MemoryService, SQLiteMemoryRepository
@@ -28,11 +29,12 @@ from pakko.scheduling import ReminderService
 from pakko.summarization import SummarizationService
 from pakko.telegram.handlers import build_router
 from pakko.telegram.triggers import normalize_message
-from pakko.tools.control import ContextualControlInterpretation
+from pakko.tools.calculator import direct_expression
+from pakko.tools.control import ContextualControlInterpretation, PublicSearchSelection
 
 DATASETS = {
     split: Path(__file__).with_name(f"context-{split}.jsonl")
-    for split in ("dev", "holdout", "critical", "blind")
+    for split in ("dev", "holdout", "critical", "blind", "fresh")
 }
 FIXTURE_TIME = datetime(2026, 12, 7, 12, tzinfo=UTC)
 
@@ -53,6 +55,8 @@ class ContextClient(ObservedClient):
         self.usage = ledger.report
         self.routing = None
         self.web_calls = 0
+        self.repairs = []
+        self.events = []
 
     async def structured_response(self, *args, **kwargs):
         if args[1] is ContextualControlInterpretation:
@@ -60,6 +64,10 @@ class ContextClient(ObservedClient):
         result = await super().structured_response(*args, **kwargs)
         if hasattr(result, "task"):
             self.decisions.append(result.task.model_dump())
+        if isinstance(result, PublicSearchSelection):
+            self.repairs.append(result.model_dump())
+        if isinstance(result, DatedDraftReview):
+            self.events.append([event.model_dump() for event in result.events])
         return result
 
     async def _create_with_retries(self, params, *args, **kwargs):
@@ -235,6 +243,8 @@ async def run_case(
         session.messages.clear()
         client.routing = None
         client.web_calls = 0
+        client.events.clear()
+        client.repairs.clear()
         client.search_results.clear()
         client.web_inputs.clear()
         client.queries.clear()
@@ -310,6 +320,10 @@ async def run_case(
         if "operation" in turn:
             del checks["state_unchanged"]
             checks.update(operation_checks(turn["operation"], state, actual))
+        elif not direct_expression(turn["text"]):
+            checks["contextual_decision"] = client.routing is not None and bool(client.decisions)
+        if target:
+            checks["linked_reply"] = parent_turn == (index - 1 if target is True else target)
         if "function" in turn:
             checks["function_called"] = any(f["name"] == turn["function"] for f in client.functions)
         if turn.get("after_compaction"):
@@ -325,6 +339,8 @@ async def run_case(
                 "parent_turn": parent_turn,
                 "routing": client.routing,
                 "web_calls": client.web_calls,
+                "event_reviews": client.events.copy(),
+                "parameter_repairs": client.repairs.copy(),
                 "decisions": client.decisions.copy(),
                 "functions": client.functions.copy(),
                 "state": actual[1],
@@ -357,6 +373,7 @@ async def run_live(cases: list[dict], key: str, limit: float, *, topic: bool = F
             "pakko.assistant.service",
             "pakko.memory.service",
             "pakko.telegram.handlers",
+            "pakko.telegram.tasks",
         ):
             stack.enter_context(patch(f"{module}.datetime", BenchmarkClock))
         stack.enter_context(patch.object(SQLiteMemoryRepository, "_now", return_value=FIXTURE_TIME))
