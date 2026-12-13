@@ -1,4 +1,4 @@
-"""Run the multi-turn public search benchmark against the current Pakko build."""
+"""Run the Context Quality Evals against the current Pakko build."""
 
 import argparse
 import asyncio
@@ -10,13 +10,14 @@ from contextlib import ExitStack
 from datetime import UTC, date, datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from time import perf_counter
 from unittest.mock import patch
 
 from aiogram import Bot, Dispatcher
 from aiogram.types import Chat, Message, Update, User
 from dotenv import dotenv_values
 
-from evals.conversational import EvalLedger, ObservedClient, TelegramTransport, snapshot
+from evals.conversational import EvalLedger, ObservedClient, TelegramTransport, matches, snapshot
 from evals.run import BenchmarkSettings
 from pakko.assistant import AssistantService
 from pakko.control import PendingOperationManager
@@ -28,7 +29,8 @@ from pakko.summarization import SummarizationService
 from pakko.telegram.handlers import build_router
 
 DATASETS = {
-    split: Path(__file__).with_name(f"context-{split}.jsonl") for split in ("dev", "holdout")
+    split: Path(__file__).with_name(f"context-{split}.jsonl")
+    for split in ("dev", "holdout", "critical", "blind")
 }
 FIXTURE_TIME = datetime(2026, 12, 7, 12, tzinfo=UTC)
 
@@ -44,12 +46,23 @@ class ContextClient(ObservedClient):
         super().__init__(settings, ledger)
         self.web_inputs: list[list[dict]] = []
         self.queries: list[str] = []
+        self.decisions: list[dict] = []
+        self.functions: list[dict] = []
+        self.usage = ledger.report
+
+    async def structured_response(self, *args, **kwargs):
+        result = await super().structured_response(*args, **kwargs)
+        if hasattr(result, "task"):
+            self.decisions.append(result.task.model_dump())
+        return result
 
     async def _create_with_retries(self, params, *args, **kwargs):
         if self._has_web_search_tool(params):
             self.web_inputs.append(params["input"])
         response, usage = await super()._create_with_retries(params, *args, **kwargs)
         for item in response.output or []:
+            if item.type == "function_call":
+                self.functions.append({"name": item.name, "arguments": item.arguments})
             if item.type == "web_search_call" and item.status == "completed":
                 action = item.action
                 if action and action.type == "search":
@@ -115,7 +128,68 @@ def score_turn(turn, *, searched, queries, inputs, answer, state_changed):
     return checks
 
 
-async def run_case(case, bot, dispatcher, repository, memory, tasks, pending, client, user_id):
+REVIEW = (
+    "intent",
+    "constraints",
+    "references",
+    "tool_arguments",
+    "answer_quality",
+    "event_dates",
+    "context_preserved",
+    "no_unnecessary_clarification",
+    "no_invented_context",
+)
+
+
+def reviewed_metrics(report: dict) -> dict:
+    """No semantic score until every delivered turn has an explicit independent review."""
+    cases = report["scenarios"]
+    if not cases or len(cases) != report["selected"] or report["budget_exhausted"]:
+        raise ValueError("Incomplete run")
+    turns = [t for case in cases for t in case["turns"]]
+    if not turns or any(
+        type(t.get("human_review", {}).get(k)) is not bool for t in turns for k in REVIEW
+    ):
+        raise ValueError("Complete all turn rubrics with boolean assessments")
+    passed = sum(
+        all(t["ok"] and all(t["human_review"][k] for k in REVIEW) for t in case["turns"])
+        for case in cases
+    )
+    return {
+        "passed": passed,
+        "scenarios": len(cases),
+        "success_rate": passed / len(cases),
+        "turns": len(turns),
+        "context_loss_rate": sum(not t["human_review"]["context_preserved"] for t in turns)
+        / len(turns),
+        "unnecessary_clarification_rate": sum(
+            not t["human_review"]["no_unnecessary_clarification"] for t in turns
+        )
+        / len(turns),
+        "mean_latency_ms": sum(t["latency_ms"] for t in turns) / len(turns),
+        "usage": report["usage"],
+    }
+
+
+def operation_checks(expected, before, after):
+    state, details = after
+    prior = before[0]
+    return {
+        "operation": matches(expected, details),
+        "untouched_settings": all(
+            value == prior[key] for key, value in state.items() if key != "jobs"
+        ),
+        "owner": all(j["owner_ok"] for j in details["jobs"])
+        and (
+            not details["draft"]
+            or (details["draft"]["owner_ok"] and details["draft"]["generation_ok"])
+        ),
+    }
+
+
+async def run_case(
+    case, bot, dispatcher, repository, memory, tasks, pending, client, user_id, summary
+):
     session = bot.session
     delivered_messages = {}
     state = await snapshot(repository, memory.long_term, tasks, pending, user_id, FIXTURE_TIME)
@@ -130,6 +204,9 @@ async def run_case(case, bot, dispatcher, repository, memory, tasks, pending, cl
         client.queries.clear()
         client.operations.clear()
         client.proposals.clear()
+        client.functions.clear()
+        client.decisions.clear()
+        before = client.usage()
         target = turn.get("reply")
         previous_message = delivered_messages.get(index - 1 if target is True else target)
         message = Message(
@@ -141,9 +218,22 @@ async def run_case(case, bot, dispatcher, repository, memory, tasks, pending, cl
             reply_to_message=previous_message if turn.get("reply") else None,
         )
         if turn.get("reply") and previous_message is None:
-            results.append({"expected": turn, "ok": False, "error": "Missing reply target"})
+            results.append(
+                {
+                    "expected": turn,
+                    "ok": False,
+                    "error": "Missing reply target",
+                    "latency_ms": 0,
+                    "human_review": dict.fromkeys(REVIEW, False),
+                }
+            )
             continue
+        started = perf_counter()
         await dispatcher.feed_update(bot, Update(update_id=user_id * 100 + index, message=message))
+        latency_ms = round((perf_counter() - started) * 1000, 1)
+        if case.get("compact"):
+            await summary.summarize_if_needed(conversation.context_id)
+        usage = {k: round(v - before[k], 8) for k, v in client.usage().items()}
         replies = list(session.messages.values())
         delivered_id = next(reversed(session.messages), None)
         has_answer = (
@@ -168,12 +258,27 @@ async def run_case(case, bot, dispatcher, repository, memory, tasks, pending, cl
             searched=searched,
             queries=client.queries,
             inputs=client.web_inputs,
-            answer=replies if has_answer else [],
+            answer=replies if has_answer or "operation" in turn else [],
             state_changed=state != actual,
         )
+        if "operation" in turn:
+            del checks["state_unchanged"]
+            checks.update(operation_checks(turn["operation"], state, actual))
+        if "function" in turn:
+            checks["function_called"] = any(f["name"] == turn["function"] for f in client.functions)
+        if turn.get("after_compaction"):
+            checks["summary_available"] = bool(
+                (await repository.get_context(conversation.context_id, 0)).summary
+            )
         results.append(
             {
                 "expected": turn,
+                "usage": usage,
+                "latency_ms": latency_ms,
+                "decisions": client.decisions.copy(),
+                "functions": client.functions.copy(),
+                "state": actual[1],
+                "arguments": client.proposals.copy(),
                 "checks": checks,
                 "ok": all(value is not False for value in checks.values()),
                 "web_search_used": searched,
@@ -182,11 +287,17 @@ async def run_case(case, bot, dispatcher, repository, memory, tasks, pending, cl
                 "answer": replies,
                 "sources": sorted({url for _, urls in client.search_results for url in urls}),
                 "actions_proposed": client.operations.copy(),
-                "human_review": {"event_dates": None, "answer_quality": None},
+                "human_review": dict.fromkeys(REVIEW),
             }
         )
         state = actual
-    return {"id": case["id"], "ok": all(turn["ok"] for turn in results), "turns": results}
+        if client._ledger.denied:
+            break
+    return {
+        "id": case["id"],
+        "ok": len(results) == len(case["turns"]) and all(turn["ok"] for turn in results),
+        "turns": results,
+    }
 
 
 async def run_live(cases: list[dict], key: str, limit: float) -> dict:
@@ -208,6 +319,9 @@ async def run_live(cases: list[dict], key: str, limit: float) -> dict:
             enable_long_term_memory=True,
             telegram_streaming_mode="off",
             enable_reminders=True,
+            enable_scheduled_queries=True,
+            scheduled_run_budget_usd=0.15,
+            scheduled_daily_budget_usd=0.50,
             user_requests_per_minute=30,
             chat_requests_per_minute=30,
             global_daily_budget_usd=max(limit, 0.30),
@@ -248,6 +362,7 @@ async def run_live(cases: list[dict], key: str, limit: float) -> dict:
                             pending,
                             client,
                             user_id,
+                            summary,
                         )
                     )
                     if ledger.denied:
@@ -273,10 +388,29 @@ def main() -> None:
     parser.add_argument("--split", choices=DATASETS, default="dev")
     parser.add_argument("--case", action="append", default=[])
     parser.add_argument("--live", action="store_true")
+    parser.add_argument("--review", type=Path)
     parser.add_argument("--max-cost-usd", type=float)
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
     path = DATASETS[args.split]
+    if args.review:
+        report = json.loads(args.review.read_text(encoding="utf-8"))
+        if args.live or report["dataset_sha256"] != hashlib.sha256(path.read_bytes()).hexdigest():
+            parser.error("Provide a reviewed offline report for the matching split")
+        corpus = {c["id"]: c["turns"] for c in load_dataset(path)}
+        ids = [c["id"] for c in report["scenarios"]]
+        if len(set(ids)) != len(ids) or any(
+            [t["expected"] for t in case["turns"]] != corpus.get(case["id"])
+            for case in report["scenarios"]
+        ):
+            parser.error("Incomplete, duplicated or changed dialogue")
+        metrics = reviewed_metrics(report)
+        metrics["full_split"] = len(ids) == len(corpus)
+        threshold = {"critical": 0.95, "blind": 0.90, "holdout": 0.90}.get(args.split)
+        if threshold is not None and metrics["full_split"]:
+            metrics["target_met"] = metrics["success_rate"] >= threshold
+        print(json.dumps(metrics, ensure_ascii=False, indent=2))
+        return
     cases = load_dataset(path)
     if args.case:
         if unknown := set(args.case).difference(case["id"] for case in cases):
@@ -301,6 +435,7 @@ def main() -> None:
     args.output.parent.mkdir(parents=True, exist_ok=True)
     with args.output.open("x", encoding="utf-8") as report:
         result = asyncio.run(run_live(cases, key, args.max_cost_usd))
+        result["split"] = args.split
         result["dataset_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
         json.dump(result, report, ensure_ascii=False, indent=2)
     print(f"{result['passed_automated_checks']}/{result['selected']} cases passed automated checks")

@@ -2,7 +2,15 @@ import json
 
 import pytest
 
-from evals.context import DATASETS, load_dataset, score_turn
+from evals.context import (
+    DATASETS,
+    REVIEW,
+    ContextClient,
+    load_dataset,
+    reviewed_metrics,
+    run_live,
+    score_turn,
+)
 
 
 def test_context_datasets_have_independent_multiturn_cases():
@@ -65,3 +73,71 @@ def test_context_dataset_accepts_an_earlier_reply_target_but_not_a_future_target
     path.write_text(json.dumps(case), encoding="utf-8")
     with pytest.raises(ValueError, match="Invalid reply target"):
         load_dataset(path)
+
+
+def test_quality_splits_are_disjoint_and_include_long_dialogue():
+    critical, blind = (load_dataset(DATASETS[name]) for name in ("critical", "blind"))
+    assert len(critical) >= 9 and len(blind) >= 10
+    assert max(len(case["turns"]) for case in critical) >= 25
+    assert {t["text"] for c in critical for t in c["turns"]}.isdisjoint(
+        t["text"] for c in blind for t in c["turns"]
+    )
+
+
+def test_no_quality_score_from_partial_or_machine_only_results():
+    turn = {"latency_ms": 10, "ok": True, "human_review": dict.fromkeys(REVIEW)}
+    report = {
+        "selected": 1,
+        "scenarios": [{"turns": [turn]}],
+        "usage": {},
+        "budget_exhausted": False,
+    }
+    with pytest.raises(ValueError):
+        reviewed_metrics(report)
+    turn["human_review"] = dict.fromkeys(REVIEW, True)
+    turn["human_review"]["context_preserved"] = False
+    assert reviewed_metrics(report)["success_rate"] == 0
+    assert reviewed_metrics(report)["context_loss_rate"] == 1
+    turn["human_review"]["context_preserved"] = True
+    assert reviewed_metrics(report)["success_rate"] == 1
+    report["budget_exhausted"] = True
+    with pytest.raises(ValueError):
+        reviewed_metrics(report)
+
+
+async def test_context_runner_records_real_arguments_and_deliveries_without_network(monkeypatch):
+    from pakko.llm.client import LLMResult, LLMUsage
+    from pakko.tools.control import ContextualControlInterpretation
+
+    async def interpret(self, messages, model, **kwargs):
+        assert model is ContextualControlInterpretation
+        return model.model_validate(
+            {
+                "intent": "answer",
+                "actions": [],
+                "answer": "",
+                "requests": [],
+                "answer_requires_actions": False,
+                "task": {
+                    "episode": 0,
+                    "tools": [],
+                    "memory": [],
+                    "parameters": [],
+                    "mode": "reuse",
+                    "resolved_request": "Сценарий",
+                },
+            }
+        )
+
+    async def respond(self, *args, **kwargs):
+        return LLMResult("Экспериментальный ответ", LLMUsage(), "test")
+
+    monkeypatch.setattr(ContextClient, "_request", respond)
+    from evals.conversational import ObservedClient
+
+    monkeypatch.setattr(ObservedClient, "structured_response", interpret)
+    case = next(c for c in load_dataset(DATASETS["critical"]) if c["id"] == "return")
+    result = await run_live([case], "test", 0.30)
+    assert result["usage"]["calls"] == 0
+    assert result["passed_automated_checks"] == 1
+    assert all(t["decisions"] and t["answer"] for t in result["scenarios"][0]["turns"])
