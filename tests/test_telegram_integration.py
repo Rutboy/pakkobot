@@ -52,7 +52,7 @@ from pakko.search.decision import SearchPolicy
 from pakko.summarization import SummarizationService
 from pakko.telegram.handlers import build_router
 from pakko.telegram.triggers import explicit_reply_id, has_direct_text, normalize_message
-from pakko.tools.control import ControlInterpretation
+from pakko.tools.control import ContextualControlInterpretation, ControlInterpretation
 
 
 @pytest.mark.parametrize("delivery", ["plain", "reply", "topic", "topic_reply"])
@@ -341,7 +341,7 @@ def test_telegram_reply_metadata_and_forwarded_content_are_independent():
     )
 
 
-async def test_reply_to_other_message_cannot_open_active_public_task(runtime, caplog):
+async def test_missing_receipt_preserves_current_context_without_importing_reply(runtime, caplog):
     caplog.set_level("INFO", logger="pakko.telegram.handlers")
     bot, dispatcher, llm, repo = runtime
     route = await repo.conversation(1, None, None, legacy_private=True)
@@ -368,13 +368,38 @@ async def test_reply_to_other_message_cannot_open_active_public_task(runtime, ca
         }
     )
     llm.create_response.return_value = LLMResult("Уточните тему.", LLMUsage(), "test")
-    with patch.object(bot.session, "make_request", AsyncMock(return_value=True)):
+    llm.structured_response.return_value = ContextualControlInterpretation.model_validate(
+        dict(
+            actions=[],
+            answer="",
+            intent="answer",
+            requests=[],
+            answer_requires_actions=False,
+            task=dict(
+                episode=0,
+                memory=[],
+                tools=[],
+                mode="reuse",
+                resolved_request="Китайские модели из дайджеста",
+                parameters=[],
+            ),
+        )
+    )
+    delivered = wrong_reply.model_copy(update={"message_id": 201, "text": "Уточните тему."})
+    with patch.object(bot.session, "make_request", AsyncMock(return_value=delivered.as_(bot))):
         await dispatcher.feed_update(bot, update)
     llm.structured_response.assert_awaited_once()
-    assert llm.structured_response.await_args.args[1] is ControlInterpretation
+    inputs, schema = llm.structured_response.await_args.args
+    assert schema is ContextualControlInterpretation
+    route_input = json.loads(inputs[-2]["content"])
+    assert route_input["previous_answer"] == "Дайджест."
+    assert not route_input["reply_targets_previous_answer"]
+    assert route_input["control_request"] == ""
+    assert "OTHER_ANSWER_CANARY" not in repr(inputs)
+    assert "OTHER_ANSWER_CANARY" not in repr(llm.create_response.await_args)
     llm.create_response.assert_awaited_once()
     assert llm.create_response.await_args.kwargs["use_web_search"] is False
-    assert "context_route=fallback reason=missing_receipt" in caplog.text
+    assert "context_route=task reason=resolved" in caplog.text
     assert "OTHER_ANSWER_CANARY" not in caplog.text
 
 

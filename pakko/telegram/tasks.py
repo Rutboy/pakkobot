@@ -395,7 +395,7 @@ class TaskControls:
             message,
             task_ui(lang, label),
             parse_mode=None,
-            reply_markup=ForceReply(),
+            reply_markup=ForceReply() if message.chat.type != "private" else None,
         )
         if self.pending.get(state.context, PendingTask) is state and isinstance(sent, Message):
             self.pending.put(state.context, replace(state, prompt_id=sent.message_id))
@@ -601,16 +601,16 @@ class TaskControls:
             state = None
         instruction = unquoted_request(text)
         if state and state.mode in {"zone", "exact_zone", "natural_zone", "personal_zone"}:
-            is_reply = reply_id is not None and reply_id == state.prompt_id
-            if not is_reply:
-                try:
-                    parse_timezone(instruction)
-                except TaskError:
-                    state = None
+            # A Reply selects a prompt, not the meaning of the user's message.
+            try:
+                parse_timezone(instruction)
+            except TaskError:
+                # The text may start another exact task. Otherwise it falls
+                # through to the shared interpreter with the draft still live.
+                state = None
         if state and state.mode in {"edit", "draft_edit", "clarify"}:
             if (
-                not (reply_id is not None and reply_id == state.prompt_id)
-                and not parse_local_time(text)
+                not parse_local_time(text)
                 and not draft_parameter(text, state.intent)
                 and not REVISE_TEXT.match(text)
             ):

@@ -11,6 +11,7 @@ from aiogram.methods import SendDocument, SendMessage
 from aiogram.types import (
     CallbackQuery,
     Chat,
+    ForceReply,
     ForumTopicCreated,
     InlineKeyboardMarkup,
     Message,
@@ -131,6 +132,7 @@ async def chat(tmp_path, request):
 
             say.press = press
             say.pending = pending
+            say.sent = send
 
             yield say, repository, llm, ReminderService(settings, repository), memory.long_term
 
@@ -307,6 +309,71 @@ async def test_digest_continues_after_unrelated_question_and_free_form_time(chat
     assert job.spec.rule == "daily" and job.spec.timezone == "Europe/Moscow"
     assert job.spec.local_start.hour == 9 and job.spec.content == task()["content"]
     assert say.pending.get(route.context_id) is None
+
+
+def bot_reply(message_id, text):
+    return Message(
+        chat=Chat(id=5, type="private"),
+        date=datetime.now(UTC),
+        message_id=message_id,
+        from_user=User(id=123456, is_bot=True, first_name="Pakko"),
+        text=text,
+    )
+
+
+@pytest.mark.parametrize("thread", [None, 101])
+async def test_task_prompt_does_not_force_private_reply(chat, thread):
+    say, _, llm, _, _ = chat
+    plan(llm, task(time="09:00"))
+    await say("Присылай дайджест новостей об ИИ каждый день в 9 утра", thread=thread)
+    sent = [c.args[0] for c in say.sent.await_args_list if isinstance(c.args[0], SendMessage)]
+    assert sent and not any(isinstance(m.reply_markup, ForceReply) for m in sent)
+
+
+async def test_current_prompt_reply_can_be_a_question_or_natural_timezone(chat):
+    say, repository, llm, scheduler, _ = chat
+    await say("Напомни завтра в 09:00 забрать макет")
+    route = await repository.conversation(5, None, None)
+    state = say.pending.get(route.context_id)
+    prompt = bot_reply(state.prompt_id, "В каком часовом поясе выполнять задачу?")
+    plan(llm)
+    assert await say("Почему листья меняют цвет осенью?", reply_to=prompt) == ["Ответ"]
+    assert say.pending.get(route.context_id) is state
+    assert not await scheduler.list_reminders(5)
+    plan(llm, {"operation": "continue_pending", "field": "timezone", "value": "Europe/Moscow"})
+    await say("Как в Москве.", reply_to=prompt)
+    data = json.loads(llm.structured_response.await_args.args[0][-2]["content"])
+    assert data["pending_operation"]["requested_field"] == "timezone"
+    assert not data["reply_targets_previous_answer"]
+    (saved,) = await scheduler.list_reminders(5)
+    assert saved.spec.timezone == "Europe/Moscow"
+    assert saved.spec.local_start.strftime("%H:%M") == "09:00"
+
+
+async def test_old_reply_after_new_cannot_write_or_select_a_previous_generation(chat):
+    say, repo, llm, scheduler, memory = chat
+    plan(llm)
+    await say("Старое сообщение")
+    old = bot_reply(1001, "UNAVAILABLE_TEXT_981")
+    await say("/new")
+    await say("План выставки в двух залах")
+    plan(
+        llm,
+        {"operation": "set_timezone", "scope": "user", "value": "Europe/Moscow"},
+        requests=["Поставь мне московское время"],
+    )
+    await say("Поставь мне московское время", reply_to=old)
+    assert await repo.user_preferences(5) == (None, None)
+    await say("Напомни через 15 минут забрать макет", reply_to=old)
+    assert not await scheduler.list_reminders(5)
+    assert not await memory.list_records(5)
+    plan(llm)
+    await say("Сделай короче", reply_to=old)
+    inputs, schema = llm.structured_response.await_args.args
+    assert schema is ContextualControlInterpretation
+    assert "UNAVAILABLE_TEXT_981" not in str(inputs)
+    assert "Старое сообщение" not in str(inputs)
+    assert "План выставки в двух залах" in str(inputs)
 
 
 async def test_daily_digest_requires_timezone_and_explicit_confirmation(chat):
@@ -1165,6 +1232,7 @@ async def test_memory_mode_input_accepts_reply_to_its_question(chat):
     await say("Включи долговременную память")
     question = Message(
         chat=Chat(id=5, type="private"),
+        from_user=User(id=123456, is_bot=True, first_name="Pakko"),
         date=datetime.now(UTC),
         message_id=1001,
         text="Как включить память?",

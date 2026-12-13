@@ -34,7 +34,7 @@ from pakko.assistant import AssistantService
 from pakko.assistant.service import PreparedAnswer
 from pakko.capabilities import CAPABILITY_LABELS, visible_capabilities
 from pakko.config import Settings
-from pakko.control import PendingOperationManager, PendingState, PreferenceService
+from pakko.control import PendingOperationManager, PendingState, PreferenceService, pending_decision
 from pakko.files import validated_artifact
 from pakko.llm.client import (
     QUOTA_ERROR_CODES,
@@ -1042,10 +1042,11 @@ def build_router(
         clear_requested = normalized in _DIRECT_CONTEXT_CLEAR or (
             not settings.enable_long_term_memory and normalized in _LEGACY_CONTEXT_CLEAR
         )
-        if len(batch) == 1 and has_direct_text(message) and clear_requested:
+        unbound = len(batch) == 1 and parts[0][1].reply_id is None
+        if unbound and has_direct_text(message) and clear_requested:
             await clear(message)
             return
-        if len(batch) == 1 and has_direct_text(message) and normalized in _DIRECT_STOP:
+        if unbound and has_direct_text(message) and normalized in _DIRECT_STOP:
             await stop_command(message)
             return
         intent = (
@@ -1150,8 +1151,10 @@ def build_router(
                     if not action and incoming.kind == "bot" and incoming.reply is not None
                     else None
                 )
-                context_allowed = incoming.reply_id is None or reply_answer_id is not None
-                if not action and (incoming.kind != "bot" or reply_answer_id is not None):
+                # Never import Telegram's copy of an inaccessible exchange.
+                # Receipt scope is independent of the current conversation.
+                control_allowed = incoming.reply_id is None or reply_answer_id is not None
+                if reply_answer_id is not None:
                     reply_context = (
                         "\n\n".join(filter(None, (reply_context, incoming.context_text))) or None
                     )
@@ -1222,6 +1225,28 @@ def build_router(
                         or pending.get(conversation.context_id) is not active_operation
                     ):
                         active_operation = None
+                    if incoming.reply_id is not None and active_operation is not None:
+                        control_allowed = (
+                            incoming.reply_id == getattr(active_operation, "prompt_id", None)
+                            and incoming.kind == "bot"
+                        )
+                        if control_allowed:
+                            # The pending operation supplies its own target. Keep the
+                            # current focus for an unrelated informational question.
+                            reply_answer_id = None
+                            reply_context = None
+                    if not control_allowed:
+                        if active_operation and pending_decision(instruction):
+                            await control_reply(
+                                message, task_ui(lang, "expired_action"), parse_mode=None
+                            )
+                            return
+                        requested = cached_answer_intent(instruction)
+                        if requested and requested.operation == "sources":
+                            await send_sources(message, None, lang, user_id)
+                            return
+                        instruction = ""
+                        active_operation = None
                     continued = None
                     if instruction and isinstance(active_operation, PreferencePending):
                         continued = await preferences.continue_text(
@@ -1273,13 +1298,19 @@ def build_router(
                             and budget.calls_left > 1
                             and budget.remaining() > 5
                         ):
-                            if context_allowed:
-                                working = await assistant.working_context(
-                                    conversation,
-                                    user_id,
-                                    reply_answer_id=reply_answer_id,
-                                    reply=reply_context,
-                                )
+                            working = await assistant.working_context(
+                                conversation,
+                                user_id,
+                                reply_answer_id=reply_answer_id,
+                                reply=incoming.quote if reply_answer_id is not None else None,
+                            )
+                            if working is None and reply_answer_id is not None:
+                                # The receipt may have expired between the two reads.
+                                reply_context = None
+                                control_allowed = False
+                                instruction = ""
+                                active_operation = None
+                                working = await assistant.working_context(conversation, user_id)
                             try:
                                 async with budget.timeout(cap=12, reserve=5):
                                     proposed = (
@@ -1615,8 +1646,6 @@ def build_router(
                 if research_after is None:
                     if decision is not None:
                         reason = "resolved"
-                    elif not context_allowed:
-                        reason = "missing_receipt" if incoming.kind == "bot" else "unlinked_reply"
                     elif control_unavailable:
                         reason = "interpretation_failed"
                     elif not direct_task_text:
@@ -1648,7 +1677,7 @@ def build_router(
                         progress,
                         repository,
                         batch=batch,
-                        context_allowed=context_allowed,
+                        allow_memory_write=control_allowed,
                         reply_context=reply_context,
                         language=lang,
                         action=action,
@@ -1744,7 +1773,7 @@ async def _process_message(
     repository: SQLiteMemoryRepository,
     *,
     batch: tuple[Message, ...],
-    context_allowed: bool,
+    allow_memory_write: bool,
     reply_context: str | None = None,
     language: str,
     request_instructions: str = "",
@@ -1851,7 +1880,8 @@ async def _process_message(
     if action and (action[0] == "shorter" or "no_search" in action[1].actions):
         prompt_conversation = replace(conversation, search="off")
     verified_private_text = (
-        settings.enable_long_term_memory
+        allow_memory_write
+        and settings.enable_long_term_memory
         and message.chat.type == "private"
         and message.from_user is not None
         and not message.from_user.is_bot
@@ -1876,7 +1906,6 @@ async def _process_message(
             and len(batch) == 1
             and has_direct_text(message)
             and (message.from_user is not None and message.sender_chat is None)
-            and context_allowed
             and strip_bot_addressing(message.text or "", settings.telegram_bot_username)
             == user_text
         ),
