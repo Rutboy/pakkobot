@@ -1,0 +1,211 @@
+"""Protocol replays. The fixtures supply semantics and are not an LLM quality score."""
+
+import json
+from datetime import UTC, datetime, timedelta
+from unittest.mock import AsyncMock
+
+import pytest
+from aiogram import Bot, Dispatcher
+from aiogram.types import Chat, Message, Update, User
+
+from evals.conversational import TelegramTransport
+from pakko.assistant import AssistantService
+from pakko.config import Settings
+from pakko.llm.client import LLMResult, LLMUsage, OpenAIResponsesClient
+from pakko.memory import MemoryService, SQLiteMemoryRepository
+from pakko.memory.repository import DeliveryReceipt, TurnState
+from pakko.request import RequestBudget, RequestSlots
+from pakko.summarization import SummarizationService
+from pakko.telegram.handlers import build_router
+from pakko.tools.control import ContextualControlInterpretation, TaskDecision
+
+
+@pytest.fixture
+def settings(tmp_path):
+    return Settings(
+        _env_file=None,
+        telegram_bot_token="123456:placeholder",
+        openai_api_key="test",
+        database_path=tmp_path / "context.db",
+        enable_answer_verification=False,
+        telegram_streaming_mode="off",
+        user_requests_per_minute=30,
+        chat_requests_per_minute=30,
+        enable_long_term_memory=True,
+    )
+
+
+def decision(mode, request, *, episode=0, tools=(), memory=(), parameters=()):
+    return TaskDecision(
+        mode=mode,
+        resolved_request=request,
+        episode=episode,
+        tools=list(tools),
+        memory=list(memory),
+        parameters=list(parameters),
+    )
+
+
+async def runtime(settings, llm):
+    repo = SQLiteMemoryRepository(settings.database_path)
+    await repo.init()
+    memory = MemoryService(settings, repo)
+    summary = SummarizationService(settings, repo, llm)
+    assistant = AssistantService(settings, memory, llm, summary)
+    dp = Dispatcher()
+    dp.include_router(build_router(settings, assistant, repo, RequestSlots(settings)))
+    return repo, memory, summary, assistant, dp
+
+
+async def test_archive_recovery_after_delivery_compaction_restart_and_gap(settings, monkeypatch):
+    now = datetime.now(UTC)
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now.astimezone(tz)
+
+    for module in ("pakko.memory.service", "pakko.telegram.handlers", "pakko.assistant.service"):
+        monkeypatch.setattr(f"{module}.datetime", Clock)
+    monkeypatch.setattr(SQLiteMemoryRepository, "_now", staticmethod(lambda: now))
+    llm = AsyncMock(spec=OpenAIResponsesClient)
+    repo, _, summary, _, dp = await runtime(settings, llm)
+    session = TelegramTransport()
+    first = "Подбери мини-ПК для домашнего сервера до 50 тысяч рублей."
+    corrected = "Для домашнего сервера, мини-ПК до 60 тысяч рублей, DDR4, без Intel"
+    turns = [
+        (first, decision("independent", first)),
+        ("Только с DDR4.", decision("reuse", first + " DDR4")),
+        ("А если увеличить бюджет до 60 тысяч?", decision("reuse", corrected.split(", без")[0])),
+        ("Исключи модели с Intel.", decision("reuse", corrected)),
+        *[
+            (f"Составь заголовок о маршруте {i}", decision("independent", f"Маршрут {i}"))
+            for i in range(20)
+        ],
+        ("вернись к железке пж, а второй-то чем хорош?", decision("reuse", corrected, episode=4)),
+    ]
+    llm.summarize.return_value = LLMResult("Обсуждалось оборудование.", LLMUsage(), "test")
+    async with Bot("123456:placeholder", session=session) as bot:
+        for index, (text, plan) in enumerate(turns, 1):
+            if index == 25:
+                assert llm.summarize.await_count >= 1
+                now += timedelta(hours=2)
+                repo, _, summary, _, dp = await runtime(settings, llm)
+                await repo.cleanup(settings)
+                assert first not in str((await repo.get_context(7, 12)).messages)
+            llm.structured_response.return_value = ContextualControlInterpretation(
+                intent="answer",
+                answer=text,
+                actions=[],
+                requests=[],
+                answer_requires_actions=False,
+                task=plan,
+            )
+            body = "1. Aster\n2. Flint Z9" if index == 4 else f"Ответ {index}"
+            llm.create_response.return_value = LLMResult(body, LLMUsage(), "test")
+            msg = Message(
+                message_id=index,
+                date=now,
+                chat=Chat(id=7, type="private"),
+                from_user=User(id=7, first_name="Test", is_bot=False),
+                text=text,
+            )
+            await dp.feed_update(bot, Update(update_id=index, message=msg))
+            assert body in list(session.messages.values())[-1]
+            await summary.summarize_if_needed(7)
+    assert (await repo.status(7)).message_count == 50
+    assert llm.structured_response.await_count == 25
+    catalogue = json.loads(llm.structured_response.await_args.args[0][-2]["content"])
+    assert any(e["episode"] == 4 and e["task"] == corrected for e in catalogue["episodes"])
+    generation = str(llm.create_response.await_args.args[0])
+    assert "Flint Z9" in generation and corrected in generation and "Маршрут 19" not in generation
+    assert (await repo.list_messages(7))[-2].state.parent_answer == 8
+    route = await repo.conversation(7, None, None, legacy_private=True)
+    assert await repo.receipt_answer_id(route, 7, 10004, settings) == 8
+    assert await repo.receipt_answer_id(route, 8, 10004, settings) is None
+    await repo.clear_chat(7)
+    assert await repo.receipt_answer_id(route, 7, 10004, settings) is None
+
+
+async def test_scoped_archive_and_stale_selection(settings):
+    llm = AsyncMock(spec=OpenAIResponsesClient)
+    repo, memory, _, assistant, _ = await runtime(settings, llm)
+    route = await repo.conversation(7, 34, 7)
+    for owner, thread in [(7, 34), (8, 34), (7, 35)]:
+        other = await repo.conversation(7, thread, owner)
+        await repo.append_exchange(
+            other.context_id,
+            f"thread {thread} owner {owner}",
+            "answer",
+            receipt=DeliveryReceipt(owner, (123,)),
+        )
+    view = await assistant.working_context(route, 7)
+    assert len(view.episodes) == 1
+    assert await memory.select_episode(view, 2) is None
+    await repo.clear_chat(route.context_id)
+    assert await memory.select_episode(view, 1) is None
+    assert not await repo.append_exchange(
+        route.context_id, "stale", "answer", view.history.generation
+    )
+
+
+async def test_corrected_memory_only_reaches_private_synthesis(settings):
+    llm = AsyncMock(spec=OpenAIResponsesClient)
+    repo, memory, _, assistant, _ = await runtime(settings, llm)
+    route = await repo.conversation(7, None, None, legacy_private=True)
+    await memory.long_term.set_mode(7, "explicit")
+    await memory.long_term.remember(7, "я работаю на Windows")
+    await memory.long_term.remember(7, "я интересуюсь астрономией")
+    view = await assistant.working_context(route, 7)
+    assert "Windows" not in view.routing_data(None, 2000)
+    await memory.long_term.remember(7, "я работаю на Linux")
+    llm.create_response.return_value = LLMResult("ответ", LLMUsage(), "test")
+    plan = decision(
+        "new_search",
+        "Редактор",
+        memory=["platform"],
+        parameters=[{"kind": "topic", "turn": 0, "text": "Krita"}],
+    )
+    answer = await assistant.prepare_answer(
+        7,
+        "Проверь Krita под мою систему",
+        conversation=route,
+        working=view,
+        decision=plan,
+        personal_message_id=1,
+        budget=RequestBudget.start(settings, user_id=7),
+    )
+    web, private = llm.create_response.await_args_list
+    assert web.kwargs["use_web_search"] and "Linux" not in str(web.args)
+    assert not private.kwargs["use_web_search"] and "Linux" in str(private.args)
+    assert "астрономией" not in str(private.args) and "Windows" not in str(private.args)
+    assert answer.used_personal_memory and not await assistant.record_delivery(
+        7, answer, answer.text
+    )
+    await memory.long_term.set_mode(7, "off")
+    assert not await memory.long_term.retrieve(7, "", subjects={"platform"})
+
+
+async def test_selected_tools_and_explicit_ttl(settings, monkeypatch):
+    llm = AsyncMock(spec=OpenAIResponsesClient)
+    repo, memory, _, assistant, _ = await runtime(settings, llm)
+    route = await repo.conversation(7, None, None, legacy_private=True)
+    await repo.append_exchange(7, "Осталось 2 мили", "Верно", state=TurnState(7))
+    view = await assistant.working_context(route, 7)
+    llm.create_response.return_value = LLMResult("3.218688 км", LLMUsage(), "test")
+    await assistant.prepare_answer(
+        7,
+        "а по-нашему?",
+        conversation=route,
+        working=view,
+        decision=decision("reuse", "2 мили в километрах", tools=["convert_units"]),
+        budget=RequestBudget.start(settings, user_id=7),
+    )
+    assert [t.name for t in llm.create_response.await_args.kwargs["local_tools"]] == [
+        "convert_units"
+    ]
+    assert not (await memory.load_context_with_status(7, 0)).context.messages
+    now = datetime.now(UTC) + timedelta(minutes=11)
+    monkeypatch.setattr(repo, "_now", lambda: now)
+    await repo.cleanup(settings.model_copy(update={"context_ttl_seconds": 600}))
+    assert not await repo.is_current(7, view.history.generation)

@@ -817,17 +817,22 @@ class SQLiteMemoryRepository:
                        UNION ALL
                        SELECT prior.id, a.depth + 1 FROM answers a
                        JOIN messages u ON u.id = a.id - 1 AND u.chat_id = :chat AND u.role = 'user'
-                       JOIN messages prior ON prior.id = COALESCE(u.public_search_parent, (
+                       JOIN messages prior ON prior.id = COALESCE(
+                           u.parent_answer, u.public_search_parent, (
                            SELECT id FROM messages WHERE chat_id = :chat AND id < u.id
                            ORDER BY id DESC LIMIT 1
                          ))
                          AND prior.chat_id = :chat AND prior.role = 'assistant' AND prior.id < u.id
                        JOIN messages original ON original.id = prior.id - 1
                          AND original.chat_id = :chat AND original.role = 'user'
-                       WHERE u.public_search_owner = :owner
-                         AND original.public_search_owner = :owner AND original.created_at>:cutoff
-                         AND prior.created_at>:cutoff
-                         AND u.continues_public_search AND a.depth < :limit
+                       WHERE (original.author_id IS NULL OR original.author_id=:owner)
+                         AND original.created_at>:cutoff AND prior.created_at>:cutoff
+                         AND a.depth < :limit AND (
+                            (u.public_search_owner=:owner AND u.continues_public_search
+                             AND original.public_search_owner=:owner)
+                            OR (u.parent_answer IS NOT NULL AND u.author_id=:owner
+                                AND u.public_search_owner IS NULL)
+                         )
                    )
                    SELECT m.id, m.role, m.content, m.created_at, m.public_search_owner,
                           m.continues_public_search, m.public_search_titles, m.public_search_spans,

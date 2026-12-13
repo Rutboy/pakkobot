@@ -140,6 +140,14 @@ async def test_daily_news_requires_confirmation_and_preserves_intent_after_timez
                 ],
                 "answer": "",
                 "intent": "control",
+                "task": {
+                    "mode": "independent",
+                    "episode": 0,
+                    "parameters": [],
+                    "memory": [],
+                    "tools": [],
+                    "resolved_request": "",
+                },
                 "requests": [messages[-1]["content"]],
                 "answer_requires_actions": False,
             }
@@ -430,6 +438,14 @@ async def test_task_selection_handles_direct_text_but_skips_translation(
                 ],
                 "answer": "",
                 "intent": "control",
+                "task": {
+                    "mode": "independent",
+                    "episode": 0,
+                    "parameters": [],
+                    "memory": [],
+                    "tools": [],
+                    "resolved_request": "",
+                },
                 "requests": [messages[-1]["content"]],
                 "answer_requires_actions": False,
             }
@@ -525,6 +541,14 @@ async def test_natural_management_requires_confirmation_before_task_is_changed(t
                 ],
                 "answer": "",
                 "intent": "control",
+                "task": {
+                    "mode": "independent",
+                    "episode": 0,
+                    "parameters": [],
+                    "memory": [],
+                    "tools": [],
+                    "resolved_request": "",
+                },
                 "requests": [messages[-1]["content"]],
                 "answer_requires_actions": False,
             }

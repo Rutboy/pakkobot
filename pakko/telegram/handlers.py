@@ -31,7 +31,7 @@ from pydantic import ValidationError
 
 from pakko.analytics import ProductEvent
 from pakko.assistant import AssistantService
-from pakko.assistant.service import PreparedAnswer, PublicSearchContext
+from pakko.assistant.service import PreparedAnswer
 from pakko.capabilities import CAPABILITY_LABELS, visible_capabilities
 from pakko.config import Settings
 from pakko.control import PendingOperationManager, PendingState, PreferenceService
@@ -42,6 +42,7 @@ from pakko.llm.client import (
     ModelResponseError,
     WebSearchUnavailable,
 )
+from pakko.memory.context import WorkingContext
 from pakko.memory.long_term import LongTermMemory
 from pakko.memory.repository import (
     Conversation,
@@ -77,7 +78,6 @@ from pakko.telegram.control import (
     direct_instruction,
     direct_settings_read,
     grounded_control_request,
-    obvious_information_request,
     operation_refusal,
     original_answer_request,
     supports_control_request,
@@ -117,8 +117,8 @@ from pakko.tools.control import (
     MemoryIntent,
     PendingInput,
     PreferenceIntent,
-    PublicSearchDecision,
     SettingsIntent,
+    TaskDecision,
 )
 from pakko.tools.registry import CAPABILITY_QUESTION, describe_capabilities
 from pakko.tools.scheduling import TaskIntent
@@ -1223,8 +1223,8 @@ def build_router(
                     and not (message.document or message.photo or message.voice)
                 )
                 control_unavailable = False
-                public_context = None
-                public_decision = None
+                working = None
+                decision = None
                 if direct_task_text:
 
                     async def resolve_target(
@@ -1299,7 +1299,7 @@ def build_router(
                             if message.external_reply is None and (
                                 original_reply is None or reply_answer_id is not None
                             ):
-                                public_context = await assistant.public_search_context(
+                                working = await assistant.working_context(
                                     conversation,
                                     user_id,
                                     reply_answer_id=reply_answer_id,
@@ -1309,28 +1309,22 @@ def build_router(
                                 async with budget.timeout(cap=12, reserve=5):
                                     proposed = (
                                         await assistant.interpret_control(
-                                            user_text
-                                            if public_context is not None
-                                            else instruction,
+                                            user_text if working is not None else instruction,
                                             budget,
                                             timezone=conversation.effective_timezone,
                                             pending=operation_context(active_operation),
-                                            public_context=public_context,
+                                            working=working,
                                             control_request=(
                                                 instruction if instruction != user_text else None
                                             ),
                                         )
-                                        if public_context is not None
-                                        or (
-                                            instruction
-                                            and not obvious_information_request(instruction)
-                                        )
+                                        if working is not None or instruction
                                         else None
                                     )
                                 if isinstance(proposed, ContextualControlInterpretation) and (
                                     proposed.intent == "answer" and not proposed.actions
                                 ):
-                                    public_decision = proposed.public_search
+                                    decision = proposed.task
                                 if proposed is not None and proposed.intent != "answer":
                                     candidates = [
                                         (item, clause)
@@ -1344,10 +1338,12 @@ def build_router(
                                         )
                                         and supports_control_request(clause, item)
                                     ]
-                                    if not candidates and isinstance(
-                                        proposed, ContextualControlInterpretation
+                                    if (
+                                        not candidates
+                                        and isinstance(proposed, ContextualControlInterpretation)
+                                        and proposed.task.resolved_request.strip()
                                     ):
-                                        public_decision = proposed.public_search
+                                        decision = proposed.task
                                     if candidates:
                                         actions = [item for item, _ in candidates]
                                         accepted_sources = {
@@ -1654,8 +1650,8 @@ def build_router(
                         language=lang,
                         action=action,
                         request_instructions=capabilities,
-                        public_context=public_context,
-                        public_decision=public_decision,
+                        working=working,
+                        decision=decision,
                     )
         except asyncio.CancelledError:
             if request is None or request.cancelled_at is None:
@@ -1749,8 +1745,8 @@ async def _process_message(
     language: str,
     request_instructions: str = "",
     action: tuple[str, LinkedAnswer] | None = None,
-    public_context: PublicSearchContext | None = None,
-    public_decision: PublicSearchDecision | None = None,
+    working: WorkingContext | None = None,
+    decision: TaskDecision | None = None,
 ) -> None:
     if any(part.photo for part in batch):
         budget.report(Stage.IMAGE)
@@ -1869,15 +1865,15 @@ async def _process_message(
         conversation=prompt_conversation,
         personal_message_id=message.message_id if verified_private_text else None,
         request_instructions=request_instructions,
-        public_context=public_context,
-        public_decision=public_decision,
-        allow_public_search_context=(
+        working=working,
+        decision=decision,
+        allow_working_context=(
             not action
             and len(batch) == 1
             and has_direct_text(message)
             and (message.from_user is not None and message.sender_chat is None)
             and message.external_reply is None
-            and (message.reply_to_message is None or public_context is not None)
+            and (message.reply_to_message is None or working is not None)
             and strip_bot_addressing(message.text or "", settings.telegram_bot_username)
             == user_text
         ),

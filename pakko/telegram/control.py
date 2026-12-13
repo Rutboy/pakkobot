@@ -50,11 +50,6 @@ _READ_ONLY = re.compile(
     r"(?:don't|do not) (?:change|set|switch|delete|reset))\b",
     re.I,
 )
-_INFORMATION_QUESTION = re.compile(
-    r"^(?:что такое|как (?:работа\w*|устроен\w*|реализова\w*)|зачем|"
-    r"how (?:is|are|does)|why|what does|what is (?!my\b|our\b|your\b|the current\b))\b",
-    re.I,
-)
 _INFORMATION_DELIVERABLE = re.compile(
     r"^(?:собери|подготовь|найди|сравни|составь|проверь|расскажи|объясни|"
     r"сделай (?:отч[её]т|обзор)|compile|prepare|find|compare|draft|explain|"
@@ -387,19 +382,6 @@ def direct_settings_read(text: str) -> SettingsIntent | None:
     if _CHAT_SETTINGS_READ.fullmatch(text):
         return SettingsIntent(operation="get_settings", scope="conversation", preference="all")
     return None
-
-
-def obvious_information_request(text: str) -> bool:
-    # Preserve the fast path only for standalone explanatory questions.
-    return bool(
-        _INFORMATION_QUESTION.match(text)
-        and not re.search(
-            r"[,;:\n]|[.!?]\s+\S|"
-            r"\b(?:и|and|also|заодно|пакко|pakko|my|your|our|saved|stored|здесь|сейчас)\b",
-            text,
-            re.I,
-        )
-    )
 
 
 def cached_answer_intent(text: str) -> AnswerIntent | None:

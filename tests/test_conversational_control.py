@@ -156,8 +156,13 @@ def scripted_route(messages, schema, actions, answer, intent=None, requests=None
         "answer_requires_actions": depends,
     }
     if schema is ContextualControlInterpretation:
-        proposed["public_search"] = {
-            "mode": "independent",
+        proposed["task"] = {
+            "episode": 0,
+            "memory": [],
+            "tools": [],
+            "mode": "reuse"
+            if json.loads(messages[-2]["content"])["previous_answer"]
+            else "independent",
             "parameters": [],
             "resolved_request": "",
         }
@@ -277,6 +282,31 @@ async def test_reported_instruction_after_colon_cannot_change_search_setting(cha
     )
     await say(f"На тренинге разбирали такой текст: {excerpt}")
     assert (await repository.conversation(5, None, None)).search == "off"
+
+
+async def test_digest_continues_after_unrelated_question_and_free_form_time(chat):
+    say, repository, llm, scheduler, _ = chat
+    route = await repository.conversation(5, None, None, legacy_private=True)
+    plan(llm, task(time="", timezone="", missing="time"))
+    assert await say("Присылай мне дайджест новостей ИИ каждый день.")
+    draft = say.pending.get(route.context_id)
+    assert draft and draft.intent.missing == "time"
+    plan(llm)
+    assert await say("Объясни, откуда берутся приливы.") == ["Ответ"]
+    assert say.pending.get(route.context_id) is draft
+    plan(llm, {"operation": "continue_pending", "field": "time", "value": "09:00"})
+    assert await say("В девять утра.")
+    assert say.pending.get(route.context_id).mode == "zone"
+    plan(llm, {"operation": "continue_pending", "field": "timezone", "value": "Europe/Moscow"})
+    assert await say("Как в Москве.")
+    preview = say.pending.get(route.context_id)
+    assert preview.mode == "confirm" and preview.spec.local_start.hour == 9
+    assert not await scheduler.list_reminders(5)
+    assert await say("Подтверждаю")
+    (job,) = await scheduler.list_reminders(5)
+    assert job.spec.rule == "daily" and job.spec.timezone == "Europe/Moscow"
+    assert job.spec.local_start.hour == 9 and job.spec.content == task()["content"]
+    assert say.pending.get(route.context_id) is None
 
 
 async def test_daily_digest_requires_timezone_and_explicit_confirmation(chat):
@@ -1119,10 +1149,15 @@ async def test_topic_root_reference_does_not_block_current_text_confirmation(cha
 
 
 @pytest.mark.parametrize("chat", [{"max_llm_calls_per_request": 1}, {}], indirect=True)
-async def test_single_call_budget_preserves_information_requests(chat):
+async def test_single_call_budget_preserves_information_requests(chat, request):
     say, _, llm, _, _ = chat
+    plan(llm)
     await say("How is memory managed in Python?")
-    llm.structured_response.assert_not_awaited()
+    if request.node.callspec.params["chat"].get("max_llm_calls_per_request") == 1:
+        llm.structured_response.assert_not_awaited()
+    else:
+        llm.structured_response.assert_awaited_once()
+        assert llm.structured_response.await_args.args[1] is ContextualControlInterpretation
     llm.create_response.assert_awaited_once()
 
 

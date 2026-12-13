@@ -39,7 +39,12 @@ class FakeMemory:
         )
 
     async def append_exchange(
-        self, chat_id: int, user_text: str, assistant_text: str, generation: str | None = None
+        self,
+        chat_id: int,
+        user_text: str,
+        assistant_text: str,
+        generation: str | None = None,
+        **metadata,
     ) -> bool:
         self.exchanges.append((chat_id, user_text, assistant_text))
         return True
@@ -247,7 +252,10 @@ async def test_public_news_followups_search_with_only_the_same_users_public_cont
                     "actions": [],
                     "requests": [],
                     "answer_requires_actions": False,
-                    "public_search": {
+                    "task": {
+                        "episode": 0,
+                        "memory": [],
+                        "tools": [],
                         "mode": mode,
                         "resolved_request": text,
                         "parameters": [
@@ -354,7 +362,10 @@ async def test_public_search_keeps_original_day_when_delivery_crosses_midnight(
             "actions": [],
             "requests": [],
             "answer_requires_actions": False,
-            "public_search": {
+            "task": {
+                "episode": 0,
+                "memory": [],
+                "tools": [],
                 "resolved_request": "Релизы моделей за исходный период",
                 "mode": "search",
                 "parameters": [
@@ -445,7 +456,14 @@ async def test_public_search_applies_only_grounded_semantic_parameters(
             "requests": [],
             "answer": message,
             "answer_requires_actions": False,
-            "public_search": {"mode": mode, "parameters": parameters, "resolved_request": message},
+            "task": {
+                "episode": 0,
+                "memory": [],
+                "tools": [],
+                "mode": mode,
+                "parameters": parameters,
+                "resolved_request": message,
+            },
         }
     )
     provider.create_response.return_value = make_result("Ответ.", web_search_used=web)
@@ -499,7 +517,14 @@ async def test_local_reuse_does_not_authorize_its_private_terms_for_later_lookup
             intent="answer",
             requests=[],
             answer_requires_actions=False,
-            public_search={"mode": mode, "parameters": parameters, "resolved_request": ""},
+            task={
+                "episode": 0,
+                "memory": [],
+                "tools": [],
+                "mode": mode,
+                "parameters": parameters,
+                "resolved_request": "",
+            },
         )
 
     provider.structured_response.side_effect = [

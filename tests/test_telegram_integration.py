@@ -79,14 +79,35 @@ async def test_real_news_dialog_preserves_scope_and_resolves_weekend(
     )
     second = "А по релизам новых моделей что?"
     third = "Ты чо еблан? За выходные какие релизы были?"
+    fourth = "Только китайские."
+    fifth = "Сравни их с последними моделями OpenAI."
 
     def interpret(raw, schema):
         data = dict(
             actions=[], answer=raw, intent="answer", requests=[], answer_requires_actions=False
         )
-        if raw in (second, third) and schema == "ContextualControlInterpretation":
+        if (
+            raw not in (second, third, fourth, fifth)
+            and schema == "ContextualControlInterpretation"
+        ):
+            data["task"] = {
+                "episode": 0,
+                "memory": [],
+                "tools": [],
+                "mode": "new_search",
+                "resolved_request": raw,
+                "parameters": [
+                    {"kind": "topic", "turn": 0, "text": "ИИ"},
+                    {"kind": "period", "turn": 0, "text": "последние 3 дня"},
+                    {"kind": "detail", "turn": 0, "text": "Только самое главное"},
+                ],
+            }
+        if raw in (second, third, fourth, fifth) and schema == "ContextualControlInterpretation":
             period_turn, period = (0, "последние 3 дня") if raw == second else (2, "За выходные")
-            data["public_search"] = {
+            data["task"] = {
+                "episode": 0,
+                "memory": [],
+                "tools": [],
                 "mode": "search",
                 "resolved_request": raw,
                 "parameters": [
@@ -96,6 +117,12 @@ async def test_real_news_dialog_preserves_scope_and_resolves_weekend(
                     {"kind": "period", "turn": period_turn, "text": period},
                 ],
             }
+        if raw in (fourth, fifth):
+            data["task"]["parameters"].append({"kind": "scope", "turn": 3, "text": "китайские"})
+        if raw == fifth:
+            data["task"]["parameters"].append(
+                {"kind": "focus", "turn": 4, "text": "Сравни их с последними моделями OpenAI"}
+            )
         return json.dumps(data, ensure_ascii=False)
 
     def responses(request):
@@ -189,7 +216,7 @@ async def test_real_news_dialog_preserves_scope_and_resolves_weekend(
             build_router(settings, assistant, repository, RequestSlots(settings))
         )
         with patch.object(bot.session, "make_request", telegram):
-            for index, content in enumerate((first, second, third), 1):
+            for index, content in enumerate((first, second, third, fourth, fifth), 1):
                 update = message_update(index, content, message_id=10 + index)
                 if telegram_reply and index > 1:
                     reply = update.message.model_copy(
@@ -203,8 +230,13 @@ async def test_real_news_dialog_preserves_scope_and_resolves_weekend(
                 assert records[-2].public_search_owner == 1
                 assert "https://example.test/releases" in transport_messages[-1].text
 
-    assert len(search_calls) == 3
-    followup, weekend = [json.loads(call[-1]["content"]) for call in search_calls[1:]]
+    assert len(search_calls) == 5
+    followup, weekend, china, comparison = [
+        json.loads(call[-1]["content"]) for call in search_calls[1:]
+    ]
+    assert china["date_range"] == comparison["date_range"] == weekend["date_range"]
+    assert china["parameters"]["scope"] == comparison["parameters"]["scope"] == ["китайские"]
+    assert "OpenAI" in comparison["parameters"]["focus"][-1]
     assert followup["date_range"] == {"from": "2026-12-05", "through": "2026-12-07"}
     assert weekend["date_range"] == {"from": "2026-12-05", "through": "2026-12-06"}
     for payload in (followup, weekend):
@@ -215,8 +247,8 @@ async def test_real_news_dialog_preserves_scope_and_resolves_weekend(
         }
     assert all("еблан" not in str(call) for call in search_calls)
     assert all("ANSWER_CANARY_42" not in str(call) for call in search_calls)
-    assert len(routed_requests) == 3
-    assert routed_requests[1:] == [second, third]
+    assert len(routed_requests) == 5
+    assert routed_requests[1:] == [second, third, fourth, fifth]
 
 
 async def test_reply_to_other_message_cannot_open_active_public_task(runtime):
@@ -280,13 +312,25 @@ async def test_film_profit_followup_uses_public_title_from_delivered_answer(
         if schema is not ControlInterpretation:
             request = messages[-1]["content"]
             context = json.loads(messages[-2]["content"])
-            if request == question:
+            if request == first.removeprefix("Пакко "):
+                data["task"] = {
+                    "episode": 0,
+                    "memory": [],
+                    "tools": [],
+                    "mode": "new_search",
+                    "resolved_request": request,
+                    "parameters": [{"kind": "topic", "turn": 0, "text": "фильма колобок"}],
+                }
+            elif request == question:
                 # The structured provider resolves the name from the selected answer.
                 # Send the provenance reference through the real application validator.
                 current = context["current_turn"]
                 assert context["public_sources"] == [{"turn": current + 1, "title": title}]
                 assert context["previous_request"] == first.removeprefix("Пакко ")
-                data["public_search"] = {
+                data["task"] = {
+                    "episode": 0,
+                    "memory": [],
+                    "tools": [],
                     "mode": "search",
                     "resolved_request": f"Установить, получил ли прибыль фильм «{title}».",
                     "parameters": [
@@ -295,7 +339,10 @@ async def test_film_profit_followup_uses_public_title_from_delivered_answer(
                     ],
                 }
             else:
-                data["public_search"] = {
+                data["task"] = {
+                    "episode": 0,
+                    "memory": [],
+                    "tools": [],
                     "mode": "independent",
                     "parameters": [],
                     "resolved_request": request,
@@ -306,7 +353,7 @@ async def test_film_profit_followup_uses_public_title_from_delivered_answer(
         budget.begin_call()
         if use_web_search:
             web_inputs.append(messages[-1]["content"])
-        if user_text == first.removeprefix("Пакко "):
+        if "фильма колобок" in user_text:
             return LLMResult(
                 first_answer, LLMUsage(), "test", web_search_used=True, evidence=evidence
             )
@@ -1026,6 +1073,8 @@ async def test_long_answer_over_rich_limit_preserves_every_part_and_citation(run
 
 async def test_reply_does_not_restore_bot_text_from_expired_context(runtime) -> None:
     bot, dispatcher, llm, repository = runtime
+    route = await repository.conversation(1, None, None, legacy_private=True)
+    assert await repository.set_conversation_preference(route, "ttl_seconds", 600)
     with patch.object(repository, "_now", return_value=datetime.now(UTC) - timedelta(hours=2)):
         await repository.append_exchange(
             1,

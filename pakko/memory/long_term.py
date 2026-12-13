@@ -242,7 +242,14 @@ class LongTermMemory:
             )
         return [_record(row) for row in rows]
 
-    async def retrieve(self, user_id: int, query: str) -> list[MemoryRecord]:
+    async def retrieve(
+        self, user_id: int, query: str, *, subjects: set[str] | None = None
+    ) -> list[MemoryRecord]:
+        if subjects is not None:
+            active = await self.list_records(user_id, active_only=True)
+            return [r for r in active if r.subject in subjects][
+                : self.settings.memory_retrieval_max_records
+            ]
         words = topics(query)
         if not words:
             return []

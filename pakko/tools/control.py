@@ -169,14 +169,20 @@ class PublicSearchParameter(Arguments):
     text: str = Field(min_length=1, max_length=160)
 
 
-class PublicSearchDecision(Arguments):
+class TaskDecision(Arguments):
+    episode: int = Field(ge=0)
+    tools: list[
+        Literal["calculate", "calendar_time", "convert_units", "document", "research", "synthesize"]
+    ] = Field(max_length=6)
+    memory: list[str] = Field(max_length=12)
+
     mode: Literal["independent", "new_search", "reuse", "search", "restricted"]
     parameters: list[PublicSearchParameter] = Field(max_length=12)
-    resolved_request: str = Field(max_length=600)
+    resolved_request: str = Field(max_length=1200)
 
 
 class ContextualControlInterpretation(ControlInterpretation):
-    public_search: PublicSearchDecision
+    task: TaskDecision
 
 
 CONTROL_ACTIONS = ToolRegistry(

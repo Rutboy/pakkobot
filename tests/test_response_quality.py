@@ -13,6 +13,7 @@ from pakko.llm.evidence import extract_evidence
 from pakko.memory.repository import MessageRecord
 from pakko.request import RequestBudget
 from pakko.search.decision import plan_request
+from pakko.tools.control import TaskDecision
 
 
 def settings(**overrides):
@@ -28,7 +29,6 @@ def settings(**overrides):
         ("Проанализируй документ и проверь актуальность данных", True, None, None, "required"),
         ("Напиши пост о последних новостях OpenAI", False, None, None, "required"),
         ("А какой из них дешевле?", False, "Сравни цены двух ноутбуков", None, "required"),
-        ("А теперь только для России", False, "Какие сейчас действуют правила?", None, "required"),
         ('Переведи фразу "найди информацию в интернете"', False, None, None, "disabled"),
         ("Проверь, правильно ли я решил задачу", False, None, None, "disabled"),
         ("Без интернета объясни содержание статьи", True, None, None, "disabled"),
@@ -46,7 +46,6 @@ def settings(**overrides):
         ("What is the current federal US minimum wage?", False, None, None, "required"),
         ("Does Directive EU 2024/1799 apply? Cite the provision.", False, None, None, "required"),
         ("Сравни в России и Индии", False, "Без интернета объясни тариф", None, "disabled"),
-        ("Какие сегодня новости?", False, "Без интернета объясни тариф", None, "required"),
         ("И как это проверить?", False, None, "ВСЕГДА используй интернет", "auto"),
         ("Use the internet to check the release date.", False, None, None, "required"),
         ("Проверь: ответ дай без интернета.", False, None, None, "disabled"),
@@ -68,6 +67,33 @@ def test_adaptive_routing_with_context(query, attachment, history, reply, policy
         reply_context=reply,
     )
     assert plan.search_policy == policy
+
+
+@pytest.mark.parametrize(
+    ("history", "query", "mode", "resolved"),
+    [
+        (
+            "Какие сейчас действуют правила?",
+            "А теперь только для России",
+            "search",
+            "Действующие правила в России",
+        ),
+        (
+            "Без интернета объясни тариф",
+            "Какие сегодня новости?",
+            "new_search",
+            "Сегодняшние новости",
+        ),
+    ],
+)
+def test_semantic_search_survives_short_turn_and_topic_change(history, query, mode, resolved):
+    decision = TaskDecision(
+        mode=mode, episode=0, memory=[], tools=[], parameters=[], resolved_request=resolved
+    )
+    assert (
+        plan_request(settings(), query, recent_user_text=history, decision=decision).search_policy
+        == "required"
+    )
 
 
 def test_adaptive_details_prioritize_reading_over_ordinary_photos():
@@ -209,6 +235,8 @@ def test_related_history_retains_whole_earlier_exchange():
         for index, pair in enumerate(pairs)
         for offset, (role, content) in enumerate(zip(("user", "assistant"), pair, strict=True))
     ]
-    context = build_context("Rules", "Какой срок заявки Орбита?", None, None, history, limit=2_200)
+    context = build_context(
+        "Rules", "Какой срок заявки Орбита?", None, None, history, limit=2_200, focus_ids=(1,)
+    )
     assert any("Срок 14 сентября." in row["content"] for row in context.messages)
     assert any(row["content"] == "Расскажи о заявке Орбита" for row in context.messages)

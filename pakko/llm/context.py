@@ -2,7 +2,7 @@ import json
 import logging
 import re
 from collections.abc import Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 from pakko.memory.repository import MessageRecord
@@ -20,7 +20,6 @@ def estimate_text_tokens(text: str) -> int:
 
 
 PROSE = re.compile(r"[\u0400-\u04ffA-Za-z0-9\s,.!?;:—–()«»\-\"/]+")
-TOPIC_WORDS = re.compile(r"[^\W\d_]{4,}|\d{3,}")
 
 
 def estimate_context_tokens(text: str) -> int:
@@ -52,7 +51,11 @@ def exchange_pairs(messages: list[MessageRecord]) -> Iterator[tuple[MessageRecor
     index = 0
     while index + 1 < len(messages):
         user, assistant = messages[index : index + 2]
-        if user.role == "user" and assistant.role == "assistant":
+        if (
+            user.role == "user"
+            and assistant.role == "assistant"
+            and (not user.id or assistant.id == user.id + 1)
+        ):
             yield user, assistant
             index += 2
         else:
@@ -93,6 +96,7 @@ def build_context(
     attachment_reserve: int = 0,
     personal_memory: str | None = None,
     task_context: str | None = None,
+    focus_ids: tuple[int, ...] = (),
 ) -> BudgetedContext:
     estimate = estimate_context_tokens
     if estimate_text_tokens(instructions) + estimate_text_tokens(current) <= (
@@ -144,6 +148,10 @@ def build_context(
     )
     if packed_task:
         remaining -= MESSAGE_OVERHEAD + estimate_text_tokens(packed_task)
+    memory_size = MESSAGE_OVERHEAD + estimate_text_tokens(personal_memory or "")
+    include_memory = personal_memory and memory_size <= remaining
+    if include_memory:
+        remaining -= memory_size
     summary_tokens = 0
     if summary:
         # A long summary can use half of the optional space once history is present.
@@ -156,19 +164,21 @@ def build_context(
 
     pairs = list(enumerate(exchange_pairs(history)))
     selected = []
-    topic = set(TOPIC_WORDS.findall(f"{current} {reply or ''}".casefold()))
-    pairs.sort(
-        key=lambda item: (
-            item[0] == len(pairs) - 1,
-            len(topic.intersection(TOPIC_WORDS.findall(item[1][0].content.casefold()))),
-            item[0],
-        ),
-        reverse=True,
-    )
+    priority = {answer_id: i for i, answer_id in enumerate(focus_ids, 1)}
+    pairs.sort(key=lambda item: (priority.get(item[1][1].id, 0), item[0]), reverse=True)
     for index, pair in pairs:
         size = sum(MESSAGE_OVERHEAD + estimate(message.content) for message in pair)
         if size > remaining:
-            continue
+            if pair[1].id not in priority or remaining < 256:
+                continue
+            # Preserve both roles even if a single long report exceeds the entire window.
+            capacity = remaining - 2 * MESSAGE_OVERHEAD
+            request = _fit(pair[0].content, capacity // 3, estimate)
+            response = _fit(pair[1].content, capacity - estimate(request), estimate)
+            if not request or not response:
+                continue
+            pair = (replace(pair[0], content=request), replace(pair[1], content=response))
+            size = 2 * MESSAGE_OVERHEAD + estimate(request) + estimate(response)
         remaining -= size
         selected.append((index, pair))
     messages.extend(
@@ -178,12 +188,8 @@ def build_context(
     )
     if packed_task:
         messages.append({"role": "user", "content": packed_task})
-    if (
-        personal_memory
-        and (size := MESSAGE_OVERHEAD + estimate_text_tokens(personal_memory)) <= remaining
-    ):
+    if include_memory and personal_memory:
         messages.append({"role": "user", "content": personal_memory})
-        remaining -= size
     estimated_tokens = limit - attachment_reserve - remaining - extra_reserve
     logger.info(
         "context_budget input_limit=%s estimate=%s instructions=%s current=%s reply=%s "

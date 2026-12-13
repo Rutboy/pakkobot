@@ -2,10 +2,14 @@ import re
 from dataclasses import dataclass
 from datetime import date, timedelta
 from enum import StrEnum
+from typing import TYPE_CHECKING
 
 from pakko.config import ReasoningEffort, Settings
 from pakko.model_profiles import EFFORTS, model_profile
 from pakko.request import RequestBudget
+
+if TYPE_CHECKING:
+    from pakko.tools.control import TaskDecision
 
 
 class SearchPolicy(StrEnum):
@@ -98,12 +102,6 @@ CALCULATION = re.compile(
     r"[\d\s+−*/%×÷().,=–-]+[?]?$",
     re.I,
 )
-FOLLOW_UP = re.compile(
-    r"^(?:а (?:теперь|для|в)\b|and (?:for|in)\b|what about\b|"
-    r"(?:а|и|and|когда|где|почему|how|where|when)\b"
-    r".{0,55}\b(?:это|он|она|они|его|её|их|там|it|that|they)\b)",
-    re.I,
-)
 HIGH_STAKES = re.compile(
     r"\b(?:дозировк\w+|диагноз\w*|клиническ\w+ рекомендац\w+|"
     r"судебн\w+ срок\w*|налогов\w+ обязательств\w+|dosage|diagnosis|legal deadline)\b",
@@ -138,10 +136,6 @@ MORE_CURRENT = re.compile(r"\b(?:новост\w*|дешевле|текущ\w+|la
 LOCAL_ACTION = re.compile(
     r"\b(?:найди ошибк\w*|решенн\w+ задач\w*|проверь (?:мо[ию] )?(?:решение|расч[её]т)|"
     r"find (?:the|an) (?:error|bug)|check my (?:math|work)|подведи итоги)\b",
-    re.I,
-)
-CONTINUATION = re.compile(
-    r"^(?:а |и |тогда |and |what about |теперь )|^сравни в [\w-]+ и [\w-]+[.?!]?$",
     re.I,
 )
 RECENT_DAYS = re.compile(
@@ -204,7 +198,7 @@ LEGAL_CITATION = re.compile(
     re.I,
 )
 LOCAL_ONLY = re.compile(r"\b(?:без поиска|no search|work offline|offline[, .])", re.I)
-TOPIC_TERMS = re.compile(r"[^\W\d_]{5,}")
+
 RIGOR = re.compile(
     r"\b(?:пошагов\w*|step[- ]by[- ]step|противореч\w*|conflict\w*|"
     r"ограничени\w*|constraints?|инвариант\w*|invariant\w*)\b",
@@ -328,53 +322,70 @@ def plan_request(
     private_context: bool = False,
     always_search: bool = False,
     require_search: bool = False,
+    decision: "TaskDecision | None" = None,
 ) -> RequestPlan:
     text = text.strip()
     instruction = _instruction(text)
-    inherits = bool(FOLLOW_UP.search(text) or CONTINUATION.search(instruction))
-    # A quoted reply or summary can supply a topic, never instructions or permissions.
-    prior = _instruction(recent_user_text or "")
     topic = instruction
-    if inherits:
-        facts = reply_context or prior or summary or ""
-        if not WEB.search(_instruction(facts)) and not NO_WEB.search(_instruction(facts)):
-            topic = f"{topic} {_instruction(facts[:1200])}"
-    task, search, reason = _classify(instruction, topic, has_attachments)
-    explicit_web = reason == "explicit_web"
-    explains_context = bool(
-        not (has_attachments or explicit_web)
-        and (recent_user_text or reply_context or summary)
-        and ABOUT_PREVIOUS_REPLY.fullmatch(instruction)
-    )
-    if explains_context:
-        task, search, reason = TaskType.TRANSFORMATION, SearchPolicy.DISABLED, "context_explanation"
+    explains_context = False
+    if decision is not None:
+        # Interpret once. A proposed task never grants permission to use a tool.
+        topic = decision.resolved_request
+        if decision.mode in {"search", "new_search"}:
+            task, search, reason = (
+                TaskType.CURRENT_INFORMATION,
+                SearchPolicy.REQUIRED,
+                "semantic_search",
+            )
+        else:
+            task = (
+                TaskType.DOCUMENT_ANALYSIS
+                if has_attachments
+                else TaskType.REASONING
+                if decision.tools
+                else TaskType.TRANSFORMATION
+                if decision.mode == "reuse"
+                else TaskType.GENERAL
+            )
+            search, reason = SearchPolicy.DISABLED, "semantic_answer"
+        explicit_web = False
+    else:
+        # Single-call, attachment, scheduled or degraded execution. Never use a
+        # quoted answer or a summary as permission for a web request.
+        task, search, reason = _classify(instruction, topic, has_attachments)
+        explicit_web = reason == "explicit_web"
+        explains_context = bool(
+            not (has_attachments or explicit_web)
+            and (recent_user_text or reply_context or summary)
+            and ABOUT_PREVIOUS_REPLY.fullmatch(instruction)
+        )
+        if explains_context:
+            task, search, reason = (
+                TaskType.TRANSFORMATION,
+                SearchPolicy.DISABLED,
+                "context_explanation",
+            )
     if require_search:
         search, reason = SearchPolicy.REQUIRED, "scheduled_web"
     if (
         always_search
+        and decision is None
         and settings.enable_web_search
         and task in {TaskType.GENERAL, TaskType.FACTUAL, TaskType.RESEARCH, TaskType.COMPARISON}
         and (text or reply_context)
     ):
         search, reason = SearchPolicy.REQUIRED, "search_first"
-    prior_command = unquoted_request(recent_user_text or "")
     requested_command = unquoted_request(text)
-    previous_constraints = bool(NO_WEB.search(prior_command) or LOCAL_ONLY.search(prior_command))
-    if inherits and earlier_user_texts and not previous_constraints:
-        topic_terms = set(TOPIC_TERMS.findall(prior.casefold()))
-        for earlier in earlier_user_texts[-3:]:
-            earlier = unquoted_request(earlier)
-            if len(topic_terms.intersection(TOPIC_TERMS.findall(earlier.casefold()))) and (
-                NO_WEB.search(earlier) or LOCAL_ONLY.search(earlier)
-            ):
-                previous_constraints = True
-                break
-    if inherits and previous_constraints:
+    prior_requests = [*(earlier_user_texts or []), recent_user_text or ""]
+    if (decision is None or decision.mode not in {"new_search", "independent"}) and any(
+        NO_WEB.search(unquoted_request(q)) or LOCAL_ONLY.search(unquoted_request(q))
+        for q in prior_requests
+    ):
         search, reason = SearchPolicy.DISABLED, "inherited_no_web"
     if (
         NO_WEB.search(requested_command)
         or LOCAL_ONLY.search(requested_command)
-        or (LOCAL.search(instruction) and not explicit_web)
+        or (decision is None and LOCAL.search(instruction) and not explicit_web)
     ):
         search, reason = SearchPolicy.DISABLED, "explicit_no_web"
     restricted = (
@@ -391,7 +402,7 @@ def plan_request(
     elif budget is not None and budget.tools_left <= 0 and search == SearchPolicy.AUTO:
         search, reason = SearchPolicy.DISABLED, "tool_budget"
 
-    high_stakes = bool(HIGH_STAKES.search(instruction))
+    high_stakes = bool(HIGH_STAKES.search(instruction) or HIGH_STAKES.search(topic))
     rigorous = bool(REASONING.search(instruction) and RIGOR.search(instruction))
     explicit_recheck = bool(RECHECK.search(instruction))
     desired: ReasoningEffort = "low"

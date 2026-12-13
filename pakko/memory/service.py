@@ -1,8 +1,9 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 
 from pakko.config import Settings
 from pakko.documents import DocumentSnapshot
+from pakko.memory.context import WorkingContext
 from pakko.memory.long_term import LongTermMemory
 from pakko.memory.repository import (
     AnswerLink,
@@ -68,6 +69,55 @@ class MemoryService:
         return await self._repository.answer_history(
             chat_id, generation, answer_id, user_id, 64, cutoff=self.message_cutoff()
         )
+
+    async def working_context(
+        self,
+        history: ChatContext,
+        user_id: int,
+        *,
+        reply_answer_id: int | None = None,
+        reply: str | None = None,
+        personal: bool = False,
+        search_first: bool = False,
+    ) -> WorkingContext | None:
+        focus: list[MessageRecord] = []
+        episodes = []
+        if history.messages:
+            target = reply_answer_id or history.messages[-1].id
+            focus = await self.answer_history(history.chat_id, history.generation, target, user_id)
+            if reply_answer_id is not None and not focus:
+                return None
+            episodes = await self._repository.episodes(history, user_id, self.message_cutoff())
+        elif reply_answer_id is not None:
+            return None
+        subjects: tuple[str, ...] = ()
+        if personal and self._settings.enable_long_term_memory:
+            subjects = tuple(
+                r.subject for r in await self.long_term.list_records(user_id, active_only=True)
+            )
+        return WorkingContext(
+            user_id,
+            history,
+            tuple(focus),
+            tuple(episodes),
+            reply,
+            reply_answer_id is not None,
+            subjects,
+            search_first,
+        )
+
+    async def select_episode(self, view: WorkingContext, episode: int) -> WorkingContext | None:
+        if not episode or view.anchored:
+            return view
+        if not 1 <= episode <= len(view.episodes):
+            return None
+        selected = view.episodes[episode - 1]
+        records = await self.answer_history(
+            view.history.chat_id, view.history.generation, selected.answer_id, view.user_id
+        )
+        if not records:
+            return None
+        return replace(view, focus=tuple(records), anchored=True)
 
     async def append_exchange(
         self,
