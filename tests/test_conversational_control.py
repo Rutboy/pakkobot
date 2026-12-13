@@ -737,8 +737,14 @@ async def test_task_uses_local_zone_without_saving_it_and_confirms_by_text(chat)
     assert any("часовом поясе" in text for text in await say("Присылай новости ИИ каждый день в 9"))
     plan(llm)
     await say("Что нового в Python?")
-    payload = json.loads(llm.structured_response.await_args.args[0][-2]["content"])
+    routing = next(
+        call
+        for call in reversed(llm.structured_response.await_args_list)
+        if call.args[1] is ContextualControlInterpretation
+    )
+    payload = json.loads(routing.args[0][-2]["content"])
     assert payload["pending_operation"]["stage"] == "zone"
+    assert payload["pending_operation"]["requested_field"] == "timezone"
     assert payload["pending_operation"]["parameters"]["time"] == "09:00"
     assert any("09:00" in text for text in await say("По Москве"))
     assert await repository.user_preferences(5) == (None, None)
@@ -1381,3 +1387,30 @@ async def test_conversational_benchmark(chat, case):
         assert any(isinstance(reply, SendDocument) for reply in replies)
     if expected.get("answer"):
         assert any(isinstance(reply, str) and "Ответ" in reply for reply in replies)
+
+
+async def test_missed_pending_time_is_recovered_only_from_complete_direct_detail(chat):
+    say, repository, llm, scheduler, _ = chat
+    route = await repository.conversation(5, None, None, legacy_private=True)
+    plan(llm, task(time="", timezone="", missing="time"))
+    await say("Присылай мне дайджест новостей ИИ каждый день.")
+    draft = say.pending.get(route.context_id)
+
+    def model(messages, schema, **options):
+        if schema is ContextualControlInterpretation:
+            return scripted_route(messages, schema, [], messages[-1]["content"])
+        assert "дайджест" not in str(messages)
+        assert not options.get("require_web_search")
+        return schema.model_validate({"source": "В девять утра.", "value": "09:00"})
+
+    llm.structured_response.side_effect = model
+    assert await say("Почему у музыкантов в оркестре есть дирижёр?") == ["Ответ"]
+    assert say.pending.get(route.context_id) is draft
+    assert await say("В девять утра. Как работает метроном?") == ["Ответ"]
+    assert say.pending.get(route.context_id) is draft
+    await say("В девять утра.")
+    state = say.pending.get(route.context_id)
+    assert state.mode == "zone" and state.intent.time == "09:00"
+    await say("По Москве")
+    assert say.pending.get(route.context_id).mode == "confirm"
+    assert not await scheduler.list_reminders(5)

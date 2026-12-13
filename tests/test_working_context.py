@@ -11,7 +11,7 @@ from aiogram.types import Chat, Message, Update, User
 from evals.conversational import TelegramTransport
 from pakko.assistant import AssistantService
 from pakko.config import Settings
-from pakko.llm.client import LLMResult, LLMUsage, OpenAIResponsesClient
+from pakko.llm.client import LLMResult, LLMUsage, ModelResponseError, OpenAIResponsesClient
 from pakko.memory import MemoryService, SQLiteMemoryRepository
 from pakko.memory.repository import DeliveryReceipt, TurnState
 from pakko.request import RequestBudget, RequestSlots
@@ -585,8 +585,9 @@ def test_control_schema_requires_explicit_response_requirements():
 
 
 @pytest.mark.parametrize("reply", [False, True])
+@pytest.mark.parametrize("mode", ["reuse", "independent"])
 async def test_relative_reference_keeps_intervening_choice_only_in_same_local_chain(
-    settings, reply
+    settings, reply, mode
 ):
     llm = AsyncMock(spec=OpenAIResponsesClient)
     repo, _, _, assistant, _ = await runtime(settings, llm)
@@ -600,16 +601,22 @@ async def test_relative_reference_keeps_intervening_choice_only_in_same_local_ch
         "Теперь для того, что шло перед ним.",
         working=view,
         conversation=route,
-        decision=decision("reuse", "Слоган для первого", episode=1),
+        decision=decision(mode, "Слоган для первого", episode=1).model_copy(
+            update={"selection": ["Лёд", "Лёд"]} if not reply else {}
+        ),
         budget=RequestBudget.start(settings, user_id=7),
     )
     inputs = str(llm.create_response.await_args.args[0])
     assert ("Снег на крыше" in inputs) == (not reply)
     assert "Лёд, снег, вода" in inputs
+    if not reply:
+        context = json.loads(llm.create_response.await_args.args[0][-2]["content"])["task_context"]
+        assert context["selected_excerpt"] == "Лёд"
     assert answer.state.parent_answer == 2
 
 
 async def test_empty_event_search_never_recycles_a_different_period(settings):
+    settings = settings.model_copy(update={"enable_answer_verification": True})
     llm = AsyncMock(spec=OpenAIResponsesClient)
     repo, _, _, assistant, _ = await runtime(settings, llm)
     await repo.append_exchange(
@@ -642,6 +649,145 @@ async def test_empty_event_search_never_recycles_a_different_period(settings):
         budget=RequestBudget.start(settings, user_id=7),
     )
     assert llm.create_response.await_count == 1
+    llm.structured_response.assert_not_awaited()
     assert "Старые" not in reply.text and "Недатированное" not in reply.text
     assert "не удалось подтвердить" in reply.text and reply.state.parent_answer == 2
     assert reply.public_search_spans == ("за последние три дня",)
+
+
+@pytest.mark.parametrize("valid", [True, False])
+async def test_selected_excerpt_is_local_unique_and_does_not_destroy_the_original(settings, valid):
+    llm = AsyncMock(spec=OpenAIResponsesClient)
+    repo, _, _, assistant, _ = await runtime(settings, llm)
+    route = await repo.conversation(7, None, None, legacy_private=True)
+    full = "1. Катя пошла в кино.\n2. Лена поехала поездом в первый раз."
+    await repo.append_exchange(7, "Два сюжета", full, state=TurnState(7))
+    view = await assistant.working_context(route, 7)
+    llm.create_response.return_value = LLMResult("Ответ", LLMUsage(), "test")
+    task = decision("reuse", "Смени настроение второй истории", episode=1).model_copy(
+        update={
+            "selection": ["Лена поехала", "в первый раз." if valid else "Придуманное окончание"],
+        }
+    )
+    await assistant.prepare_answer(
+        7,
+        "Только второй сделай смешным",
+        working=view,
+        decision=task,
+        conversation=route,
+        budget=RequestBudget.start(settings, user_id=7),
+    )
+    inputs = str(llm.create_response.await_args.args[0])
+    assert "Лена поехала поездом в первый раз." in inputs
+    assert ("Катя пошла" in inputs) == (not valid)
+    assert "Придуманное окончание" not in inputs
+    assert (await repo.list_messages(7))[-1].content == full
+
+
+@pytest.mark.parametrize("permitted", [True, False])
+async def test_no_confirmed_matches_does_not_cancel_lookup_of_new_reference(settings, permitted):
+    llm = AsyncMock(spec=OpenAIResponsesClient)
+    repo, _, _, assistant, _ = await runtime(settings, llm)
+    route = await repo.conversation(7, None, None, legacy_private=True)
+    await repo.append_exchange(
+        7,
+        "За выходные открытия в космосе",
+        "Результатов нет",
+        state=TurnState(7),
+        public_search_owner=7,
+        public_search_spans=("за выходные", "космосе"),
+    )
+    view = await assistant.working_context(route, 7)
+    llm.create_response.return_value = LLMResult("Ответ", LLMUsage(), "test", web_search_used=True)
+    task = decision(
+        "reuse",
+        "Сравни с новыми результатами ESA",
+        parameters=[
+            {"kind": "topic", "turn": 1, "text": "новыми результатами ESA"},
+        ],
+    ).model_copy(update={"requirements": ["compare_new"]})
+    text = "Сравни с новыми результатами ESA"
+    if not permitted:
+        text = "Без интернета. " + text
+    await assistant.prepare_answer(
+        7,
+        text,
+        working=view,
+        decision=task,
+        conversation=route,
+        budget=RequestBudget.start(settings, user_id=7),
+    )
+    if not permitted:
+        assert all(not c.kwargs["use_web_search"] for c in llm.create_response.await_args_list)
+        return
+    web, local = llm.create_response.await_args_list
+    assert web.kwargs["use_web_search"] and not local.kwargs["use_web_search"]
+    assert "космосе" not in str(web.args) and "date_range" not in json.loads(
+        web.args[0][-1]["content"]
+    )
+
+
+@pytest.mark.parametrize("episode", [1, 42])
+async def test_public_turn_reference_never_opens_unoffered_archive(settings, episode):
+    llm = AsyncMock(spec=OpenAIResponsesClient)
+    repo, _, _, assistant, _ = await runtime(settings, llm)
+    for i, span in enumerate(("ИИ", "новым моделям")):
+        await repo.append_exchange(
+            7,
+            span,
+            "Результат",
+            state=TurnState(7, 2 if i else None),
+            public_search_owner=7,
+            public_search_spans=(span,),
+            continues_public_search=bool(i),
+        )
+    route = await repo.conversation(7, None, None, legacy_private=True)
+    view = await assistant.working_context(route, 7)
+    llm.structured_response.return_value = ContextualControlInterpretation(
+        intent="answer",
+        actions=[],
+        answer="",
+        requests=[],
+        answer_requires_actions=False,
+        task=decision(
+            "search",
+            "Модели",
+            episode=episode,
+            parameters=[
+                {"kind": "topic", "turn": 1, "text": "новым моделям"},
+                {"kind": "period", "turn": 2, "text": "за выходные"},
+            ],
+        ),
+    )
+    budget = RequestBudget.start(settings, user_id=7)
+    if episode == 42:
+        with pytest.raises(ModelResponseError):
+            await assistant.interpret_control("А за выходные?", budget, working=view)
+        return
+    result = await assistant.interpret_control("А за выходные?", budget, working=view)
+    assert result.task.episode == 0
+    assert result.task.parameters[0].turn == 1
+
+
+async def test_whole_option_reference_preserves_list_position_for_generation(settings):
+    llm = AsyncMock(spec=OpenAIResponsesClient)
+    repo, _, _, assistant, _ = await runtime(settings, llm)
+    route = await repo.conversation(7, None, None, legacy_private=True)
+    full = "- Ветер\n- Ливень\n- Радуга"
+    await repo.append_exchange(7, "Три названия", full, state=TurnState(7))
+    view = await assistant.working_context(route, 7)
+    llm.create_response.return_value = LLMResult("Ответ", LLMUsage(), "test")
+    task = decision("reuse", "Слоган для второго", episode=1).model_copy(
+        update={"selection": ["- Ливень", "- Ливень"]}
+    )
+    await assistant.prepare_answer(
+        7,
+        "Для среднего — короткий слоган",
+        working=view,
+        decision=task,
+        conversation=route,
+        budget=RequestBudget.start(settings, user_id=7),
+    )
+    inputs = llm.create_response.await_args.args[0]
+    assert [m["content"] for m in inputs if m["role"] == "assistant"] == [full]
+    assert json.loads(inputs[-2]["content"])["task_context"]["selected_excerpt"] == "- Ливень"

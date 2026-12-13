@@ -139,6 +139,11 @@ class PendingInput(Arguments):
     value: Annotated[str, Field(max_length=600)] | ScheduleInput
 
 
+class DraftFieldValue(Arguments):
+    source: str = Field(max_length=240)
+    value: str = Field(max_length=80)
+
+
 class EntityChoice(Arguments):
     id: str = Field(max_length=64)
 
@@ -182,8 +187,13 @@ class TaskDecision(Arguments):
     model_config = ConfigDict(json_schema_extra=_require_task_fields)
 
     requirements: list[
-        Literal["creative", "description", "overview", "events", "compare_new", "official"]
+        Literal[
+            "creative", "description", "overview", "events", "compare_new", "official", "shortlist"
+        ]
     ] = Field(default_factory=list, max_length=6)
+    selection: list[Annotated[str, Field(min_length=1, max_length=160)]] = Field(
+        default_factory=list, max_length=2
+    )
     episode: int = Field(ge=0)
     tools: list[
         Literal["calculate", "calendar_time", "convert_units", "document", "research", "synthesize"]

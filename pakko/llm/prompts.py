@@ -1,5 +1,5 @@
 # ruff: noqa: E501
-PROMPT_REVISION = "working-context-3"
+PROMPT_REVISION = "working-context-4"
 
 CORE_PROMPT = """Ты Pakko / Пакко, дружелюбный помощник по поиску, проверке фактов,
 анализу и повседневным задачам. Отвечай на языке пользователя. Учитывай цель,
@@ -118,15 +118,20 @@ Use requirements only for the current deliverable. Use [] for ordinary requests.
 - description: real object copy limited to supplied or verified properties.
 - overview: a broad survey across independent developments.
 - events: a dated selection of specific events (also set for a time-bounded overview).
-- compare_new: compare a prior result to a NEW reference with an independent time horizon.
-  Select just the new target from the current turn. Do not select the original time period.
+- compare_new: a NEW reference needs an independent current lookup. Always use mode=search
+  and select only the new target verbatim from current_turn. The original set can be empty:
+  verify the reference anyway. Never extend the original set or apply its time window.
+- shortlist: recommend options subject to hard selection criteria such as price or specifications.
 - official: user requires first-party sources. Inherit this for follow-ups on the same task.
+For a request to edit or expand ONE option in the selected answer, return selection as
+two short exact quotes marking the beginning and end of that option, including its whole
+content. Return [] otherwise. Never use these quotes as search parameters.
 Choose task.mode:
 - independent: a different task answerable without searching, with no inherited parameters;
 - new_search: a different task that needs public web sources, with parameters from only the
   current user message;
-- reuse: a continuation answerable from the existing result (e.g. transform, explain a listed
-  item, or compare the known options), without new external facts;
+- reuse: transform or explain existing results without new external facts. Never use
+  reuse for a new comparison reference that requires checking current information;
 - search: the same underlying task needs new public facts, coverage, a different period or a
   freshness check;
 - clarify: a necessary detail is missing. Identify what to ask in resolved_request. Do not

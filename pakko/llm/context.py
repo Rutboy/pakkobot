@@ -95,7 +95,7 @@ def build_context(
     limit: int,
     attachment_reserve: int = 0,
     personal_memory: str | None = None,
-    task_context: str | None = None,
+    task_context: dict[str, str] | None = None,
     focus_ids: tuple[int, ...] = (),
 ) -> BudgetedContext:
     estimate = estimate_context_tokens
@@ -142,13 +142,19 @@ def build_context(
         - (estimate_text_tokens(current) - estimate_text_tokens(original))
     )
     initial_remaining = remaining
-    packed_task = (
-        pack("task_context", task_context, remaining // 2 - MESSAGE_OVERHEAD)
-        if task_context
-        else None
-    )
-    if packed_task:
-        remaining -= MESSAGE_OVERHEAD + estimate_text_tokens(packed_task)
+    packed_task = None
+    if task_context:
+        # Keep a single structured object. A truncated JSON string can lose
+        # the selected target or make metadata appear to be a separate request.
+        available = remaining // 2 - MESSAGE_OVERHEAD
+        fields: dict[str, str] = {}
+        for name, value in task_context.items():
+            candidate = json.dumps({"task_context": {**fields, name: value}}, ensure_ascii=False)
+            if estimate_text_tokens(candidate) <= available:
+                fields[name] = value
+                packed_task = candidate
+        if packed_task:
+            remaining -= MESSAGE_OVERHEAD + estimate_text_tokens(packed_task)
     memory_size = MESSAGE_OVERHEAD + estimate_text_tokens(personal_memory or "")
     include_memory = personal_memory and memory_size <= remaining
     if include_memory:

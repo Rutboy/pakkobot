@@ -129,9 +129,15 @@ logger = logging.getLogger(__name__)
 
 def operation_context(state: PendingState | None) -> dict[str, object] | None:
     if isinstance(state, PendingTask):
+        requested = None
+        if state.mode in {"zone", "exact_zone", "natural_zone", "personal_zone"}:
+            requested = "timezone"
+        elif state.mode == "clarify" and state.intent:
+            requested = state.intent.missing
         return {
             "tool": "manage_task",
             "stage": state.mode,
+            "requested_field": requested,
             "requires_confirmation": state.mode in {"confirm", "delete"},
             "original_request": state.original[:600],
             "parameters": state.intent.model_dump() if state.intent else {},
