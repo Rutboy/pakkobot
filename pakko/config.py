@@ -126,7 +126,7 @@ class Settings(BaseSettings):
         alias="WEB_SEARCH_CONTEXT_SIZE",
     )
 
-    context_ttl_seconds: int = Field(default=600, ge=60, alias="CONTEXT_TTL_SECONDS")
+    context_ttl_seconds: int = Field(default=86_400, ge=60, alias="CONTEXT_TTL_SECONDS")
     max_recent_messages: int = Field(default=12, ge=2, alias="MAX_RECENT_MESSAGES")
     summarize_after_messages: int = Field(default=24, ge=4, alias="SUMMARIZE_AFTER_MESSAGES")
     max_input_file_bytes: int = Field(

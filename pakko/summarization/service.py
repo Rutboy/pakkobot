@@ -2,6 +2,7 @@ import asyncio
 import json
 import logging
 import re
+from datetime import timedelta
 from sqlite3 import Error as SQLiteError
 
 from openai import APIError
@@ -62,12 +63,19 @@ class SummarizationService:
         budget = RequestBudget.start(self._settings, maintenance=True)
         prompt = f"{SAFETY_PROMPT}\n\n{SUMMARY_PROMPT}"
         async with budget.timeout():
+            now = self._repository._now()
             snapshot = await self._repository.summary_snapshot(
                 chat_id,
                 self._settings.summarize_after_messages,
                 self._settings.max_recent_messages,
                 max_message_bytes=self._settings.max_input_tokens,
                 token_threshold=self._settings.summary_token_threshold,
+                cutoff=(
+                    now - timedelta(seconds=self._settings.message_retention_seconds)
+                ).isoformat(),
+                summary_cutoff=(
+                    now - timedelta(seconds=self._settings.summary_retention_seconds)
+                ).isoformat(),
             )
             if not snapshot or not snapshot.messages:
                 return
@@ -81,7 +89,13 @@ class SummarizationService:
             selected: list[MessageRecord] = []
             for turn in exchange_pairs(snapshot.messages):
                 new_entries = [
-                    {"role": message.role, "content": message.content} for message in turn
+                    {
+                        "id": str(message.id),
+                        "at": message.created_at.isoformat(),
+                        "role": message.role,
+                        "content": message.content,
+                    }
+                    for message in turn
                 ]
                 size = sum(
                     estimate_text_tokens(json.dumps(entry, ensure_ascii=False)) + 2

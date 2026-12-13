@@ -1,5 +1,5 @@
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 from pakko.config import Settings
 from pakko.documents import DocumentSnapshot
@@ -11,6 +11,7 @@ from pakko.memory.repository import (
     LinkedAnswer,
     MessageRecord,
     SQLiteMemoryRepository,
+    TurnState,
 )
 
 
@@ -32,7 +33,7 @@ class MemoryService:
         ttl_seconds: int | None = None,
     ) -> LoadedContext:
         limit = 0 if ttl_seconds == 0 else self._settings.max_recent_messages
-        context = await self._repository.get_context(chat_id, limit)
+        context = await self._repository.get_context(chat_id, limit, settings=self._settings)
         if ttl_seconds == 0:
             context.summary = None
             return LoadedContext(context)
@@ -43,21 +44,29 @@ class MemoryService:
             else min(ttl_seconds, self._settings.max_context_ttl_seconds)
         )
         if age_seconds >= ttl:
-            await self._repository.clear_chat(chat_id, context.generation)
+            await self._repository.clear_chat(
+                chat_id, context.generation, idle_before=datetime.now(UTC) - timedelta(seconds=ttl)
+            )
             return LoadedContext(
                 context=await self._repository.get_context(
                     chat_id,
                     self._settings.max_recent_messages,
+                    settings=self._settings,
                 ),
                 reset_due_to_inactivity=True,
             )
         return LoadedContext(context=context)
 
+    def message_cutoff(self) -> str:
+        return (
+            datetime.now(UTC) - timedelta(seconds=self._settings.message_retention_seconds)
+        ).isoformat()
+
     async def answer_history(
         self, chat_id: int, generation: str, answer_id: int, user_id: int
     ) -> list[MessageRecord]:
         return await self._repository.answer_history(
-            chat_id, generation, answer_id, user_id, self._settings.max_recent_messages
+            chat_id, generation, answer_id, user_id, 64, cutoff=self.message_cutoff()
         )
 
     async def append_exchange(
@@ -77,6 +86,7 @@ class MemoryService:
         public_search_titles: tuple[str, ...] = (),
         public_search_parent: int | None = None,
         public_search_spans: tuple[str, ...] | None = None,
+        state: TurnState | None = None,
     ) -> bool:
         return await self._repository.append_exchange(
             chat_id,
@@ -93,6 +103,7 @@ class MemoryService:
             public_search_titles=public_search_titles,
             public_search_parent=public_search_parent,
             public_search_spans=public_search_spans,
+            state=state,
         )
 
     async def latest_document(

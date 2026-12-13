@@ -6,7 +6,7 @@ from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, tzinfo
 from sqlite3 import Error as SQLiteError
 from time import perf_counter
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from openai import APIError
 from pydantic import ValidationError
@@ -74,7 +74,6 @@ from pakko.search.decision import (
     supported_effort,
     unquoted_request,
 )
-from pakko.summarization.service import SummarizationService
 from pakko.timezones import resolve_timezone
 from pakko.tools.calculator import Computation, direct_calculation
 from pakko.tools.control import (
@@ -87,6 +86,9 @@ from pakko.tools.control import (
 )
 from pakko.tools.registry import tools_for_question
 from pakko.tools.scheduling import MonitorObservation, task_extraction_prompt
+
+if TYPE_CHECKING:
+    from pakko.summarization.service import SummarizationService
 
 logger = logging.getLogger(__name__)
 DATA_ANALYSIS_INTENT = re.compile(
@@ -190,7 +192,7 @@ class AssistantService:
         settings: Settings,
         memory: MemoryService,
         llm: OpenAIResponsesClient,
-        summarization: SummarizationService,
+        summarization: "SummarizationService",
     ) -> None:
         self._settings = settings
         self._memory = memory

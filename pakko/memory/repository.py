@@ -248,7 +248,35 @@ MIGRATIONS = (
         "ALTER TABLE messages ADD COLUMN public_search_parent INTEGER",
         "ALTER TABLE messages ADD COLUMN public_search_spans TEXT",
     ),
+    (
+        "ALTER TABLE messages ADD COLUMN compacted INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE messages ADD COLUMN author_id INTEGER",
+        "ALTER TABLE messages ADD COLUMN parent_answer INTEGER "
+        "REFERENCES messages(id) ON DELETE SET NULL",
+        "ALTER TABLE messages ADD COLUMN task TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE messages ADD COLUMN outcome TEXT NOT NULL DEFAULT ''",
+        "CREATE INDEX messages_active ON messages(chat_id, compacted, id)",
+        "CREATE INDEX messages_parent ON messages(parent_answer)",
+    ),
 )
+
+
+@dataclass(frozen=True, slots=True)
+class TurnState:
+    author_id: int | None = None
+    parent_answer: int | None = None
+    task: str = ""
+    outcome: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class Episode:
+    answer_id: int
+    request: str
+    answer: str
+    state: TurnState
+    at: str
+    public: str
 
 
 @dataclass(slots=True)
@@ -261,6 +289,7 @@ class MessageRecord:
     continues_public_search: bool = False
     public_search_titles: tuple[str, ...] = ()
     public_search_spans: tuple[str, ...] | None = None
+    state: TurnState = TurnState()
 
 
 @dataclass(slots=True)
@@ -674,23 +703,34 @@ class SQLiteMemoryRepository:
             (chat_id, uuid4().hex, now, now),
         )
 
-    async def get_context(self, chat_id: int, recent_limit: int) -> ChatContext:
+    async def get_context(
+        self, chat_id: int, recent_limit: int, *, settings: Settings | None = None
+    ) -> ChatContext:
         async with self._transaction(write=False) as db:
-            context = await self._read_context(db, chat_id, recent_limit)
+            context = await self._read_context(db, chat_id, recent_limit, settings)
             if context is not None:
                 return context
         async with self._transaction() as db:
             await self._ensure_chat(db, chat_id, self._now().isoformat())
-            context = await self._read_context(db, chat_id, recent_limit)
+            context = await self._read_context(db, chat_id, recent_limit, settings)
             if context is None:
                 raise RuntimeError("SQLite context missing after insert")
             return context
 
     async def _read_context(
-        self, db: aiosqlite.Connection, chat_id: int, limit: int
+        self, db: aiosqlite.Connection, chat_id: int, limit: int, settings: Settings | None
     ) -> ChatContext | None:
+        now = self._now()
+        cutoff = (
+            (now - timedelta(seconds=settings.message_retention_seconds)).isoformat()
+            if settings
+            else ""
+        )
+
         rows = await db.execute_fetchall(
-            "SELECT summary, last_activity_at, generation FROM chats WHERE chat_id = ?", (chat_id,)
+            "SELECT summary, summary_updated_at, last_activity_at, generation "
+            "FROM chats WHERE chat_id = ?",
+            (chat_id,),
         )
         chat = next(iter(rows), None)
         if chat is None:
@@ -698,15 +738,25 @@ class SQLiteMemoryRepository:
         messages = list(
             await db.execute_fetchall(
                 """SELECT id, role, content, created_at, public_search_owner,
-                          continues_public_search, public_search_titles, public_search_spans
+                          continues_public_search, public_search_titles, public_search_spans,
+                          author_id,parent_answer,task,outcome
                    FROM messages
-               WHERE chat_id = ? ORDER BY id DESC LIMIT ?""",
-                (chat_id, limit),
+               WHERE chat_id = ? AND compacted=0 AND created_at > ? ORDER BY id DESC LIMIT ?""",
+                (chat_id, cutoff, limit),
             )
         )
+        summary = chat["summary"]
+        if (
+            settings
+            and summary
+            and chat["summary_updated_at"]
+            and self._parse_dt(chat["summary_updated_at"])
+            <= now - timedelta(seconds=settings.summary_retention_seconds)
+        ):
+            summary = None
         return ChatContext(
             chat_id,
-            chat["summary"],
+            summary,
             self._parse_dt(chat["last_activity_at"]),
             [self._message(row) for row in reversed(messages)],
             chat["generation"],
@@ -715,8 +765,43 @@ class SQLiteMemoryRepository:
     async def list_messages(self, chat_id: int) -> list[MessageRecord]:
         return (await self.get_context(chat_id, -1)).messages
 
+    async def episodes(self, history: ChatContext, user_id: int, cutoff: str) -> list[Episode]:
+        """Read bounded excerpts, including compacted exchanges, under the same generation."""
+        async with self._connection() as db:
+            rows = await db.execute_fetchall(
+                """SELECT a.id, substr(u.content,1,240), substr(a.content,1,160),
+                          u.author_id, u.parent_answer, u.task, u.outcome, u.created_at,
+                          CASE WHEN u.public_search_owner = ? THEN
+                            COALESCE(u.public_search_spans,substr(u.content,1,1200)) ELSE '' END
+                   FROM messages u JOIN messages a ON a.id=u.id+1 AND a.chat_id=u.chat_id
+                   JOIN chats c ON c.chat_id=u.chat_id
+                   WHERE u.chat_id=? AND c.generation=? AND u.role='user' AND a.role='assistant'
+                     AND u.created_at>? AND a.created_at>? AND a.id<=?
+                     AND (u.author_id IS NULL OR u.author_id=?)
+                   ORDER BY a.id""",
+                (
+                    user_id,
+                    history.chat_id,
+                    history.generation,
+                    cutoff,
+                    cutoff,
+                    history.messages[-1].id if history.messages else 0,
+                    user_id,
+                ),
+            )
+        return [
+            Episode(row[0], row[1], row[2], TurnState(*row[3:7]), row[7], row[8]) for row in rows
+        ]
+
     async def answer_history(
-        self, chat_id: int, generation: str, answer_id: int, user_id: int, limit: int
+        self,
+        chat_id: int,
+        generation: str,
+        answer_id: int,
+        user_id: int,
+        limit: int,
+        *,
+        cutoff: str = "",
     ) -> list[MessageRecord]:
         # append_exchange inserts consecutive user and assistant rows in one transaction.
         # Stop the public lineage at an unmarked turn or another initiator.
@@ -725,7 +810,10 @@ class SQLiteMemoryRepository:
                 """WITH RECURSIVE answers(id, depth) AS (
                        SELECT m.id, 1 FROM messages m JOIN chats c ON c.chat_id = m.chat_id
                        WHERE m.chat_id = :chat AND c.generation = :generation
-                         AND m.id = :answer AND m.role = 'assistant'
+                         AND m.id = :answer AND m.role = 'assistant' AND m.created_at>:cutoff
+                         AND EXISTS (SELECT 1 FROM messages q WHERE q.id=m.id-1
+                           AND q.role='user' AND q.chat_id=:chat AND q.created_at>:cutoff
+                           AND (q.author_id IS NULL OR q.author_id=:owner))
                        UNION ALL
                        SELECT prior.id, a.depth + 1 FROM answers a
                        JOIN messages u ON u.id = a.id - 1 AND u.chat_id = :chat AND u.role = 'user'
@@ -737,11 +825,13 @@ class SQLiteMemoryRepository:
                        JOIN messages original ON original.id = prior.id - 1
                          AND original.chat_id = :chat AND original.role = 'user'
                        WHERE u.public_search_owner = :owner
-                         AND original.public_search_owner = :owner
+                         AND original.public_search_owner = :owner AND original.created_at>:cutoff
+                         AND prior.created_at>:cutoff
                          AND u.continues_public_search AND a.depth < :limit
                    )
                    SELECT m.id, m.role, m.content, m.created_at, m.public_search_owner,
-                          m.continues_public_search, m.public_search_titles, m.public_search_spans
+                          m.continues_public_search, m.public_search_titles, m.public_search_spans,
+                          m.author_id,m.parent_answer,m.task,m.outcome
                    FROM answers a JOIN messages m ON m.chat_id = :chat
                      AND (m.id = a.id OR (m.id = a.id - 1 AND m.role = 'user'))
                    ORDER BY m.id""",
@@ -749,6 +839,7 @@ class SQLiteMemoryRepository:
                     chat=chat_id,
                     generation=generation,
                     answer=answer_id,
+                    cutoff=cutoff,
                     owner=user_id,
                     limit=limit,
                 ),
@@ -772,6 +863,7 @@ class SQLiteMemoryRepository:
         public_search_titles: tuple[str, ...] = (),
         public_search_parent: int | None = None,
         public_search_spans: tuple[str, ...] | None = None,
+        state: TurnState | None = None,
     ) -> bool:
         now = self._now().isoformat()
         async with self._transaction() as db:
@@ -784,11 +876,22 @@ class SQLiteMemoryRepository:
             )
             if cursor.rowcount != 1:
                 return False
+            state = state or TurnState()
+            author = receipt.user_id if receipt else link.user_id if link else state.author_id
+            parent = state.parent_answer
+            if parent is not None and not await db.execute_fetchall(
+                """SELECT 1 FROM messages a JOIN messages u ON u.id=a.id-1 AND u.chat_id=a.chat_id
+                   WHERE a.id=? AND a.chat_id=? AND a.role='assistant' AND u.role='user'
+                   AND (u.author_id IS NULL OR u.author_id=?)""",
+                (parent, chat_id, author),
+            ):
+                parent = None
             user = await db.execute(
                 """INSERT INTO messages(chat_id, role, content, created_at,
                                         public_search_owner, continues_public_search,
-                                        public_search_parent, public_search_spans)
-                   VALUES (?, 'user', ?, ?, ?, ?, ?, ?)""",
+                                        public_search_parent, public_search_spans,
+                                        author_id, parent_answer, task, outcome)
+                   VALUES (?, 'user', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     chat_id,
                     user_text,
@@ -799,6 +902,10 @@ class SQLiteMemoryRepository:
                     json.dumps(public_search_spans, ensure_ascii=False)
                     if public_search_spans is not None
                     else None,
+                    author,
+                    parent,
+                    state.task,
+                    state.outcome,
                 ),
             )
             if memory_source is not None:
@@ -1097,25 +1204,30 @@ class SQLiteMemoryRepository:
         *,
         max_message_bytes: int = 272_000,
         token_threshold: int | None = None,
+        cutoff: str = "",
+        summary_cutoff: str = "",
     ) -> SummarySnapshot | None:
         async with self._transaction(write=False) as db:
             chats = await db.execute_fetchall(
-                "SELECT generation, summary_revision, summary FROM chats WHERE chat_id = ?",
-                (chat_id,),
+                "SELECT generation, summary_revision, CASE WHEN summary_updated_at > ? "
+                "THEN summary END AS summary FROM chats WHERE chat_id = ?",
+                (summary_cutoff, chat_id),
             )
             chat = next(iter(chats), None)
             if chat is None:
                 return None
             enough = await db.execute_fetchall(
-                "SELECT 1 FROM messages WHERE chat_id = ? LIMIT 1 OFFSET ?", (chat_id, minimum - 1)
+                "SELECT 1 FROM messages WHERE chat_id = ? AND compacted=0 AND created_at>? "
+                "LIMIT 1 OFFSET ?",
+                (chat_id, cutoff, minimum - 1),
             )
             if not enough:
                 if token_threshold is None:
                     return None
                 size = await db.execute_fetchall(
                     """SELECT COALESCE(SUM(LENGTH(CAST(content AS BLOB)) + 32), 0)
-                       FROM messages WHERE chat_id = ?""",
-                    (chat_id,),
+                       FROM messages WHERE chat_id = ? AND compacted=0 AND created_at>?""",
+                    (chat_id, cutoff),
                 )
                 if next(iter(size))[0] < token_threshold:
                     return None
@@ -1126,26 +1238,28 @@ class SQLiteMemoryRepository:
                 """WITH earlier AS (
                      SELECT id, role, content, created_at, public_search_owner,
                        continues_public_search, public_search_titles, public_search_spans,
+                       author_id,parent_answer,task,outcome,
                        LEAD(id) OVER turns AS next_id, LEAD(role) OVER turns AS next_role,
                        LEAD(LENGTH(CAST(content AS BLOB))) OVER turns AS next_bytes
                      FROM messages
-                     WHERE chat_id = ? AND id < (
-                       SELECT id FROM messages WHERE chat_id = ? ORDER BY id DESC
+                     WHERE chat_id = ? AND compacted=0 AND created_at>? AND id < (
+                       SELECT id FROM messages WHERE chat_id = ? AND compacted=0 ORDER BY id DESC
                        LIMIT 1 OFFSET ?
                      )
                      WINDOW turns AS (ORDER BY id)
                    ), pairs AS (
                      SELECT id, next_id FROM earlier
-                     WHERE role = 'user' AND next_role = 'assistant'
+                     WHERE role = 'user' AND next_role = 'assistant' AND next_id=id+1
                        AND LENGTH(CAST(content AS BLOB)) + next_bytes <= ?
                      ORDER BY id LIMIT ?
                    )
                    SELECT id, role, content, created_at, public_search_owner,
-                          continues_public_search, public_search_titles, public_search_spans
+                          continues_public_search, public_search_titles, public_search_spans,
+                          author_id,parent_answer,task,outcome
                    FROM earlier
                    WHERE id IN (SELECT id FROM pairs UNION ALL SELECT next_id FROM pairs)
                    ORDER BY id""",
-                (chat_id, chat_id, keep + keep % 2 - 1, max_message_bytes, minimum // 2),
+                (chat_id, cutoff, chat_id, keep + keep % 2 - 1, max_message_bytes, minimum // 2),
             )
         return SummarySnapshot(
             chat_id,
@@ -1182,7 +1296,7 @@ class SQLiteMemoryRepository:
             if cursor.rowcount != 1:
                 return False
             await db.execute(
-                f"DELETE FROM messages WHERE chat_id = ? AND id IN ({placeholders})",
+                f"UPDATE messages SET compacted=1 WHERE chat_id = ? AND id IN ({placeholders})",
                 (snapshot.chat_id, *ids),
             )
             return True
@@ -1575,6 +1689,7 @@ class SQLiteMemoryRepository:
             tuple(json.loads(row["public_search_spans"]))
             if row["public_search_spans"] is not None
             else None,
+            TurnState(row["author_id"], row["parent_answer"], row["task"], row["outcome"]),
         )
 
     @staticmethod
