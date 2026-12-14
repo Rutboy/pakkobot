@@ -11,3 +11,9 @@ services:
     cpus: 2.0
     mem_limit: 2g
     pids_limit: 128
+    # Across three rotated files; SQLite remains in the existing data bind mount.
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
