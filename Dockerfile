@@ -9,9 +9,9 @@ RUN uv sync --locked --no-dev --no-install-project
 
 FROM python:3.15.2-slim-bookworm@sha256:498829c717b1e59fc42f0e7865eafe4e04ca0f70a3769d4ae70ba218df54507c
 
-ENV PYTHONDONTWRITEBYTECODE=1 \\
-    PYTHONUNBUFFERED=1 \\
-    PATH="/app/.venv/bin:${PATH}" \\
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PATH="/app/.venv/bin:${PATH}" \
     HEALTHCHECK_PATH="/tmp/pakko-polling"
 
 WORKDIR /app
@@ -19,14 +19,14 @@ WORKDIR /app
 COPY --from=dependencies /app/.venv /app/.venv
 COPY pakko ./pakko
 
-RUN groupadd --gid 10001 pakko \\
-    && useradd --uid 10001 --gid 10001 --no-create-home pakko \\
+RUN groupadd --gid 10001 pakko \
+    && useradd --uid 10001 --gid 10001 --no-create-home pakko \
     && install -d -o pakko -g pakko /app/data
 
 VOLUME ["/app/data"]
 
 USER 10001:10001
-HEALTHCHECK --interval=15s --timeout=3s --start-period=30s --retries=3 \\
+HEALTHCHECK --interval=15s --timeout=3s --start-period=30s --retries=3 \
     CMD ["python", "-m", "pakko.healthcheck"]
 
 CMD ["python", "-m", "pakko.main"]
